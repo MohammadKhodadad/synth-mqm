@@ -13,9 +13,10 @@ Two conventions are stored side by side:
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List
+from collections.abc import Iterable
+from typing import Any
 
-SEVERITY_WEIGHTS: Dict[str, float] = {
+SEVERITY_WEIGHTS: dict[str, float] = {
     "neutral": 0.0,
     "minor": 1.0,
     "major": 5.0,
@@ -46,7 +47,7 @@ def make_error(
     removed_text: str | None = None,
     note: str | None = None,
     source_inspiration: str | None = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Create an MQM error record with WMT-style weight."""
     return {
         "category": category,
@@ -65,7 +66,7 @@ def make_error(
     }
 
 
-def score_errors(errors: Iterable[Dict[str, Any]], words: int) -> Dict[str, Any]:
+def score_errors(errors: Iterable[dict[str, Any]], words: int) -> dict[str, Any]:
     """Roll up error annotations into document-level scores."""
     errors = list(errors)
     penalty_total = float(sum(e["weight"] for e in errors))

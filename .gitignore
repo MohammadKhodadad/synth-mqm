@@ -8,6 +8,7 @@ venv/
 
 # Data / artifacts (never commit raw or generated corpora)
 data/
+!data/.gitkeep
 raw/
 generated/
 outputs/
@@ -19,6 +20,7 @@ outputs/
 # Env / secrets
 .env
 .env.*
+!.env.example
 
 # OS / editors
 .DS_Store

@@ -1,0 +1,90 @@
+"""Command line interface for synth-mqm."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from . import __version__
+from .llm import DEFAULT_MODEL
+from .topics import DEFAULT_TOPICS
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="synth-mqm",
+        description="Synthetic long-text translation dataset builder (BETTER / DEFAULT / WORSE ladder) from Wikipedia CX documents.",
+    )
+    ap.add_argument("--version", action="version", version=f"synth-mqm {__version__}")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    b = sub.add_parser(
+        "build-dataset",
+        help="Select topic-diverse Wikipedia documents and build a dataset (documents.jsonl, candidates.jsonl, manifest.json, REPORT.md, reader.html)",
+    )
+    b.add_argument("--lp", required=True, help="language pair, e.g. en2is (source2target)")
+    b.add_argument("--name", default=None, help="dataset name (folder under data/datasets/); default wiki-<n>docs-<lp>-v1")
+    b.add_argument("--docs-jsonl", default=None, help="documents JSONL (default: data/pilot/<lp>/pilot_docs.jsonl)")
+    b.add_argument("--out-dir", default=None, help="explicit output folder (default: data/datasets/<name>)")
+    b.add_argument("--data-dir", default=None, help="data directory (default: <repo>/data)")
+    b.add_argument(
+        "--topics", default=",".join(DEFAULT_TOPICS),
+        help="comma-separated topics -> one document per topic; 'auto' for distinct primary topics; 'none' with --doc-ids",
+    )
+    b.add_argument("--doc-ids", default=None, help="comma-separated explicit doc ids (overrides --topics)")
+    b.add_argument("--num-docs", type=int, default=5, help="number of documents to select (default 5)")
+    b.add_argument("--seed", type=int, default=13, help="random seed for deterministic ops / sentence selection")
+    b.add_argument("--backend", choices=["openai", "replay"], default="openai", help="LLM backend (default openai; replay for offline runs/tests)")
+    b.add_argument("--model", default=DEFAULT_MODEL, help="OpenAI model id (default gpt-6-luna; alias 'luna' accepted)")
+    b.add_argument("--reasoning-effort", default="low", choices=["none", "low", "medium", "high", "xhigh", "max"],
+                   help="reasoning effort for the OpenAI model (default low; temperature is only sent when effort is none)")
+    b.add_argument("--replay-file", default=None, help="JSON/JSONL replay responses keyed by request_id (required with --backend replay)")
+    b.add_argument("--replay-provider", default="replay", help="provenance provider label for replay responses (default replay)")
+    b.add_argument("--replay-model", default="replay", help="provenance model label for replay responses (default replay)")
+    b.add_argument("--llm-ops", default="all", help="'all', 'none', or comma-separated LLM perturbation ops (default all)")
+    b.add_argument("--no-llm", action="store_true", help="skip BETTER and LLM-perturbed tiers (deterministic + base only)")
+    b.add_argument("--improve-max-output-tokens", type=int, default=8000, help="max output tokens for BETTER improvement calls")
+    b.add_argument("--perturb-max-output-tokens", type=int, default=1024, help="max output tokens for single-sentence perturbation calls")
+    b.add_argument("--max-semantic-retries", type=int, default=2, help="semantic-validation retries for OpenAI calls")
+
+    r = sub.add_parser("render", help="Render reader.html for a dataset folder or pilot folder")
+    r.add_argument("path", help="dataset folder (documents.jsonl + candidates.jsonl + manifest.json) or pilot folder")
+    r.add_argument("--lp", default=None, help="language pair label (optional)")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    if args.command == "build-dataset":
+        from .pipeline import REPO_ROOT, build_dataset
+
+        if args.data_dir is None:
+            args.data_dir = str(REPO_ROOT / "data")
+        if args.name is None:
+            args.name = f"wiki-{args.num_docs}docs-{args.lp}-v1"
+        try:
+            build_dataset(args)
+        except SystemExit:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    if args.command == "render":
+        from .reader import render_reader
+
+        p = Path(args.path)
+        if not p.exists():
+            print(f"error: path not found: {p}", file=sys.stderr)
+            return 1
+        lp = args.lp or ("dataset" if (p / "manifest.json").exists() else "pilot")
+        out = render_reader(lp, p)
+        print(out, out.stat().st_size)
+        return 0
+    return 2
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

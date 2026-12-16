@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List
+from collections.abc import Iterable
+from typing import Any
 
 
-def format_error_brief(err: Dict[str, Any]) -> str:
+def format_error_brief(err: dict[str, Any]) -> str:
     span = err.get("span_text") or ""
     if not span and err.get("removed_text"):
         span = f"[removed: {err['removed_text']}]"
@@ -14,7 +15,7 @@ def format_error_brief(err: Dict[str, Any]) -> str:
     return f"{err['type']} ({err['severity']}): \"{span}\""
 
 
-def annotation_line(errors: Iterable[Dict[str, Any]], scores: Dict[str, Any]) -> str:
+def annotation_line(errors: Iterable[dict[str, Any]], scores: dict[str, Any]) -> str:
     errors = list(errors)
     briefs = "; ".join(format_error_brief(e) for e in errors) if errors else "none"
     return (
@@ -30,8 +31,8 @@ def render_sft_text(
     target_lang: str,
     source_text: str,
     translation_text: str,
-    errors: Iterable[Dict[str, Any]],
-    scores: Dict[str, Any],
+    errors: Iterable[dict[str, Any]],
+    scores: dict[str, Any],
 ) -> str:
     """Draft SFT-style string: source, translation, then the MQM score/annotation at the end."""
     return (

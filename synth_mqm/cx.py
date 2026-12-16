@@ -19,9 +19,10 @@ import json
 import re
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
+from collections.abc import Iterable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any
 
 import requests
 
@@ -37,7 +38,7 @@ def _session() -> requests.Session:
     return s
 
 
-def _get_json(session: requests.Session, params: Dict[str, Any], retries: int = 8) -> Dict[str, Any]:
+def _get_json(session: requests.Session, params: dict[str, Any], retries: int = 8) -> dict[str, Any]:
     last_exc: Exception | None = None
     for attempt in range(retries):
         try:
@@ -55,13 +56,13 @@ def _get_json(session: requests.Session, params: Dict[str, Any], retries: int = 
     raise RuntimeError(f"API request failed: {params}: {last_exc}")
 
 
-def fetch_published_translations(from_lang: str, to_lang: str, cache_path: Path | None = None) -> List[Dict[str, Any]]:
+def fetch_published_translations(from_lang: str, to_lang: str, cache_path: Path | None = None) -> list[dict[str, Any]]:
     """All cxpublishedtranslations entries for a language pair (paginated, 500/page)."""
     if cache_path and cache_path.exists():
         return json.loads(cache_path.read_text(encoding="utf-8"))
 
     session = _session()
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
     offset = 0
     seen: set[str] = set()
     while True:
@@ -119,7 +120,7 @@ def download_dump(
     to_lang: str,
     out_dir: Path,
     snapshot: str | None = None,
-) -> Tuple[Path, str]:
+) -> tuple[Path, str]:
     """Download the text JSON dump for a directed pair. Falls back to the aggregated file."""
     snapshot = snapshot or latest_dump_snapshot()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -149,7 +150,7 @@ def download_dump(
     raise RuntimeError(f"Could not download dump for {from_lang}->{to_lang}: {last_exc}")
 
 
-def load_dump_records(path: Path, from_lang: str, to_lang: str) -> List[Dict[str, Any]]:
+def load_dump_records(path: Path, from_lang: str, to_lang: str) -> list[dict[str, Any]]:
     """Load dump records; keep only records of the requested pair."""
     with gzip.open(path, "rt", encoding="utf-8") as fh:
         data = json.load(fh)
@@ -169,7 +170,7 @@ def _sentences(text: str) -> int:
     return max(1, len(SENT_SPLIT.split(text)))
 
 
-def edit_ops(a: List[str], b: List[str]) -> Tuple[int, int]:
+def edit_ops(a: list[str], b: list[str]) -> tuple[int, int]:
     """(edits, len(b_words)) using SequenceMatcher opcodes; edits = substituted/inserted/deleted words."""
     sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
     edits = 0
@@ -180,9 +181,9 @@ def edit_ops(a: List[str], b: List[str]) -> Tuple[int, int]:
     return edits, len(a)
 
 
-def reconstruct_docs(records: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def reconstruct_docs(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     """Group section records by translationId and rebuild source / mt / target documents."""
-    grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for rec in records:
         rid = str(rec.get("id", ""))
         if "/" not in rid:
@@ -190,9 +191,9 @@ def reconstruct_docs(records: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
         tid = rid.split("/", 1)[0]
         grouped[tid].append(rec)
 
-    docs: List[Dict[str, Any]] = []
+    docs: list[dict[str, Any]] = []
     for tid, recs in grouped.items():
-        sections: List[Dict[str, Any]] = []
+        sections: list[dict[str, Any]] = []
         for i, rec in enumerate(recs):
             src = ((rec.get("source") or {}).get("content") or "").strip()
             tgt = ((rec.get("target") or {}).get("content") or "").strip()
@@ -238,7 +239,7 @@ def reconstruct_docs(records: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
         # Post-edit effort on MT sections: word-level edit distance / target words
         edits_total = 0
         tgt_words_mt = 0
-        mt_engine_counter: Dict[str, int] = defaultdict(int)
+        mt_engine_counter: dict[str, int] = defaultdict(int)
         for s in mt_sections:
             a = s["mt"].split()
             b = s["target"].split() if s["target"] else []
@@ -312,7 +313,7 @@ def title_in_main_namespace(title: str | None, lang: str) -> bool:
     return True
 
 
-def attach_metadata(docs: List[Dict[str, Any]], metadata: Iterable[Dict[str, Any]]) -> None:
+def attach_metadata(docs: list[dict[str, Any]], metadata: Iterable[dict[str, Any]]) -> None:
     """Join cxpublishedtranslations metadata by translationId, add a `meta` dict and `main_namespace`."""
     meta_by_id = {str(m.get("translationId")): m for m in metadata}
     for doc in docs:
@@ -339,7 +340,7 @@ def attach_metadata(docs: List[Dict[str, Any]], metadata: Iterable[Dict[str, Any
 
 
 def is_pilot_doc(
-    doc: Dict[str, Any],
+    doc: dict[str, Any],
     *,
     min_source_words: int = 600,
     min_sections: int = 8,
@@ -375,4 +376,4 @@ def is_pilot_doc(
 
 
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")

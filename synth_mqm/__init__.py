@@ -1,3 +1,3 @@
-"""synth-mqm: tooling for building synthetic MQM datasets from long documents."""
+"""synth-mqm: synthetic long-text translation dataset builder (BETTER / DEFAULT / WORSE ladder)."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

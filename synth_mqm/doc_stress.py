@@ -8,7 +8,7 @@ document is affected.
 from __future__ import annotations
 
 import random
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from .scoring import make_error, score_errors
 
@@ -24,8 +24,8 @@ DOC_STRESS_OPS = [
 
 def _doc_level_error(
     category: str, subcategory: str, severity: str, perturbation: str, note: str,
-    source_inspiration: str, removed_text: Optional[str] = None,
-) -> Dict[str, Any]:
+    source_inspiration: str, removed_text: str | None = None,
+) -> dict[str, Any]:
     err = make_error(
         category, subcategory, severity, 0, 0, "",
         perturbation=perturbation, removed_text=removed_text, note=note,
@@ -35,7 +35,7 @@ def _doc_level_error(
     return err
 
 
-def _vocab_from_texts(texts: List[str], limit: int = 60000) -> List[str]:
+def _vocab_from_texts(texts: list[str], limit: int = 60000) -> list[str]:
     vocab = set()
     for t in texts:
         for w in t.split():
@@ -51,11 +51,11 @@ def make_doc_stress_variants(
     target_text: str,
     rng: random.Random,
     *,
-    vocab: List[str],
-    unrelated_candidates: List[Tuple[str, str]],  # (doc_id, target_text) of similar-length other docs
-) -> List[Dict[str, Any]]:
+    vocab: list[str],
+    unrelated_candidates: list[tuple[str, str]],  # (doc_id, target_text) of similar-length other docs
+) -> list[dict[str, Any]]:
     """Return list of {"op", "text", "error"} for all applicable doc-level variants."""
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
     words = target_text.split()
     n_words = len(words)
 
@@ -144,11 +144,10 @@ def make_doc_stress_variants(
     return out
 
 
-def make_doc_stress_rows(lp: str, docs: List[Dict[str, Any]], seed: int = 13) -> List[Dict[str, Any]]:
+def make_doc_stress_rows(lp: str, docs: list[dict[str, Any]], seed: int = 13) -> list[dict[str, Any]]:
     """Build flat candidate rows (same shape as pilot_candidates.jsonl) for all pilot docs."""
-    rows: List[Dict[str, Any]] = []
-    by_id = {d["doc_id"]: d for d in docs}
-    vocab_by_doc: Dict[str, List[str]] = {}
+    rows: list[dict[str, Any]] = []
+    vocab_by_doc: dict[str, list[str]] = {}
     for d in docs:
         other_texts = [x["target_text"] for x in docs if x["doc_id"] != d["doc_id"]]
         vocab_by_doc[d["doc_id"]] = _vocab_from_texts(other_texts)

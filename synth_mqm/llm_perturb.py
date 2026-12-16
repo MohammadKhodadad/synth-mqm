@@ -14,11 +14,15 @@ the span is exact by construction, but whether the model really introduced the r
 from __future__ import annotations
 
 import difflib
-import re
-from typing import Any, Dict, List, Optional, Tuple
+import random
+from collections import Counter
+from typing import Any
+
+from .perturb import prose_sentences
+from .scoring import make_error, score_errors
 
 # op -> MQM mapping, severity, instruction, research origin
-LLM_OPS: Dict[str, Dict[str, Any]] = {
+LLM_OPS: dict[str, dict[str, Any]] = {
     "negation": {
         "category": "accuracy", "subcategory": "mistranslation", "severity": "critical",
         "description": "polarity flipped (affirmative <-> negative)",
@@ -180,8 +184,20 @@ _SIMILARITY_MIN = 0.55
 _BRACKET_CHARS = "<>{}[]_"
 
 
-def single_edit_region(original: str, edited: str) -> Tuple[int, int, int, int]:
-    """Return (orig_start, orig_end, edit_start, edit_end) for the single contiguous changed region."""
+_WORD_CHARS = set("_'’-")
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch in _WORD_CHARS
+
+
+def single_edit_region(original: str, edited: str) -> tuple[int, int, int, int]:
+    """Return (orig_start, orig_end, edit_start, edit_end) for the single changed region.
+
+    For substitutions (both sides non-empty) the region is expanded to whole-word boundaries so an
+    error span covers the complete changed words (e.g. `Heyrnarfræðingur` -> `Sérfræðingur` rather
+    than the character-minimal `Heyrna` -> `Sé`). Pure insertions/deletions keep the minimal region.
+    """
     n, m = len(original), len(edited)
     prefix = 0
     while prefix < n and prefix < m and original[prefix] == edited[prefix]:
@@ -189,12 +205,24 @@ def single_edit_region(original: str, edited: str) -> Tuple[int, int, int, int]:
     suffix = 0
     while suffix < (n - prefix) and suffix < (m - prefix) and original[n - 1 - suffix] == edited[m - 1 - suffix]:
         suffix += 1
-    return prefix, n - suffix, prefix, m - suffix
+    o_s, o_e = prefix, n - suffix
+    e_s, e_e = prefix, m - suffix
+    orig_mid, edit_mid = original[o_s:o_e], edited[e_s:e_e]
+    if orig_mid.strip() and edit_mid.strip():
+        while o_s > 0 and _is_word_char(original[o_s - 1]):
+            o_s -= 1
+        while o_e < n and _is_word_char(original[o_e]):
+            o_e += 1
+        while e_s > 0 and _is_word_char(edited[e_s - 1]):
+            e_s -= 1
+        while e_e < m and _is_word_char(edited[e_e]):
+            e_e += 1
+    return o_s, o_e, e_s, e_e
 
 
-def validate_edited_sentence(original_sentence: str, edited_sentence: Any) -> Tuple[bool, List[str], Optional[Dict[str, Any]]]:
+def validate_edited_sentence(original_sentence: str, edited_sentence: Any) -> tuple[bool, list[str], dict[str, Any] | None]:
     """Validate one LLM edit. Returns (ok, problems, diff_info)."""
-    problems: List[str] = []
+    problems: list[str] = []
     if not isinstance(edited_sentence, str) or not edited_sentence.strip():
         return False, ["edited_sentence missing/empty"], None
     edited = edited_sentence.strip()
@@ -224,3 +252,151 @@ def validate_edited_sentence(original_sentence: str, edited_sentence: Any) -> Tu
         "edit_start_in_sentence": e_s, "edit_end_in_sentence": e_e,
     }
     return (len(problems) == 0), problems, info
+
+
+# --------------------------------------------------------------------------------------
+# Pipeline helpers: JSON schema, prompts, sentence selection, validation, row building.
+# --------------------------------------------------------------------------------------
+
+PERTURB_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "edited_sentence": {"type": ["string", "null"]},
+        "note": {"type": ["string", "null"]},
+        "skip": {"type": "boolean"},
+        "reason": {"type": ["string", "null"]},
+    },
+    "required": ["edited_sentence", "note", "skip", "reason"],
+    "additionalProperties": False,
+}
+
+
+def build_perturb_system_prompt(src_lang: str, tgt_lang: str) -> str:
+    return (
+        f"You are an expert {lang_name(src_lang)}->{lang_name(tgt_lang)} translation post-editor. "
+        "You receive ONE sentence from a published human post-edited translation. Introduce exactly ONE error "
+        "of the requested type using the smallest possible edit, keeping every other word, name, number and "
+        "punctuation mark verbatim. Return a single JSON object only."
+    )
+
+
+def build_perturb_user_prompt(op: str, target_sentence: str, tgt_lang: str) -> str:
+    spec = LLM_OPS[op]
+    return f"""Target sentence ({lang_name(tgt_lang)}): "{target_sentence}"
+
+Requested error to introduce: {op} — {spec['description']}.
+Instruction: {spec['instruction']}
+The edited sentence will be labelled as MQM {spec['category']}/{spec['subcategory']} ({spec['severity']}).
+
+Rules:
+- Apply only this error, as one minimal edit; keep everything else in the sentence verbatim.
+- The result must remain in {lang_name(tgt_lang)} and be a single line (no line breaks), non-empty and different from the target sentence.
+- If the requested error type has no possible locus in this sentence (e.g. no gendered pronoun exists), do not force it: return skip=true and a reason.
+
+Return JSON object: {{"edited_sentence": "<full edited sentence or null>", "note": "<short note on what you changed or null>", "skip": false, "reason": null}}
+or, if inapplicable: {{"edited_sentence": null, "note": null, "skip": true, "reason": "<why>"}}"""
+
+
+def select_op_sentences(
+    target_text: str, ops: list[str], seed: int, doc_id: str, *, min_words: int = 10, max_words: int = 40
+) -> dict[str, str | None]:
+    """Deterministically pick one unique prose sentence per op (different ops rotate through the list)."""
+    rng = random.Random(f"{seed}:{doc_id}:llm_perturb")
+    sents = prose_sentences(target_text, min_words=8)
+    seen = Counter(s.text for s in sents)
+    uniq = [s for s in sents if seen[s.text] == 1 and target_text.count(s.text) == 1]
+    uniq = [s for s in uniq if min_words <= len(s.text.split()) <= max_words]
+    order = uniq[:]
+    rng.shuffle(order)
+    if not order:
+        return {op: None for op in ops}
+    return {op: order[i % len(order)].text for i, op in enumerate(ops)}
+
+
+def validate_llm_perturb_payload(op: str, orig_sentence: str, payload: dict[str, Any]) -> tuple[bool, Any, dict[str, Any]]:
+    """Validate a perturber JSON payload. For backend validators use (ok, problems)."""
+    if op not in LLM_OPS:
+        return False, [f"unknown op {op!r}"], {}
+    if not isinstance(payload, dict):
+        return False, ["payload is not a JSON object"], {}
+    if payload.get("skip") is True:
+        return True, [], {"skip": True, "reason": str(payload.get("reason") or "")[:300]}
+    ok, problems, info = validate_edited_sentence(orig_sentence, payload.get("edited_sentence"))
+    if not ok:
+        return False, problems, {"skip": False}
+    out = dict(info or {})
+    out.update({"skip": False, "edited_sentence": str(payload.get("edited_sentence")).strip(),
+                "note": str(payload.get("note") or "")[:500]})
+    return True, [], out
+
+
+def build_llm_perturb_row(
+    lp: str,
+    doc: dict[str, Any],
+    op: str,
+    orig_sentence: str,
+    payload: dict[str, Any],
+    provenance: dict[str, Any],
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Build a flat candidate row (same schema as pilot candidates) from a validated payload."""
+    spec = LLM_OPS[op]
+    target_text = doc["target_text"]
+    edited_sent = str(payload.get("edited_sentence") or "").strip()
+    if not edited_sent:
+        return None, "edited_sentence missing"
+    if target_text.count(orig_sentence) != 1:
+        return None, f"original sentence not unique in target_text ({target_text.count(orig_sentence)} matches)"
+    pos = target_text.find(orig_sentence)
+    new_text = target_text[:pos] + edited_sent + target_text[pos + len(orig_sentence):]
+    o_s, o_e, e_s, e_e = single_edit_region(orig_sentence, edited_sent)
+    span_start, span_end = pos + e_s, pos + e_e
+    span_text = edited_sent[e_s:e_e]
+    orig_mid = orig_sentence[o_s:o_e]
+    if new_text[span_start:span_end] != span_text:
+        return None, "span check failed after splicing"
+    removed = orig_mid if (not span_text and orig_mid) else None
+    note = spec["description"]
+    if payload.get("note"):
+        note += f" | model note: {str(payload.get('note'))[:200]}"
+    err = make_error(
+        spec["category"], spec["subcategory"], spec["severity"],
+        span_start, span_end, span_text,
+        perturbation=f"llm_{op}",
+        original_span_text=orig_mid or None,
+        removed_text=removed,
+        note=note,
+        source_inspiration=f"LLM perturber · {spec['research']}",
+    )
+    words = max(1, len(new_text.split()))
+    scores = score_errors([err], words)
+    meta = doc.get("meta") or {}
+    sim = round(difflib.SequenceMatcher(None, orig_sentence, edited_sent, autojunk=False).ratio(), 4)
+    return {
+        "record_id": f"{lp}-{doc['doc_id']}-llm_{op}",
+        "doc_id": doc["doc_id"],
+        "lang_pair": lp,
+        "source_lang": doc["source_lang"],
+        "target_lang": doc["target_lang"],
+        "source_title": meta.get("sourceTitle"),
+        "target_title": meta.get("targetTitle"),
+        "source_url": meta.get("sourceURL"),
+        "target_url": meta.get("targetURL"),
+        "published_date": meta.get("publishedDate"),
+        "doc_stats": doc["stats"],
+        "candidate_kind": "llm_perturbed",
+        "perturbation": f"llm_{op}",
+        "op": op,
+        "candidate_text": new_text,
+        "annotations": {
+            "label_status": "llm_generated_pending_audit",
+            "errors": [err],
+            "scores": scores,
+            "llm": {
+                "op": op,
+                "edited_sentence": edited_sent,
+                "note": payload.get("note"),
+                "similarity": sim,
+                "provenance": dict(provenance or {}),
+            },
+        },
+    }, None

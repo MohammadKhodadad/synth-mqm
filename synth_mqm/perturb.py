@@ -25,7 +25,7 @@ from __future__ import annotations
 import random
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from .scoring import make_error
 
@@ -46,14 +46,14 @@ class Sent:
     text: str
 
     @property
-    def words(self) -> List[Tuple[int, int, str]]:
+    def words(self) -> list[tuple[int, int, str]]:
         """(start, end, token) relative to the sentence start."""
         return [(m.start(), m.end(), m.group()) for m in _WORD_RE.finditer(self.text)]
 
 
-def split_sentences(text: str) -> List[Sent]:
+def split_sentences(text: str) -> list[Sent]:
     """Regex sentence splitter that keeps exact char offsets (good enough for perturbations)."""
-    out: List[Sent] = []
+    out: list[Sent] = []
     n = len(text)
     start = 0
 
@@ -92,8 +92,8 @@ def is_junk_sentence(text: str) -> bool:
     return False
 
 
-def _eligible_sents(text: str, min_words: int = 8) -> List[Sent]:
-    out: List[Sent] = []
+def _eligible_sents(text: str, min_words: int = 8) -> list[Sent]:
+    out: list[Sent] = []
     for s in split_sentences(text):
         if len(s.text.split()) < min_words:
             continue
@@ -111,7 +111,7 @@ def _eligible_sents(text: str, min_words: int = 8) -> List[Sent]:
     return out
 
 
-def prose_sentences(text: str, min_words: int = 8) -> List[Sent]:
+def prose_sentences(text: str, min_words: int = 8) -> list[Sent]:
     """Public helper: prose, non-citation, capitalised sentences with exact offsets."""
     return _eligible_sents(text, min_words=min_words)
 
@@ -133,9 +133,9 @@ def prose_ratio(text: str) -> float:
     return (prose / total) if total else 0.0
 
 
-def _entity_spans(text: str) -> List[Tuple[int, int, str]]:
+def _entity_spans(text: str) -> list[tuple[int, int, str]]:
     """Heuristic named-entity spans: capitalised word sequences (1-4 words) in prose sentences."""
-    ents: List[Tuple[int, int, str]] = []
+    ents: list[tuple[int, int, str]] = []
     for sent in _eligible_sents(text, min_words=6):
         for m in _ENTITY_RE.finditer(sent.text):
             val = m.group().strip()
@@ -146,7 +146,7 @@ def _entity_spans(text: str) -> List[Tuple[int, int, str]]:
                 continue
             ents.append((sent.start + m.start(), sent.start + m.end(), val))
     ents.sort(key=lambda x: (x[0], -(x[1] - x[0])))
-    out: List[Tuple[int, int, str]] = []
+    out: list[tuple[int, int, str]] = []
     for s, e, v in ents:
         if out and s < out[-1][1]:
             continue
@@ -154,12 +154,12 @@ def _entity_spans(text: str) -> List[Tuple[int, int, str]]:
     return out
 
 
-def extract_entities(text: str) -> List[str]:
+def extract_entities(text: str) -> list[str]:
     """Public helper: heuristic entity strings found in a text."""
     return [v for _, _, v in _entity_spans(text)]
 
 
-def _mutate_number(orig: str, rng: random.Random) -> Optional[str]:
+def _mutate_number(orig: str, rng: random.Random) -> str | None:
     """Change one digit of a number so that the length/format is preserved."""
     digit_idx = [i for i, ch in enumerate(orig) if ch.isdigit()]
     if not digit_idx:
@@ -190,8 +190,8 @@ def _in_brackets(text: str, s: int, e: int) -> bool:
     return text.rfind("[", 0, s) > text.rfind("]", 0, s)
 
 
-def op_num_swap(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
-    cands: List[Tuple[int, int, str]] = []
+def op_num_swap(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    cands: list[tuple[int, int, str]] = []
     for sent in _eligible_sents(text, min_words=8):
         for m in _NUMBER_RE.finditer(sent.text):
             if not (1 <= len(m.group()) <= 12):
@@ -224,7 +224,7 @@ def op_num_swap(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[
     return None
 
 
-def op_ne_swap(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+def op_ne_swap(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     ents = _entity_spans(text)
     if not ents:
         return None
@@ -256,7 +256,7 @@ _ABBREV = {
 }
 
 
-def op_punct_delete(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+def op_punct_delete(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     cands = []
     for sent in _eligible_sents(text, min_words=8):
         t = sent.text.rstrip()
@@ -287,7 +287,7 @@ def op_punct_delete(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optio
     return new_text, err
 
 
-def op_word_swap(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+def op_word_swap(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     sents = _eligible_sents(text, min_words=8)
     rng.shuffle(sents)
     for sent in sents:
@@ -322,12 +322,12 @@ def op_word_swap(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional
     return None
 
 
-def op_span_repeat(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+def op_span_repeat(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     sents = _eligible_sents(text, min_words=8)
     rng.shuffle(sents)
     for sent in sents:
         ws = sent.words
-        starts: List[Tuple[int, int]] = []
+        starts: list[tuple[int, int]] = []
         for i in range(1, len(ws)):
             for n in range(2, 5):
                 if i + n > len(ws):
@@ -337,7 +337,7 @@ def op_span_repeat(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Option
                     continue
                 # Require the words to be separated only by whitespace.
                 ok = True
-                for a, b in zip(chunk, chunk[1:]):
+                for a, b in zip(chunk, chunk[1:], strict=False):
                     if not text[sent.start + a[1] : sent.start + b[0]].isspace():
                         ok = False
                         break
@@ -362,7 +362,7 @@ def op_span_repeat(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Option
     return None
 
 
-def op_sentence_duplicate(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+def op_sentence_duplicate(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     sents = _eligible_sents(text, min_words=8)
     if not sents:
         return None
@@ -379,7 +379,7 @@ def op_sentence_duplicate(text: str, rng: random.Random, ctx: Dict[str, Any]) ->
     return new_text, err
 
 
-def op_sentence_delete(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+def op_sentence_delete(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     sents = _eligible_sents(text, min_words=8)
     if len(sents) < 2:
         return None
@@ -398,7 +398,7 @@ def op_sentence_delete(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Op
     return new_text, err
 
 
-def op_untranslated_insert(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+def op_untranslated_insert(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     source_text = ctx.get("source_text") or ""
     src_sents = [
         s
@@ -434,7 +434,7 @@ def op_untranslated_insert(text: str, rng: random.Random, ctx: Dict[str, Any]) -
     return new_text, err
 
 
-def op_unrelated_insert(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+def op_unrelated_insert(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     pool = ctx.get("sentence_pool") or []
     if not pool:
         return None
@@ -460,7 +460,7 @@ def op_unrelated_insert(text: str, rng: random.Random, ctx: Dict[str, Any]) -> O
 # ---- Batch 2: typography, spelling, omission variants (deterministic, language-agnostic) ----
 
 
-def op_char_typo(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+def op_char_typo(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     """Delete one interior character or transpose two adjacent characters inside a long word."""
     sents = _eligible_sents(text, min_words=8)
     rng.shuffle(sents)
@@ -494,9 +494,9 @@ def op_char_typo(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional
     return None
 
 
-def op_punct_add(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+def op_punct_add(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     """Duplicate an existing comma inside a prose sentence (extra punctuation)."""
-    cands: List[int] = []
+    cands: list[int] = []
     for sent in _eligible_sents(text, min_words=8):
         for m in re.finditer(",", sent.text):
             i = m.start()
@@ -522,7 +522,7 @@ def op_punct_add(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional
     return new_text, err
 
 
-def op_case_error(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+def op_case_error(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     """Lowercase the sentence-initial capital letter of one sentence."""
     sents = [s for s in _eligible_sents(text, min_words=8) if s.text[0].isupper()]
     if not sents:
@@ -545,9 +545,9 @@ def op_case_error(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optiona
 _PAREN_RE = re.compile(r"\s?\(([^()]{12,180})\)")
 
 
-def op_parenthetical_delete(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+def op_parenthetical_delete(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     """Delete a parenthetical phrase (3-18 words) from a prose sentence."""
-    cands: List[Tuple[int, int, str]] = []
+    cands: list[tuple[int, int, str]] = []
     for sent in _eligible_sents(text, min_words=8):
         for m in _PAREN_RE.finditer(sent.text):
             inner = m.group(1)
@@ -574,7 +574,7 @@ def op_parenthetical_delete(text: str, rng: random.Random, ctx: Dict[str, Any]) 
     return new_text, err
 
 
-def op_word_drop(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+def op_word_drop(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     """Delete one content-like word (alphabetic, length >= 6, not sentence-initial) from a sentence."""
     sents = _eligible_sents(text, min_words=8)
     rng.shuffle(sents)
@@ -618,7 +618,7 @@ _CLAUSE_STARTERS = {
 }
 
 
-def op_sentence_truncate(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+def op_sentence_truncate(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     """Drop the final clause of a long sentence (cut at its last top-level comma/semicolon/dash)."""
     sents = _eligible_sents(text, min_words=14)
     rng.shuffle(sents)
@@ -626,7 +626,7 @@ def op_sentence_truncate(text: str, rng: random.Random, ctx: Dict[str, Any]) -> 
         st = sent.text
         total_words = len(st.split())
         depth = 0
-        cands: List[Tuple[int, str, int]] = []
+        cands: list[tuple[int, str, int]] = []
         for idx, ch in enumerate(st):
             if ch == "(":
                 depth += 1
@@ -677,7 +677,7 @@ def op_sentence_truncate(text: str, rng: random.Random, ctx: Dict[str, Any]) -> 
 
 
 # kind -> (function, mqm error type, severity, source)
-PERTURBATIONS: Dict[str, Dict[str, Any]] = {
+PERTURBATIONS: dict[str, dict[str, Any]] = {
     "num_swap": {
         "fn": op_num_swap, "mqm": "accuracy/mistranslation", "severity": "major",
         "description": "one digit of a number changed",
@@ -757,8 +757,8 @@ PERTURBATIONS: Dict[str, Dict[str, Any]] = {
 
 
 def apply_perturbation(
-    text: str, kind: str, rng: random.Random, ctx: Optional[Dict[str, Any]] = None
-) -> Optional[Dict[str, Any]]:
+    text: str, kind: str, rng: random.Random, ctx: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
     """Apply one perturbation. Returns {"text", "error"} or None if not applicable."""
     if kind not in PERTURBATIONS:
         raise KeyError(f"Unknown perturbation: {kind}")
