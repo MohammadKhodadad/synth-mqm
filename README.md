@@ -109,6 +109,7 @@ synth-mqm/
 ├─ scripts/
 │  ├─ run_pilot.py             # acquire/filter CX docs (stage 1; pilot)
 │  ├─ build_replay_fixture.py  # convert recorded agent outputs -> replay JSONL fixture
+│  ├─ validate_dataset.py      # dataset integrity validator (hashes, counts, spans, usage, secret scan)
 │  ├─ agent_improve.py         # prepare/ingest workflow for subagent-driven BETTER outputs (legacy/fallback)
 │  ├─ agent_perturb.py         # prepare/ingest workflow for subagent-driven LLM perturbation outputs
 │  ├─ add_doc_stress.py        # doc-level stress rows for pilot folders
