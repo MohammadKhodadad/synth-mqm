@@ -72,7 +72,7 @@ from .topics import DEFAULT_TOPICS, select_diverse_docs
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = "1.0"
-IMPROVE_PROMPT_VERSION = "improve-v1"
+IMPROVE_PROMPT_VERSION = "improve-v2"
 PERTURB_PROMPT_VERSION = "perturb-v1"
 KIND_ORDER = {"cx_pe": 0, "cx_mt": 1, "agent_improved": 2, "perturbed": 3, "llm_perturbed": 4, "doc_stress": 5}
 PRICE_TABLE_DATE = "2026-12-16"
@@ -293,11 +293,14 @@ def make_backend(args: argparse.Namespace, cache_dir: Path, repo_root: Path):
         if kind in ("openai-batch", "batch"):
             poll = getattr(args, "batch_poll_interval", None)
             timeout = getattr(args, "batch_timeout", None)
+            resume_raw = getattr(args, "batch_resume", None)
+            resume_ids = [x.strip() for x in str(resume_raw).split(",") if x.strip()] if resume_raw else []
             return OpenAIBatchBackend(
                 **common,
                 batch_dir=cache_dir.parent / "llm_batch",
                 poll_interval=10.0 if poll is None else float(poll),
-                batch_timeout=7200.0 if timeout is None else float(timeout),
+                batch_timeout=86400.0 if timeout is None else float(timeout),
+                resume_batch_ids=resume_ids,
             )
         return OpenAIJSONBackend(**common)
     raise LLMConfigError(f"Unknown backend {kind!r} (expected 'openai', 'openai-batch' or 'replay')")
@@ -306,7 +309,8 @@ def make_backend(args: argparse.Namespace, cache_dir: Path, repo_root: Path):
 def _log_call(calls: list[dict[str, Any]], *, request_id: str, kind: str, doc_id: str, op: str | None,
               status: str, resp: ChatResponse | None = None, problems: Any = None, error: str | None = None,
               usage: dict[str, Any] | None = None, cost_usd: float | None = None, attempts: int | None = None,
-              provider: str | None = None, model: str | None = None) -> None:
+              provider: str | None = None, model: str | None = None, batch: bool = False,
+              batch_id: str | None = None) -> None:
     entry: dict[str, Any] = {"request_id": request_id, "kind": kind, "doc_id": doc_id, "op": op, "status": status}
     if resp is not None:
         entry.update({
@@ -317,11 +321,14 @@ def _log_call(calls: list[dict[str, Any]], *, request_id: str, kind: str, doc_id
             entry["batch"] = True
             entry["batch_id"] = getattr(resp, "batch_id", None)
     elif usage is not None or cost_usd is not None:
-        # Usage from a rejected/refused/truncated call (no ChatResponse) — keep the billed tokens.
+        # Usage from a rejected/refused/truncated/errored call (no ChatResponse) — keep the billed tokens.
         entry.update({
             "provider": provider, "model": model, "cached": False, "attempts": attempts or 0,
             "usage": usage or {}, "cost_usd": cost_usd,
         })
+        if batch:
+            entry["batch"] = True
+            entry["batch_id"] = batch_id
     if problems is not None:
         entry["problems"] = problems
     if error:
@@ -333,9 +340,13 @@ def _log_rejected_error(calls: list[dict[str, Any]], failures: list[dict[str, An
                         request_id: str, doc_id: str, op: str | None, exc: LLMValidationError) -> None:
     _log_call(calls, request_id=request_id, kind=kind, doc_id=doc_id, op=op, status="rejected",
               problems=exc.problems, error=str(exc), usage=exc.usage, cost_usd=exc.cost_usd,
-              attempts=exc.attempts, provider=getattr(backend, "name", None), model=getattr(backend, "model", None))
-    failures.append({"request_id": request_id, "kind": kind, "doc_id": doc_id, **({"op": op} if op else {}),
-                     "status": "rejected", "error": str(exc)[:600]})
+              attempts=exc.attempts, provider=getattr(backend, "name", None), model=getattr(backend, "model", None),
+              batch=bool(getattr(exc, "batch", False)), batch_id=getattr(exc, "batch_id", None))
+    failure: dict[str, Any] = {"request_id": request_id, "kind": kind, "doc_id": doc_id,
+                               **({"op": op} if op else {}), "status": "rejected", "error": str(exc)[:600]}
+    if getattr(exc, "response_text", None):
+        failure["response_excerpt"] = str(exc.response_text)[:1500]
+    failures.append(failure)
 
 
 def run_llm_improvements(backend, selected: list[dict[str, Any]], lp: str, src: str, tgt: str, *,
@@ -378,12 +389,8 @@ def run_llm_improvements(backend, selected: list[dict[str, Any]], lp: str, src: 
             _log_call(calls, request_id=request_id, kind="improve", doc_id=did, op=None, status="rejected", resp=resp, problems=problems)
             failures.append({"request_id": request_id, "kind": "improve", "doc_id": did, "status": "rejected", "problems": problems})
             continue
-        # use the mechanically reconstructed text from validated edits (equals resp.parsed['improved_text'])
-        payload = dict(resp.parsed)
-        work = doc["target_text"]
-        for e in payload.get("edits") or []:
-            work = work.replace(e["original"], e["improved"], 1)
-        payload["improved_text"] = work
+        # use the mechanically reconstructed text and normalized edits (no-ops dropped)
+        payload = {"doc_id": did, "improved_text": info["improved_text"], "edits": info["edits"]}
         row = build_improved_row(lp, doc, payload, info, provenance={
             "provider": resp.provider, "model": resp.model, "request_id": resp.request_id, "cached": resp.cached,
         })
@@ -505,7 +512,8 @@ def write_report(out_dir: Path, manifest: dict[str, Any], selected: list[dict[st
     lines.append(f"- Prompt/schema versions: improve `{manifest['prompt_versions']['improve']}`, perturb `{manifest['prompt_versions']['perturb']}`")
     usage_line = (
         f"- Requests logged: {usage['summary'].get('requests', 0)} · cached hits: {usage['summary'].get('cached_hits', 0)} · "
-        f"input tokens: {usage['summary'].get('input_tokens', 0)} (cached {usage['summary'].get('cached_input_tokens', 0)}) · "
+        f"input tokens: {usage['summary'].get('input_tokens', 0)} (cached {usage['summary'].get('cached_input_tokens', 0)}, "
+        f"cache-write {usage['summary'].get('cache_write_tokens', 0)}) · "
         f"output tokens: {usage['summary'].get('output_tokens', 0)} (reasoning {usage['summary'].get('reasoning_tokens', 0)}) · "
         f"cost USD: {usage['summary'].get('cost_usd', 0.0)}"
     )
@@ -859,8 +867,8 @@ def _write_outputs(
 
     def _kd(kind: str) -> dict[str, Any]:
         return by_kind.setdefault(kind, {"requests": 0, "accepted": 0, "skipped": 0, "rejected": 0, "input_tokens": 0,
-                                         "cached_input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
-                                         "total_tokens": 0, "cost_usd": 0.0})
+                                         "cached_input_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0,
+                                         "reasoning_tokens": 0, "total_tokens": 0, "cost_usd": 0.0})
 
     unpriced_calls = 0
     for c in calls:
@@ -874,7 +882,7 @@ def _write_outputs(
         elif status == "rejected":
             kd["rejected"] += 1
         u = c.get("usage") or {}
-        for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens", "total_tokens"):
+        for key in ("input_tokens", "cached_input_tokens", "cache_write_tokens", "output_tokens", "reasoning_tokens", "total_tokens"):
             kd[key] += int(u.get(key, 0) or 0)
         if c.get("cost_usd") is None and any(int(u.get(k, 0) or 0) for k in ("input_tokens", "output_tokens", "total_tokens")):
             unpriced_calls += 1  # model not in the price table -> cost unknown, never silently $0
@@ -892,6 +900,7 @@ def _write_outputs(
         "cached_hits": sum(1 for c in calls if c.get("cached")),
         "input_tokens": sum(int((c.get("usage") or {}).get("input_tokens", 0) or 0) for c in calls),
         "cached_input_tokens": sum(int((c.get("usage") or {}).get("cached_input_tokens", 0) or 0) for c in calls),
+        "cache_write_tokens": sum(int((c.get("usage") or {}).get("cache_write_tokens", 0) or 0) for c in calls),
         "output_tokens": sum(int((c.get("usage") or {}).get("output_tokens", 0) or 0) for c in calls),
         "reasoning_tokens": sum(int((c.get("usage") or {}).get("reasoning_tokens", 0) or 0) for c in calls),
         "total_tokens": sum(int((c.get("usage") or {}).get("total_tokens", 0) or 0) for c in calls),
@@ -976,13 +985,15 @@ def _write_outputs(
             "requests": summary_usage["requests"], "accepted": summary_usage["accepted"], "skipped": summary_usage["skipped"],
             "rejected": summary_usage["rejected"], "cached_hits": summary_usage["cached_hits"],
             "input_tokens": summary_usage["input_tokens"], "cached_input_tokens": summary_usage["cached_input_tokens"],
+            "cache_write_tokens": summary_usage["cache_write_tokens"],
             "output_tokens": summary_usage["output_tokens"], "reasoning_tokens": summary_usage["reasoning_tokens"],
             "cost_usd": summary_usage["cost_usd"], "cost_complete": summary_usage["cost_complete"],
             "unpriced_calls": summary_usage["unpriced_calls"],
             "batch": backend.name == "openai-batch" or bool(batch_ids),
             "batch_ids": batch_ids, "batches": batch_history,
             "batch_requests": summary_usage["batch_requests"],
-            "cost_basis": "batch (50% off standard rates)" if backend.name == "openai-batch" else "standard",
+            "resumed_batch_ids": sorted({str(b) for b in (getattr(backend, "_resumed_ids", None) or [])}),
+            "cost_basis": "batch (50% off standard rates; cache writes 1.25x input)" if backend.name == "openai-batch" else "standard (cache writes 1.25x input)",
         },
         "counts": {"total_candidates": len(rows), "by_kind": by_kind, "by_label_status": by_status, "by_topic": by_topic},
     }
@@ -1067,9 +1078,9 @@ def _reproduce_args(args: argparse.Namespace, lp: str, docs_path: Path, *, repla
         )
         if backend_flag == "openai-batch":
             poll = getattr(args, "batch_poll_interval", 10.0)
-            timeout = getattr(args, "batch_timeout", 7200.0)
+            timeout = getattr(args, "batch_timeout", 86400.0)
             if poll != 10.0:
                 parts.append(f"--batch-poll-interval {poll}")
-            if timeout != 7200.0:
+            if timeout != 86400.0:
                 parts.append(f"--batch-timeout {timeout}")
     return " ".join(parts)

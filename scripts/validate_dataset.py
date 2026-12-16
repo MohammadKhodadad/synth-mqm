@@ -205,6 +205,63 @@ def validate(dataset_dir: Path) -> list[str]:
     if llm_logged.get("backend") != manifest.get("config", {}).get("backend"):
         errors.append("manifest llm.backend != config.backend")
 
+    # failures.jsonl must equal usage.failures
+    try:
+        failures_file = [json.loads(line) for line in (dataset_dir / "failures.jsonl").open(encoding="utf-8") if line.strip()]
+    except Exception as exc:
+        failures_file = None
+        errors.append(f"failures.jsonl unreadable: {exc}")
+    if failures_file is not None and failures_file != usage.get("failures", []):
+        errors.append("failures.jsonl != usage.json failures")
+
+    # BETTER rows must not contain surviving no-op edits
+    for r in rows:
+        if r.get("candidate_kind") == "agent_improved":
+            for e in r.get("edits") or []:
+                if e.get("original") == e.get("improved"):
+                    errors.append(f"{r.get('record_id')}: surviving no-op edit in BETTER edits")
+
+    # prompt versions vs request ids (calls and row provenance)
+    pv = manifest.get("prompt_versions") or {}
+    for c in calls:
+        rid = str(c.get("request_id") or "")
+        if c.get("kind") == "improve" and pv.get("improve") and not rid.endswith(":" + str(pv["improve"])):
+            errors.append(f"usage call {rid!r}: improve prompt version mismatch (expected {pv.get('improve')!r})")
+        if c.get("kind") == "llm_perturb" and pv.get("perturb") and not rid.endswith(":" + str(pv["perturb"])):
+            errors.append(f"usage call {rid!r}: perturb prompt version mismatch (expected {pv.get('perturb')!r})")
+    for r in rows:
+        rid = r.get("record_id")
+        if r.get("candidate_kind") == "agent_improved":
+            prid = str((r.get("provenance") or {}).get("request_id") or "")
+            if pv.get("improve") and not prid.endswith(":" + str(pv["improve"])):
+                errors.append(f"{rid}: BETTER provenance request_id {prid!r} != prompt version {pv.get('improve')!r}")
+        if r.get("candidate_kind") == "llm_perturbed":
+            ld = (((r.get("annotations") or {}).get("llm") or {}).get("provenance") or {}).get("request_id")
+            prid = str(ld or "")
+            if pv.get("perturb") and not prid.endswith(":" + str(pv["perturb"])):
+                errors.append(f"{rid}: LLM provenance request_id {prid!r} != prompt version {pv.get('perturb')!r}")
+
+    # Batch provenance (only for openai-batch builds; replay/openai calls are not batched)
+    if llm_logged.get("backend") == "openai-batch":
+        batch_ids = set(llm_logged.get("batch_ids") or [])
+        batches = llm_logged.get("batches") or []
+        if not llm_logged.get("batch"):
+            errors.append("manifest llm.batch should be true for openai-batch builds")
+        for b in batches:
+            if b.get("status") != "completed":
+                errors.append(f"manifest batch {b.get('batch_id')}: status {b.get('status')!r} is not completed")
+            if b.get("batch_id") not in batch_ids:
+                errors.append(f"manifest batch {b.get('batch_id')} missing from llm.batch_ids")
+        for c in calls:
+            if c.get("cached"):
+                continue
+            if not c.get("batch") or not c.get("batch_id"):
+                errors.append(f"usage call {c.get('request_id')}: missing batch/batch_id provenance")
+            elif c.get("batch_id") not in batch_ids:
+                errors.append(f"usage call {c.get('request_id')}: batch_id {c.get('batch_id')} not in manifest batch_ids")
+        if summ.get("batch_requests") != sum(1 for c in calls if c.get("batch")):
+            errors.append("usage summary batch_requests != calls with batch=true")
+
     # required files
     for fname in ("manifest.json", "documents.jsonl", "candidates.jsonl", "usage.json", "failures.jsonl",
                   "audit_sheet.csv", "REPORT.md", "LICENSE-DATA.md", "reader.html"):

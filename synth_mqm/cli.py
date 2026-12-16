@@ -88,8 +88,11 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--max-semantic-retries", type=_nonneg_int("--max-semantic-retries"), default=2, help="semantic-validation retries for OpenAI calls (>= 0)")
     b.add_argument("--batch-poll-interval", type=_pos_float("--batch-poll-interval"), default=10.0,
                    help="seconds between Batch API status polls (default 10)")
-    b.add_argument("--batch-timeout", type=_pos_float("--batch-timeout"), default=7200.0,
-                   help="max seconds to wait for a Batch API job to finish (default 7200; API window is 24h)")
+    b.add_argument("--batch-timeout", type=_pos_float("--batch-timeout"), default=86400.0,
+                   help="max seconds to wait for a Batch API job to finish (default 86400 = the 24h API window)")
+    b.add_argument("--batch-resume", default=None,
+                   help="comma-separated Batch API job id(s) to resume from the batch journal instead of resubmitting "
+                        "(use the id printed on a previous batch timeout)")
 
     r = sub.add_parser("render", help="Render reader.html for a dataset folder or pilot folder")
     r.add_argument("path", help="dataset folder (documents.jsonl + candidates.jsonl + manifest.json) or pilot folder")

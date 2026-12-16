@@ -20,7 +20,7 @@ Copy-Item .env.example .env  # then edit .env: OPENAI_API_KEY=...
 
 # 3. tests & lint
 uv run pytest -q
-uv run ruff check synth_mqm tests scripts/build_replay_fixture.py scripts/make_reader.py scripts/validate_dataset.py
+uv run ruff check synth_mqm tests scripts/build_replay_fixture.py scripts/make_reader.py scripts/validate_dataset.py scripts/export_dataset.py
 
 # 4. build a dataset (live OpenAI gpt-6-luna via Batch API — 50% cheaper; separate queue, up to 24 h)
 uv run synth-mqm build-dataset --lp en2is --name wiki-5docs-en2is-v1 `
@@ -28,6 +28,8 @@ uv run synth-mqm build-dataset --lp en2is --name wiki-5docs-en2is-v1 `
   --backend openai-batch --model gpt-6-luna --reasoning-effort low `
   --llm-ops "negation,antonym,tense,aspect,hypernym,gender_pronoun,preposition_article,pos_shift,mask_infill,interrogative"
 # (use --backend openai for the synchronous Chat Completions path instead; same prompts/schemas/validators)
+# if a batch job times out, the error prints its batch id; resume it without resubmitting:
+#   ... same command ... --backend openai-batch --batch-resume batch_<id>
 
 # offline/deterministic rebuild from recorded responses (no API key needed)
 uv run synth-mqm build-dataset --lp en2is --name wiki-5docs-en2is-v1 `
@@ -36,13 +38,17 @@ uv run synth-mqm build-dataset --lp en2is --name wiki-5docs-en2is-v1 `
   --replay-provider subagent_fallback --replay-model subagent-fallback `
   --llm-ops "negation,antonym,tense,aspect,hypernym,gender_pronoun,preposition_article,pos_shift,mask_infill,interrogative"
 
+# validate + export a dataset folder as a deterministic zip + sha256 sidecar
+uv run python scripts\validate_dataset.py data\datasets\wiki-5docs-en2is-v1
+uv run python scripts\export_dataset.py data\datasets\wiki-5docs-en2is-v1
+
 # render a browsable HTML reader for a dataset folder (or legacy pilot folder)
 uv run synth-mqm render data\datasets\wiki-5docs-en2is-v1
 ```
 
 Prerequisites: the CX pilot acquisition stage has been run (`scripts/run_pilot.py --src en --tgt is`) producing `data/pilot/en2is/pilot_docs.jsonl`; `build-dataset` reads that by default (override with `--docs-jsonl`).
 
-> **API key note (2026-12-16):** the `OPENAI_API_KEY` present in the local `.env` returned `401 Your API key has expired` when tested against `gpt-6-luna`. The v1 dataset was therefore built with `--backend replay` from recorded subagent responses; those rows are provenance-labelled (`subagent_fallback`), not live luna calls. Replace the key in `.env` and rerun the `--backend openai-batch` (or `--backend openai`) command to regenerate with luna.
+> **Live luna status (2026-12-16):** the original `OPENAI_API_KEY` in `.env` had expired (401), so the first v1 dataset was built with `--backend replay` from recorded subagent responses (`subagent_fallback` provenance). The user then supplied a fresh key: live `gpt-6-luna` calls now work — a sync probe cost **$0.00643** and a Batch API probe (batch `batch_6b23092ebd94819093bfd837f3d42e51`, 1 request) cost **$0.00051** at batch rates. The dataset currently in `data/datasets/wiki-5docs-en2is-v1/` is still the replay-built fallback (163 rows, `backend: replay`, cost $0); a full live Batch build is in flight (the 4-request BETTER batch was still queued server-side after the first 2 h; timeout/journal/resume support is now in place — see `research/07-v1-build-report.md` §5).
 
 ## CLI
 
@@ -52,15 +58,15 @@ synth-mqm build-dataset --help
 synth-mqm render <dataset-or-pilot-folder>
 ```
 
-`build-dataset` options (see `--help`): `--lp`, `--name`, `--topics` (comma list, `auto`, or `none` with `--doc-ids`), `--doc-ids`, `--num-docs`, `--seed`, `--backend {openai,openai-batch,replay}`, `--model` (default `gpt-6-luna`), `--reasoning-effort`, `--replay-file`, `--replay-provider`, `--replay-model`, `--llm-ops` (`all`/`none`/comma list), `--no-llm`, `--improve-max-output-tokens`, `--perturb-max-output-tokens`, `--max-semantic-retries`, `--batch-poll-interval` (default 10 s), `--batch-timeout` (default 7200 s), `--docs-jsonl`, `--data-dir`, `--out-dir`.
+`build-dataset` options (see `--help`): `--lp`, `--name`, `--topics` (comma list, `auto`, or `none` with `--doc-ids`), `--doc-ids`, `--num-docs`, `--seed`, `--backend {openai,openai-batch,replay}`, `--model` (default `gpt-6-luna`), `--reasoning-effort`, `--replay-file`, `--replay-provider`, `--replay-model`, `--llm-ops` (`all`/`none`/comma list), `--no-llm`, `--improve-max-output-tokens`, `--perturb-max-output-tokens`, `--max-semantic-retries`, `--batch-poll-interval` (default 10 s), `--batch-timeout` (default 86400 s = the 24 h API window), `--batch-resume` (comma-separated batch id(s) to resume from the journal), `--docs-jsonl`, `--data-dir`, `--out-dir`.
 
-**Batch API (`--backend openai-batch`):** each LLM stage (BETTER, then LLM perturbations) is submitted as one Batch job: a JSONL file of Chat Completions requests (`custom_id` = request id) is uploaded, polled until `completed`, and its output/error files are parsed with the same cache, refusal/truncation/content-filter handling, validator-feedback retry rounds (failed items go into a follow-up batch) and parameter-style fallbacks as the sync path. Costs are computed at the 50%-discounted batch rates (`gpt-6-luna`: $0.05 in / $0.25 out / $1M, cached input $0.005); batch ids, request counts and input/output artifacts (`data/cache/llm_batch/`) are recorded in `manifest.json`/`usage.json`/`REPORT.md`. Limits: ≤ 50,000 requests and ≤ 200 MB per batch file; BETTER and LLM-perturb each wait for their batch to complete (5 + 50 requests for the default build).
+**Batch API (`--backend openai-batch`):** each LLM stage (BETTER, then LLM perturbations) submits its uncached requests as a Batch job (a JSONL file of Chat Completions requests with `custom_id` = request id; cache hits are not resubmitted). Jobs are polled until completion and output/error files are parsed with the same cache, refusal/truncation/content-filter handling, validator-feedback retry rounds (failed items go to a follow-up batch), per-request 400 parameter-style fallbacks and transient retries/backoff as the sync path. Per-request errors (error-file entries, non-retryable 400s, exhausted transient retries, missing outputs, non-completed jobs) become logged **rejected** outcomes with their usage/batch provenance instead of aborting the whole build; only batch-level auth/model/timeout failures abort. Batch ids, request ids, statuses and input/output/error artifacts are journaled under `data/cache/llm_batch/` **before and while polling** (`batch_journal.jsonl`), so a timed-out or killed job can be resumed by id (`--batch-resume batch_…`) without resubmitting. Costs are computed at the 50%-discounted batch rates (`gpt-6-luna`: $0.05 in / $0.25 out / $1M, cached input $0.005; cache writes 1.25× input) and batch provenance (ids, request counts, `batch: true`/`batch_id` per call including rejected ones) is recorded in `manifest.json`/`usage.json`/`REPORT.md`. Limits: ≤ 50,000 requests and ≤ 200 MB per batch file (guarded).
 
 ## What the pipeline does
 
 1. **Select topic-diverse documents** (`synth_mqm/topics.py`): fetch English Wikipedia categories + short description per article via the MediaWiki API (cached, retry/backoff on 429/5xx), classify with documented keyword rules into coarse topics (Medicine & Health, Business & economics, Geography & environment, History, Literature & writing, Film & media, Science & technology, Biography, Other), and pick one document per requested topic (deterministic ranking: primary-topic match → shortest source length → doc_id). `--doc-ids` bypasses selection; `--topics auto` picks distinct primary topics. Raw categories, scores and classification are stored per document and every row carries `topic`.
 2. **Base candidates:** `cx_pe` clean human post-edit (DEFAULT), `cx_mt` raw machine translation (unlabeled proxy), 15 deterministic perturbations (`perturbed`, gold-by-construction MQM errors) and 6 document-level stress variants (`doc_stress`).
-3. **BETTER (`agent_improved`):** one `gpt-6-luna` call per document (source + target with delimiter tags), Structured Outputs schema `{doc_id, improved_text, edits[{original, improved, category, severity, reason}]}`; validator checks exact substring application, reconstruction of `improved_text`, paragraph-break preservation, similarity ≥ 0.75, allowed categories/severities, no no-op edits; semantic failures are retried with validator feedback then recorded in `failures.jsonl`.
+3. **BETTER (`agent_improved`):** one `gpt-6-luna` call per document (source + target with delimiter tags), edit-only Structured Outputs schema `{doc_id, edits[{original, improved, category, severity, reason}]}` (prompt version `improve-v2`). The improved text is reconstructed mechanically by applying the edits to the DEFAULT target; validator checks unique verbatim originals, allowed category/severity + non-empty reason, paragraph-break preservation, similarity ≥ 0.75 (no rewrites); harmless no-op entries (`original == improved` with valid metadata) are ignored and counted (`ignored_noop_edits`). Legacy responses that also include `improved_text` are still accepted if that text equals the reconstructed text. Semantic failures are retried with validator feedback then recorded in `failures.jsonl` (with a bounded `response_excerpt`).
 4. **WORSE LLM perturbations (`llm_perturbed`):** one call per (document, op) on a deterministically selected unique prose sentence; 15-op DEMETR/SMAUG-derived catalogue in `synth_mqm/llm_perturb.py` (this 5-doc build uses 10 ops: negation, antonym, tense, aspect, hypernym, gender_pronoun, preposition_article, pos_shift, mask_infill, interrogative). Output may be `skip: true` when the op has no locus. Spans are computed mechanically from the edited sentence (word-boundary diff region) and validated (single line, similarity ≥ 0.55, no newline, no new bracket/mask chars, sentence unique in doc). Rows are `llm_generated_pending_audit`.
 5. **Outputs:** `documents.jsonl`, `candidates.jsonl`, `manifest.json` (config, counts, usage, hashes, selection, wiki metadata), `usage.json` (per-request tokens/cost/status), `failures.jsonl`, `audit_sheet.csv`, `REPORT.md`, `LICENSE-DATA.md`, `reader.html`. No MQM judge/annotation pass is run in this iteration.
 
@@ -86,7 +92,9 @@ Location: `data/datasets/wiki-5docs-en2is-v1/` (data is git-ignored; regenerate 
 | 3645134 | History | Timothy Snyder | 920 | 616 | MinT |
 | 2735663 | Literature & writing | Johan Harstad | 933 | 807 | MinT |
 
-Current build (built with `--backend replay` from recorded subagent responses because the `.env` key is expired — see the note above): **163 candidate rows** = 5 `cx_pe` + 5 `cx_mt` + 5 `agent_improved` + 72 deterministic `perturbed` + 46 `llm_perturbed` (pending audit) + 30 `doc_stress`; LLM ops: 10 (`gender_pronoun` accepted on 1/5 docs — `Hann`→`Hún` — and honestly skipped on 4/5 where the selected sentence has no gendered pronoun; `ne_swap` applies to 4/5 docs because `Marginal cost` has no named entity). Deterministic `sentence_truncate` 4/5 and `parenthetical_delete` 4/5 (no eligible locus in one doc). Export: `data/exports/wiki-5docs-en2is-v1.zip` (`sha256 f78e06ac462c6dee8f508b7c6a54f176d1788afa5db67e47d4db8cfbd96011be`).
+Current canonical build (replay v2): built with `--backend replay` from the recorded fixture regenerated for `improve-v2`; provenance says `subagent_fallback` (NOT live luna; see the live status note above): **163 candidate rows** = 5 `cx_pe` + 5 `cx_mt` + 5 `agent_improved` (61 claimed edits; validation rows include `ignored_noop_edits`) + 72 deterministic `perturbed` + 46 `llm_perturbed` (pending audit) + 30 `doc_stress`; prompt versions `improve-v2` / `perturb-v1`. LLM ops: 10 (`gender_pronoun` accepted on 1/5 docs — `Hann`→`Hún` — and honestly skipped on 4/5 where the selected sentence has no gendered pronoun; `ne_swap` applies to 4/5 docs because `Marginal cost` has no named entity). Deterministic `sentence_truncate` 4/5 and `parenthetical_delete` 4/5 (no eligible locus in one doc). A byte-identical archive of the replay build lives in `data/datasets/wiki-5docs-en2is-v1-replay/`.
+
+Exports (via `scripts/export_dataset.py`, deterministic zip + sidecar with the real zip name): `data/exports/wiki-5docs-en2is-v1.zip` (`sha256 7b1c7f0445d8d42191354f7de05e74b1e47e55e2b702ca892ea4f8f9eb1c558d`) and `data/exports/wiki-5docs-en2is-v1-replay.zip` (`sha256 1b2f61c1519927426aa03b26714e2d4861a33c5d1ba701308acd35b31cea00ab`). After the live Batch build completes it overwrites `wiki-5docs-en2is-v1`; re-run the validate + export commands and update `research/07`.
 
 See `data/datasets/wiki-5docs-en2is-v1/REPORT.md` for counts, yield per op, LLM backend provenance and reproduction commands, `manifest.json` for hashes/config and `research/07-v1-build-report.md` for the full build report. A browsable `reader.html` is generated with every build.
 
@@ -113,7 +121,8 @@ synth-mqm/
 ├─ scripts/
 │  ├─ run_pilot.py             # acquire/filter CX docs (stage 1; pilot)
 │  ├─ build_replay_fixture.py  # convert recorded agent outputs -> replay JSONL fixture
-│  ├─ validate_dataset.py      # dataset integrity validator (hashes, counts, spans, usage, secret scan)
+│  ├─ validate_dataset.py      # dataset integrity validator (hashes, counts, spans, usage, prompt versions, batch provenance, secret scan)
+│  ├─ export_dataset.py        # deterministic dataset zip + sha256 sidecar (+ round-trip verification)
 │  ├─ agent_improve.py         # prepare/ingest workflow for subagent-driven BETTER outputs (legacy/fallback)
 │  ├─ agent_perturb.py         # prepare/ingest workflow for subagent-driven LLM perturbation outputs
 │  ├─ add_doc_stress.py        # doc-level stress rows for pilot folders
@@ -132,7 +141,7 @@ synth-mqm/
 - `research/05-perturbation-methods-and-prompts.md` — exact recipes, models, parameters, validators and verbatim prompts from the source papers + repos.
 - `research/06-production-pipeline-research.md` — gpt-6-luna facts, Structured Outputs practices, topic taxonomy, scope decisions.
 - `research/07-v1-build-report.md` — what was built/run in the v1 iteration, results, issues, reviews.
-- `research/reviews/` — independent agent reviews (research/design, code, dataset) and how findings were addressed.
+- `research/reviews/` — independent agent reviews (research/design, code, dataset, QC/guide audit) and how findings were addressed.
 
 ## Notes
 

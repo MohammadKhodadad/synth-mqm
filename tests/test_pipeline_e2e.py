@@ -10,6 +10,7 @@ import pytest
 
 from synth_mqm import cli, topics
 from synth_mqm.llm_perturb import select_op_sentences
+from synth_mqm.pipeline import IMPROVE_PROMPT_VERSION
 
 WIKI_FIXTURE = {
     "Test Medicine": {
@@ -72,8 +73,8 @@ def _prepare_workspace(tmp_path: Path):
 
     fixture = tmp_path / "replay.jsonl"
     entries = [
-        {"request_id": "improve:en2is:m1:improve-v1", "response": {"doc_id": "m1", "improved_text": target1, "edits": []}},
-        {"request_id": "improve:en2is:e1:improve-v1", "response": {"doc_id": "e1", "improved_text": improved2, "edits": [
+        {"request_id": f"improve:en2is:m1:{IMPROVE_PROMPT_VERSION}", "response": {"doc_id": "m1", "improved_text": target1, "edits": []}},
+        {"request_id": f"improve:en2is:e1:{IMPROVE_PROMPT_VERSION}", "response": {"doc_id": "e1", "improved_text": improved2, "edits": [
             {"original": "price was low", "improved": "price was high", "category": "accuracy/mistranslation", "severity": "major", "reason": "source says high"}
         ]}},
         {"request_id": "perturb:en2is:m1:negation:perturb-v1", "response": {"edited_sentence": edited1, "note": "inserted not"}},
@@ -163,8 +164,8 @@ def test_e2e_replay_build_is_deterministic(tmp_path, monkeypatch):
     assert summ["cost_usd"] == 0.0 and summ["input_tokens"] == 0
     assert summ["by_kind"]["improve"]["accepted"] == 2
     assert summ["by_kind"]["llm_perturb"] == {"requests": 2, "accepted": 1, "skipped": 1, "rejected": 0, "input_tokens": 0,
-                                               "cached_input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
-                                               "total_tokens": 0, "cost_usd": 0.0}
+                                               "cached_input_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0,
+                                               "reasoning_tokens": 0, "total_tokens": 0, "cost_usd": 0.0}
     failures = [json.loads(line) for line in (out1 / "failures.jsonl").open(encoding="utf-8")]
     assert len(failures) == 1 and failures[0]["doc_id"] == "e1" and failures[0]["status"] == "skipped"
 
@@ -185,7 +186,7 @@ def test_e2e_replay_build_is_deterministic(tmp_path, monkeypatch):
 
     # BETTER rows have provenance provider/model/request_id; LLM rows carry original + edited sentence
     better = next(r for r in rows if r["candidate_kind"] == "agent_improved" and r["doc_id"] == "e1")
-    assert better["provenance"]["improver"] == "replay" and better["provenance"]["request_id"] == "improve:en2is:e1:improve-v1"
+    assert better["provenance"]["improver"] == "replay" and better["provenance"]["request_id"] == f"improve:en2is:e1:{IMPROVE_PROMPT_VERSION}"
     assert llm[0]["annotations"]["llm"]["original_sentence"] == sent1
     # reader shows backend provenance (replay is explicit)
     html = (out1 / "reader.html").read_text(encoding="utf-8")
@@ -459,6 +460,75 @@ def test_build_with_mocked_batch_backend_records_batch_provenance_and_discount(t
     # validator accepts the batch-built dataset
     validator = _load_validator()
     assert validator.validate(out) == []
+
+
+def _load_repo_script(name: str):
+    import importlib.util
+
+    repo_root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(name, repo_root / "scripts" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_export_dataset_zip_sidecar_and_verification(tmp_path):
+    exporter = _load_repo_script("export_dataset")
+    ds = tmp_path / "datasets" / "toy-ds"
+    ds.mkdir(parents=True)
+    (ds / "manifest.json").write_text('{"name": "toy-ds"}', encoding="utf-8")
+    (ds / "candidates.jsonl").write_text('{"a": 1}\n', encoding="utf-8")
+    (ds / "reader.html").write_text("<html></html>", encoding="utf-8")
+    zip_path, sha = exporter.export_zip(ds, tmp_path / "exports")
+    sidecar = (tmp_path / "exports" / "toy-ds.zip.sha256").read_text(encoding="ascii")
+    assert sidecar == f"{sha}  toy-ds.zip\n"
+    import hashlib
+    assert hashlib.sha256(zip_path.read_bytes()).hexdigest() == sha
+    assert exporter.verify_zip(ds, zip_path) == []
+    # deterministic: exporting again yields the same zip bytes/hash
+    zip2, sha2 = exporter.export_zip(ds, tmp_path / "exports2")
+    assert sha2 == sha and zip2.read_bytes() == zip_path.read_bytes()
+    # tampering with the dataset folder is detected
+    (ds / "manifest.json").write_text('{"name": "changed"}', encoding="utf-8")
+    assert exporter.verify_zip(ds, zip_path)
+
+
+def test_real_replay_fixture_builds_dataset(tmp_path):
+    """Regression test for the documented replay rebuild (skipped if gitignored data/ is absent)."""
+    repo = Path(__file__).resolve().parents[1]
+    fixture = repo / "data" / "replay" / "wiki-5docs-en2is-v1.replay.jsonl"
+    pilot_docs = repo / "data" / "pilot" / "en2is" / "pilot_docs.jsonl"
+    cache_dir = repo / "data" / "cache" / "wiki_meta"
+    if not (fixture.exists() and pilot_docs.exists() and cache_dir.exists()):
+        pytest.skip("local replay fixture/pilot data not present (gitignored data/)")
+    rids = {json.loads(line)["request_id"] for line in fixture.open(encoding="utf-8") if line.strip()}
+    from synth_mqm.pipeline import PERTURB_PROMPT_VERSION
+
+    imp = sorted(r for r in rids if r.startswith("improve:"))
+    per = sorted(r for r in rids if r.startswith("perturb:"))
+    assert len(imp) == 5 and all(r.endswith(":" + IMPROVE_PROMPT_VERSION) for r in imp)
+    assert len(per) == 50 and all(r.endswith(":" + PERTURB_PROMPT_VERSION) for r in per)
+    out = tmp_path / "out_real"
+    rc = cli.main([
+        "build-dataset", "--lp", "en2is", "--name", "wiki-5docs-en2is-v1",
+        "--topics", "Medicine & Health,Business & economics,Geography & environment,History,Literature & writing",
+        "--llm-ops", "negation,antonym,tense,aspect,hypernym,gender_pronoun,preposition_article,pos_shift,mask_infill,interrogative",
+        "--backend", "replay", "--replay-file", str(fixture),
+        "--replay-provider", "subagent_fallback", "--replay-model", "subagent-fallback", "--seed", "13",
+        "--data-dir", str(repo / "data"), "--out-dir", str(out),
+    ])
+    assert rc == 0
+    docs = [json.loads(line) for line in (out / "documents.jsonl").open(encoding="utf-8")]
+    rows = [json.loads(line) for line in (out / "candidates.jsonl").open(encoding="utf-8")]
+    assert len(docs) == 5 and len(rows) == 163
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["prompt_versions"] == {"improve": IMPROVE_PROMPT_VERSION, "perturb": PERTURB_PROMPT_VERSION}
+    kinds: dict[str, int] = {}
+    for r in rows:
+        kinds[r["candidate_kind"]] = kinds.get(r["candidate_kind"], 0) + 1
+    assert kinds["agent_improved"] == 5 and kinds["llm_perturbed"] == 46
+    assert _load_validator().validate(out) == []
 
 
 def test_missing_replay_entry_fails_cleanly(tmp_path, monkeypatch):

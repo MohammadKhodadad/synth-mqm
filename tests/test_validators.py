@@ -73,10 +73,23 @@ def test_improve_validator_accepts_and_rejects():
     ok, problems, _ = _validate_improve(dict(ok_payload, doc_id="d2"), target)
     assert not ok and any("doc_id mismatch" in p for p in problems)
 
-    # no-op edit
-    noop = {"doc_id": "d1", "improved_text": target, "edits": [{"original": "25", "improved": "25", "category": "accuracy/mistranslation", "severity": "major", "reason": "x"}]}
-    ok, problems, _ = _validate_improve(noop, target)
-    assert not ok and any("no-op" in p for p in problems)
+    # no-op edit is ignored (harmless "keep unchanged" entry) when its metadata is valid
+    noop = {"doc_id": "d1", "edits": [{"original": "25", "improved": "25", "category": "accuracy/mistranslation", "severity": "major", "reason": "x"}]}
+    ok, problems, info_noop = _validate_improve(noop, target)
+    assert ok, problems
+    assert info_noop["ignored_noop_edits"] == 1 and info_noop["n_edits"] == 0
+    assert info_noop["improved_text"] == target
+    # ... but a no-op with invalid metadata is still a validation problem
+    bad_noop = {"doc_id": "d1", "edits": [{"original": "25", "improved": "25", "category": "bad/cat", "severity": "major", "reason": "x"}]}
+    ok, problems, _ = _validate_improve(bad_noop, target)
+    assert not ok and any("category" in p for p in problems)
+
+    # edit-only contract (current live schema): improved_text is reconstructed from edits
+    edit_only = {"doc_id": "d1", "edits": [{"original": "25", "improved": "30", "category": "accuracy/mistranslation", "severity": "major", "reason": "source says 30"}]}
+    ok, problems, info_e = _validate_improve(edit_only, target)
+    assert ok, problems
+    assert info_e["improved_text"] == "The cost was 30 in 1990.\n\nThe second paragraph stays here."
+    assert info_e["reconstructs_improved_text"] is True and info_e["n_edits"] == 1
 
     # paragraph structure changed
     changed = {"doc_id": "d1", "improved_text": "The cost was 30 in 1990. The second paragraph stays here.", "edits": [{"original": "25", "improved": "30", "category": "accuracy/mistranslation", "severity": "major", "reason": "source says 30"}]}
@@ -88,13 +101,15 @@ def test_improve_validator_accepts_and_rejects():
     ok, problems, _ = _validate_improve(badcat, target)
     assert not ok and any("category" in p for p in problems) and any("severity" in p for p in problems)
 
-    # edits empty but improved differs -> rewrite
-    rewrite = {"doc_id": "d1", "improved_text": "The cost was 30 in 1990.\n\nThe second paragraph stays here.", "edits": []}
+    # a rewrite attempt (huge replacement edit) fails the similarity + paragraph guards
+    rewrite_text = "Completely different wording for the whole document with nothing preserved at all. Another unrelated closing paragraph."
+    rewrite = {"doc_id": "d1", "edits": [{"original": target, "improved": rewrite_text, "category": "style/awkward", "severity": "minor", "reason": "x"}]}
     ok, problems, _ = _validate_improve(rewrite, target)
-    assert not ok and any("edits is empty" in p for p in problems)
+    assert not ok and any("similarity too low" in p for p in problems) and any("paragraph structure" in p for p in problems)
 
     prompt = build_improve_user_prompt({"doc_id": "d1", "source_text": "src", "target_text": target, "source_lang": "en", "target_lang": "is", "meta": {}})
     assert "=== SOURCE (en) ===" in prompt and "=== TARGET (is) ===" in prompt
+    assert "Return JSON" in prompt and "improved_text" not in prompt
 
 
 def test_edited_sentence_validation_and_regions():

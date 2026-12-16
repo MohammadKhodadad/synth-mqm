@@ -40,13 +40,22 @@ def test_usage_normalisation_and_cost_math():
     }
     u = _normalize_usage(raw)
     assert u == {"input_tokens": 1_000_000, "output_tokens": 1_000_000, "total_tokens": 2_000_000,
-                 "cached_input_tokens": 200_000, "reasoning_tokens": 100_000}
+                 "cached_input_tokens": 200_000, "cache_write_tokens": 0, "reasoning_tokens": 100_000}
     # 800k uncached input * $0.10 + 200k cached * $0.01 + 1M output * $0.50 = 0.08 + 0.002 + 0.50
     assert estimate_cost_usd("gpt-6-luna", u) == pytest.approx(0.582)
     # Batch API is 50% cheaper on all token rates
     assert estimate_cost_usd("gpt-6-luna", u, batch=True) == pytest.approx(0.291)
     assert estimate_cost_usd("unknown-model", u) is None
     assert estimate_cost_usd("unknown-model", u, batch=True) is None
+    # cache writes are billed at 1.25x the input rate: 1M input (200k cached, 300k write, 500k regular)
+    # + 1M output => 500k*0.10 + 200k*0.01 + 300k*0.10*1.25 + 1M*0.50 = 0.05+0.002+0.0375+0.5 = 0.5895
+    w = _normalize_usage({
+        "prompt_tokens": 1_000_000, "completion_tokens": 1_000_000, "total_tokens": 2_000_000,
+        "prompt_tokens_details": {"cached_tokens": 200_000, "cache_write_tokens": 300_000},
+    })
+    assert w["cache_write_tokens"] == 300_000 and w["cached_input_tokens"] == 200_000
+    assert estimate_cost_usd("gpt-6-luna", w) == pytest.approx(0.5895)
+    assert estimate_cost_usd("gpt-6-luna", w, batch=True) == pytest.approx(0.29475)
     assert estimate_cost_usd("gpt-6-luna", {}) is None
     # responses-style keys
     u2 = _normalize_usage({"input_tokens": 10, "output_tokens": 5, "total_tokens": 15, "input_tokens_details": {"cached_tokens": 2}})
@@ -109,6 +118,8 @@ def test_json_schema_shapes_are_strict_objects():
         assert schema["type"] == "object"
         assert schema["additionalProperties"] is False
         assert set(schema["required"]) == set(schema["properties"].keys())
+    # the BETTER schema is edit-only; improved_text is reconstructed mechanically from edits
+    assert "improved_text" not in IMPROVE_SCHEMA["properties"] and "edits" in IMPROVE_SCHEMA["required"]
     assert "skip" in PERTURB_SCHEMA["required"]
     assert llm.DEFAULT_MODEL == "gpt-6-luna"
 
@@ -253,9 +264,10 @@ def _batch_ok(payload, *, prompt=1_000_000, completion=100_000, cached=0, reason
 class _FakeBatchClient:
     """Minimal stand-in for client.files + client.batches (Batch API)."""
 
-    def __init__(self, responder, *, polls_before_done=1):
+    def __init__(self, responder, *, polls_before_done=1, hold_in_progress=False):
         self.responder = responder
         self.polls_before_done = polls_before_done
+        self.hold_in_progress = hold_in_progress
         self.uploads: dict[str, str] = {}
         self.outputs: dict[str, str] = {}
         self.inputs: list[list[dict]] = []
@@ -316,7 +328,7 @@ class _FakeBatchClient:
     def _batches_retrieve(self, bid, **_kw):
         obj = self._batch_objs[bid]
         self._polls[bid] += 1
-        if self._polls[bid] >= self.polls_before_done:
+        if not self.hold_in_progress and self._polls[bid] >= self.polls_before_done:
             obj.status = "completed"
         return obj
 
@@ -433,7 +445,123 @@ def test_batch_backend_style_fallback_refusal_truncation_and_error_file(tmp_path
     assert isinstance(trunc, LLMValidationError) and "truncated" in str(trunc)
     assert trunc.usage["output_tokens"] == 1024
     assert trunc.cost_usd == pytest.approx((200 * 0.10 + 1024 * 0.50) / 1e6 * 0.5)
-    # a non-retryable request error reported in the error file aborts with an LLMError
+    # a non-retryable per-request error reported in the error file becomes a rejected outcome
+    # (build continues; batch provenance is kept) instead of aborting the whole build
     b2 = _batch_backend(tmp_path, responder)
-    with pytest.raises(llm.LLMError):
-        run_json_requests(b2, [JSONRequest("errfile", "SYS", "U", "s", {})])
+    res_err = run_json_requests(b2, [JSONRequest("errfile", "SYS", "U", "s", {})])
+    err = res_err["errfile"]
+    assert isinstance(err, LLMValidationError) and "failed" in str(err) and "bad prompt" in str(err)
+    assert err.batch is True and err.batch_id == b2.batch_history[0]["batch_id"]
+    assert str(err.problems).startswith("request_error")
+
+
+def test_batch_backend_timeout_journal_and_resume(tmp_path, monkeypatch):
+    monkeypatch.setattr(llm.time, "sleep", lambda *_: None)
+
+    def responder(cid, body):
+        return _batch_ok({"a": 1}, prompt=1000, completion=200)
+
+    client = _FakeBatchClient(responder, hold_in_progress=True)
+    batch_dir = tmp_path / "batch"
+    b1 = OpenAIBatchBackend(api_key="test-key", repo_root=tmp_path, batch_dir=batch_dir,
+                            poll_interval=0.0, batch_timeout=0.0)
+    b1.client = client
+    reqs = [JSONRequest("r1", "SYS", "U", "s", {"type": "object"})]
+    with pytest.raises(llm.LLMTransportError) as ei:
+        run_json_requests(b1, reqs)
+    msg = str(ei.value)
+    assert "--batch-resume" in msg and "batch_" in msg
+    assert b1.batch_history == []  # not completed yet
+    # the batch id + request ids were journaled BEFORE waiting (timeout/crash safe)
+    journal = [json.loads(line) for line in (batch_dir / "batch_journal.jsonl").read_text(encoding="utf-8").splitlines()]
+    created = next(j for j in journal if j.get("custom_ids") == ["r1"] and j.get("requests") == 1)
+    bid = created["batch_id"]
+    assert created["custom_ids"] == ["r1"] and created["requests"] == 1
+    assert bid in msg
+    assert any(j.get("status") == "wait_failed" for j in journal)
+
+    # resume by batch id: the batch has completed server-side; results are fetched without re-uploading
+    client.hold_in_progress = False
+    client._batch_objs[bid].status = "completed"
+    b2 = OpenAIBatchBackend(api_key="test-key", repo_root=tmp_path, batch_dir=batch_dir,
+                            poll_interval=0.0, batch_timeout=60.0, resume_batch_ids=[bid])
+    b2.client = client
+    res = run_json_requests(b2, reqs)
+    r1 = res["r1"]
+    assert isinstance(r1, ChatResponse) and r1.parsed == {"a": 1}
+    assert r1.batch is True and r1.batch_id == bid
+    assert b2._resumed_ids == [bid] and b2.batch_history[0]["resumed"] is True
+    assert b2.batch_history[0]["status"] == "completed"
+    assert len(client.inputs) == 1  # no new batch uploaded
+
+
+def test_batch_backend_failed_status_and_partial_output(tmp_path):
+    def responder(cid, body):
+        if cid == "ok":
+            return _batch_ok({"a": 1}, prompt=100, completion=10)
+        return None  # no output line for this request
+
+    client = _FakeBatchClient(responder)
+    orig_create = client._batches_create
+
+    def failing_create(*, input_file_id, endpoint, completion_window, **kw):
+        obj = orig_create(input_file_id=input_file_id, endpoint=endpoint, completion_window=completion_window, **kw)
+        obj.status = "failed"
+        return obj
+
+    client.batches.create = failing_create
+    client.hold_in_progress = True  # keep the terminal "failed" status instead of flipping to completed
+    b = OpenAIBatchBackend(api_key="test-key", repo_root=tmp_path, poll_interval=0.0)
+    b.client = client
+    res = run_json_requests(b, [JSONRequest("ok", "SYS", "U", "s", {"type": "object"}),
+                                JSONRequest("missing", "SYS", "U", "s", {"type": "object"})])
+    good, missing = res["ok"], res["missing"]
+    assert isinstance(good, ChatResponse) and good.parsed == {"a": 1} and good.batch is True
+    assert isinstance(missing, LLMValidationError) and "batch_status:failed" in str(missing.problems)
+    assert missing.batch is True and missing.batch_id == good.batch_id
+    assert b.batch_history[0]["status"] == "failed"
+
+
+def test_batch_backend_transient_upload_and_poll_retries(tmp_path, monkeypatch):
+    monkeypatch.setattr(llm.time, "sleep", lambda *_: None)
+
+    class _FlakyBatchClient(_FakeBatchClient):
+        def __init__(self, responder):
+            super().__init__(responder)
+            self.upload_attempts = 0
+            self.poll_attempts = 0
+            self.fail_upload = 1
+            self.fail_poll = 1
+
+        def _files_create(self, *, file, purpose):
+            self.upload_attempts += 1
+            if self.fail_upload > 0:
+                self.fail_upload -= 1
+                raise _api_error(openai.RateLimitError, 429, "rate limited upload")
+            return super()._files_create(file=file, purpose=purpose)
+
+        def _batches_retrieve(self, bid, **kw):
+            self.poll_attempts += 1
+            if self.fail_poll > 0:
+                self.fail_poll -= 1
+                raise _api_error(openai.RateLimitError, 429, "rate limited poll")
+            return super()._batches_retrieve(bid, **kw)
+
+    client = _FlakyBatchClient(lambda cid, body: _batch_ok({"ok": True}, prompt=10, completion=5))
+    b = OpenAIBatchBackend(api_key="test-key", repo_root=tmp_path, poll_interval=0.0, max_retries=3)
+    b.client = client
+    res = run_json_requests(b, [JSONRequest("r1", "SYS", "U", "s", {"type": "object"})])
+    assert isinstance(res["r1"], ChatResponse)
+    assert client.upload_attempts == 2 and client.poll_attempts == 2
+
+
+def test_batch_backend_style_value_error_does_not_flip_style(tmp_path):
+    def responder(cid, body):
+        return 400, {"error": {"message": "Invalid value for 'temperature': must be between 0 and 2"}}
+
+    b = _batch_backend(tmp_path, responder, max_semantic_retries=0)
+    b._style["use_temperature"] = True
+    res = run_json_requests(b, [JSONRequest("r1", "SYS", "U", "s", {"type": "object"})])
+    err = res["r1"]
+    assert isinstance(err, LLMValidationError) and "bad_request" in str(err.problems)
+    assert b._style["use_temperature"] is True and b._style["schema_mode"] == "json_schema"
