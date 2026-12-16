@@ -20,9 +20,13 @@ synth-mqm/
 │  ├─ scoring.py   # WMT-style MQM weights + length-normalised doc scores
 │  └─ render.py    # draft "score at the end" rendering
 ├─ scripts/
-│  └─ run_pilot.py # end-to-end pilot: docs + clean PE + raw MT + perturbed candidates + reports
-└─ data/           # gitignored: raw dumps, processed docs, pilot outputs
+│  ├─ run_pilot.py     # end-to-end pilot: docs + clean PE + raw MT + perturbed candidates + reports
+│  ├─ agent_improve.py # prepare/ingest the BETTER tier (agent minimal-edit improvement over DEFAULT PE)
+│  └─ make_reader.py   # readable HTML reader: ladder BETTER → DEFAULT → WORSE, edits, tri-view, candidates
+└─ data/           # gitignored: raw dumps, processed docs, pilot outputs, reader.html
 ```
+
+Per doc quality ladder: **BETTER** (agent-improved PE with claimed MQM edit rationales) → **DEFAULT** (published human post-edited CX translation) → **WORSE** (perturbed copies with exact gold MQM errors). See `research/03-pilot-results.md` §9.
 
 ## Quick start
 

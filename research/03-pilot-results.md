@@ -124,3 +124,40 @@ pip install -r requirements.txt
 python scripts/run_pilot.py --src en --tgt is                 # 21 docs, 231 candidates
 python scripts/run_pilot.py --src en --tgt cs --max-docs 12 --min-source-words 800
 ```
+
+## 9. Quality ladder: BETTER / DEFAULT / WORSE (agent improver demo)
+
+Per document we now define a three-tier ladder:
+
+| Tier | Source of text | Labels / status |
+|---|---|---|
+| **BETTER** | Agent "improver" pass over DEFAULT against the source: conservative, minimal edits, each with an MQM category, severity and rationale | `agent_claimed_improvement` — rationales only, **not yet independently judged** |
+| **DEFAULT** | Published human post-edited CX translation (`target_text`) | `clean_seed_assumed` (0 penalty baseline) |
+| **WORSE** | Perturbed copies of DEFAULT (9 ops, one gold error each) | `gold_by_construction` — exact span, type, severity, weight |
+
+`scripts/agent_improve.py` has two subcommands:
+
+- `prepare --lp en2is --doc-ids ...` writes `data/pilot/<lp>/improve/input/{docs.jsonl, INSTRUCTIONS.md}` and creates `improve/output/`.
+- `ingest --lp en2is` validates each `improve/output/<doc_id>.json` (doc_id match, each `original` occurs exactly once, sequential application reproduces `improved_text`, allowed categories/severities, paragraph breaks preserved), computes word-diff stats and writes `data/pilot/<lp>/agent_improved.jsonl` (tier `better`, `candidate_text`, `default_text`, `edits`, `validation`, `provenance`).
+
+### Demo run (en→is, 3 docs, one general subagent)
+
+| Doc | Title | Edits claimed | Valid / reconstructs | Paragraph breaks | Word similarity | Changed words |
+|---|---|---:|---|---|---:|---:|
+| 1288174 | Heyrnarfræði (Audiology) | 11 | 11/11 ✓ / ✓ | same | 0.916 | 59 |
+| 2096638 | Jaðarkostnaður (Marginal cost) | 10 | 10/10 ✓ / ✓ | same | 0.937 | 49 |
+| 2044571 | Bernardo O'Higgins þjóðgarður | 17 | 17/17 ✓ / ✓ | same | 0.944 | 35 |
+
+All 38 edits passed validation with 0 problems. Examples of claimed fixes (spot-checked against the source):
+
+- 1288174: restores omitted "otoacoustic emission measurements", "vestibular" and "peer-reviewed"; fixes `óeðlilegt virkni heyrnarbrauta` → `óeðlileg virkni í jafnvægiskerfinu`; punctuation/grammar fixes.
+- 2096638: `Í mögum tilfellum` → `Í mörgum tilfellum`; `jafna 1` → `mynd 1` (source has "Figure 1", no "equation"); restores "even building size is chosen to fit the desired output"; corrects a source-absent addition.
+- 2044571: `Andes condor` → `andenkondór`; `Nothofalus` → `Nothofagus`; `grandað` → `nægja til að vagga` for "rock larger vessels"; `á mörkum garðsins` → `á strönd þjóðgarðsins`.
+
+The improver reported uncertainty on some term choices (e.g. Icelandic terms for "otoacoustic emissions", "hyperacusis", "misophonia") and deliberately left some larger missing chunks untouched because they exceed minimal edit spans.
+
+**Important caveat:** BETTER quality is claimed by the same agent that made the edits; it has not been checked by an independent judge/model or a human. The next step is a separate verification pass (different model/vendor or human) scoring BETTER and DEFAULT against the source on the MQM rubric, and only then treating the ordering BETTER > DEFAULT as verified.
+
+### Viewing
+
+`scripts/make_reader.py --lp en2is` renders `data/pilot/en2is/reader.html` with the ladder (BETTER → DEFAULT → WORSE) per doc, the claimed-edit table (original → improved, category/severity pill, rationale), the full BETTER text, the section-by-section source/MT/PE tri-view and the 9 gold perturbed candidates. Run it after `ingest`; reload the browser tab.
