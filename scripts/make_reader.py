@@ -1,0 +1,281 @@
+"""Render a human-readable HTML reader for a pilot language pair.
+
+Usage: python scripts/make_reader.py --lp en2is   (or en2cs)
+Reads  data/pilot/<lp>/{pilot_docs.jsonl, pilot_candidates.jsonl, summary.json}
+Writes data/pilot/<lp>/reader.html
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from synth_mqm.perturb import PERTURBATIONS, split_sentences  # noqa: E402
+from synth_mqm.render import annotation_line  # noqa: E402
+
+CSS = """
+:root { --bg:#f7f7f5; --card:#fff; --ink:#1f2328; --muted:#6b7280; --line:#e3e5e8;
+        --accent:#1a5fb4; --mark:#ffe08a; --del:#ffd0d0; --major:#b45309; --minor:#2563eb; --critical:#b91c1c; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.55 -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+header.top { background:#14213d; color:#fff; padding:26px 34px 20px; }
+header.top h1 { margin:0 0 6px; font-size:24px; letter-spacing:-.2px; }
+header.top p { margin:4px 0; color:#c9d3e6; font-size:13.5px; }
+.wrap { max-width: 1560px; margin: 0 auto; padding: 22px 30px 80px; }
+.grid2 { display:grid; grid-template-columns: 320px 1fr; gap: 24px; align-items:start; }
+@media (max-width: 1100px) { .grid2 { grid-template-columns: 1fr; } }
+aside.toc { position: sticky; top: 14px; background: var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 14px 10px; max-height: calc(100vh - 40px); overflow:auto; }
+aside.toc h3 { margin:0 0 8px; font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); }
+aside.toc ol { margin:0; padding-left:20px; }
+aside.toc li { margin:5px 0; }
+aside.toc a { color: var(--accent); text-decoration:none; }
+aside.toc a:hover { text-decoration:underline; }
+aside.toc .w { color: var(--muted); font-size:12px; }
+button { cursor:pointer; border:1px solid var(--line); background:#fff; border-radius:7px; padding:6px 10px; font-size:13px; }
+button:hover { background:#f0f2f5; }
+.controls { display:flex; gap:10px; margin-bottom:14px; flex-wrap:wrap; }
+.stats { display:flex; gap:10px; flex-wrap:wrap; margin: 8px 0 18px; }
+.stat { background:var(--card); border:1px solid var(--line); border-radius:9px; padding:10px 14px; min-width:130px; }
+.stat .v { font-size:20px; font-weight:650; }
+.stat .l { font-size:12px; color:var(--muted); }
+details.doc { background:var(--card); border:1px solid var(--line); border-radius:12px; margin: 0 0 18px; overflow:hidden; }
+details.doc > summary { cursor:pointer; padding:16px 20px; list-style:none; display:flex; gap:12px; align-items:baseline; flex-wrap:wrap; }
+details.doc > summary::-webkit-details-marker { display:none; }
+details.doc > summary .arrow { transition: transform .15s; display:inline-block; color:var(--muted); }
+details.doc[open] > summary .arrow { transform: rotate(90deg); }
+details.doc > summary h2 { margin:0; font-size:19px; display:inline; }
+details.doc .body { padding: 4px 20px 22px; border-top:1px solid var(--line); }
+.badges { display:flex; gap:6px; flex-wrap:wrap; margin: 10px 0 12px; }
+.badge { font-size:12px; background:#eef2f7; color:#334155; border-radius:999px; padding:3px 9px; border:1px solid #dbe3ee; }
+.badge.eng { background:#eefaf2; border-color:#cdebd8; color:#166534; }
+.badge.pe { background:#fff7e6; border-color:#f3dfb5; color:#92400e; }
+.links a { color:var(--accent); text-decoration:none; font-size:13.5px; margin-right:14px; }
+.links a:hover { text-decoration:underline; }
+h3.sec-title { font-size:14px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin: 20px 0 8px; }
+.sec { border:1px solid var(--line); border-radius:9px; margin-bottom:10px; overflow:hidden; background:#fff; }
+.sec-h { font-size:12px; color:var(--muted); padding:5px 11px; background:#f6f8fa; border-bottom:1px solid var(--line); font-family: ui-monospace, Consolas, monospace; }
+.tri { display:grid; grid-template-columns: 1fr 1fr 1fr; }
+@media (max-width: 1000px) { .tri { grid-template-columns: 1fr; } }
+.col { padding: 10px 13px 12px; border-right:1px solid var(--line); min-width:0; }
+.col:last-child { border-right:none; }
+.col-h { font-size:11.5px; font-weight:650; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin-bottom:5px; }
+.col.src .col-h { color:#475569; } .col.mt .col-h { color:#9a3412; } .col.pe .col-h { color:#166534; }
+.txt { white-space: pre-wrap; font-size:13.8px; line-height:1.5; overflow-wrap:anywhere; }
+.txt.empty { color:#9ca3af; font-style:italic; }
+.cand { border:1px solid var(--line); border-radius:9px; padding: 10px 13px 11px; margin-bottom:9px; background:#fff; }
+.cand-head { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:6px; font-size:13px; }
+code.op { background:#111827; color:#f9fafb; padding:2px 7px; border-radius:5px; font-size:12.5px; }
+.pill { border-radius:999px; padding:2px 9px; font-size:12px; font-weight:600; border:1px solid; }
+.pill.major { background:#fff4e5; color:var(--major); border-color:#f5d5a8; }
+.pill.minor { background:#eef4ff; color:var(--minor); border-color:#c9d8f5; }
+.pill.critical { background:#feecec; color:var(--critical); border-color:#f3c1c1; }
+.weight { color:var(--muted); font-size:12.5px; }
+.ctx { font-size:14px; line-height:1.6; margin: 4px 0 5px; }
+mark { background:var(--mark); padding: 1px 2px; border-radius:3px; font-weight:600; }
+mark.del { background:var(--del); font-weight:600; }
+.cand .meta { font-size:12.5px; color:var(--muted); }
+.cand pre { margin:6px 0 0; background:#f6f8fa; border:1px solid var(--line); border-radius:6px; padding:6px 9px; font-size:12px; overflow-x:auto; white-space:pre-wrap; }
+.note { background:#fff8e6; border:1px solid #f3dfb5; color:#7c4a03; border-radius:9px; padding:10px 13px; font-size:13.5px; margin: 10px 0 16px; }
+footer { color:var(--muted); font-size:12.5px; margin-top:30px; }
+"""
+
+
+def esc(s: Any) -> str:
+    return html.escape("" if s is None else str(s))
+
+
+def context_html(text: str, err: Dict[str, Any], width: int = 220) -> str:
+    """Return escaped context around the error with the perturbed span highlighted."""
+    s, e = err["span_start"], err["span_end"]
+    target = None
+    for sent in split_sentences(text):
+        if sent.start <= s <= sent.end and len(sent.text) >= 20:
+            target = sent
+            break
+    if target is None:
+        a, b = max(0, s - width), min(len(text), e + width)
+        prefix, suffix = text[a:s], text[e:b]
+        if a > 0:
+            prefix = "…" + prefix
+        if b < len(text):
+            suffix = suffix + "…"
+    else:
+        prefix, suffix = text[target.start:s], text[e:target.end]
+        if len(prefix) > width:
+            prefix = "…" + prefix[-width:]
+        if len(suffix) > width:
+            suffix = suffix[:width] + "…"
+    mid = text[s:e]
+    if mid:
+        marked = f"<mark>{esc(mid)}</mark>"
+    else:
+        removed = err.get("removed_text") or ""
+        shown = removed[:180] + ("…" if len(removed) > 180 else "")
+        marked = f"<mark class=\"del\">⟦removed: {esc(shown)}⟧</mark>"
+    return esc(prefix) + marked + esc(suffix)
+
+
+def render_reader(lp: str, out_dir: Path) -> Path:
+    docs = [json.loads(l) for l in (out_dir / "pilot_docs.jsonl").open(encoding="utf-8")]
+    rows = [json.loads(l) for l in (out_dir / "pilot_candidates.jsonl").open(encoding="utf-8")]
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    src_lang = lp.split("2")[0]
+    tgt_lang = lp.split("2")[1]
+
+    by_doc: Dict[str, List[Dict[str, Any]]] = {}
+    for r in rows:
+        by_doc.setdefault(r["doc_id"], []).append(r)
+
+    funnel = summary["funnel"]
+    sel = summary["selected_stats"]
+    parts: List[str] = []
+    parts.append("<!doctype html><html lang='en'><head><meta charset='utf-8'>")
+    parts.append(f"<title>synth-mqm pilot reader — {lp}</title><style>{CSS}</style></head><body>")
+    parts.append("<header class='top'>")
+    parts.append(f"<h1>synth-mqm pilot reader — {esc(lp)}</h1>")
+    parts.append(
+        f"<p>Wikipedia Content Translation corpus (snapshot {esc(summary['snapshot'])}) · "
+        f"{funnel['docs_in_pilot']} long docs (of {funnel['docs_passing_filters']} passing filters, {funnel['docs_reconstructed']} reconstructed) · "
+        f"{summary['candidates']['total_rows']} candidate rows "
+        f"({summary['candidates']['by_kind'].get('cx_pe', 0)} PE, {summary['candidates']['by_kind'].get('cx_mt', 0)} raw MT, "
+        f"{summary['candidates']['by_kind'].get('perturbed', 0)} perturbed with gold MQM labels)</p>")
+    parts.append("<p>Texts are CC BY-SA 4.0 (Wikipedia / Wikimedia Content Translation). Every doc links to its source and target article. "
+                 "Perturbations edit a copy of the human post-edited target; the raw MT column is unlabeled (no LLM judge run yet).</p>")
+    parts.append("</header><div class='wrap'>")
+
+    # Stat cards
+    def st_card(v: str, l: str) -> str:
+        return f"<div class='stat'><div class='v'>{esc(v)}</div><div class='l'>{esc(l)}</div></div>"
+
+    parts.append("<div class='stats'>")
+    parts.append(st_card(str(funnel["docs_in_pilot"]), "docs in pilot"))
+    parts.append(st_card(str(summary["candidates"]["total_rows"]), "candidate rows"))
+    parts.append(st_card(str(summary["candidates"]["by_kind"].get("perturbed", 0)), "gold perturbed candidates"))
+    sw = sel["source_words"]
+    parts.append(st_card(f"{sw['median']:g} / {sw['max']:g}", "source words median / max"))
+    parts.append(st_card(f"{sel['pe_edit_rate_mt_to_target']['median']:g}", "PE edit-rate median (proxy)"))
+    parts.append(st_card(", ".join(f"{k} {v}" for k, v in sel["mt_engines"].items()), "MT engines (sections)"))
+    parts.append("</div>")
+
+    parts.append("<div class='controls'><button onclick=\"document.querySelectorAll('details.doc').forEach(d=>d.open=true)\">Expand all</button>"
+                 "<button onclick=\"document.querySelectorAll('details.doc').forEach(d=>d.open=false)\">Collapse all</button></div>")
+
+    # TOC
+    toc = ["<aside class='toc'><h3>Documents</h3><ol>"]
+    for i, d in enumerate(docs):
+        meta = d.get("meta") or {}
+        toc.append(
+            f"<li><a href='#doc-{esc(d['doc_id'])}'>{esc(meta.get('targetTitle') or d['doc_id'])}</a> "
+            f"<span class='w'>{d['stats']['source_words']}w</span></li>")
+    toc.append("</ol></aside>")
+    parts.append("<div class='grid2'>" + "".join(toc) + "<main>")
+
+    for i, d in enumerate(docs):
+        meta = d.get("meta") or {}
+        s = d["stats"]
+        did = d["doc_id"]
+        doc_rows = by_doc.get(did, [])
+        pert_rows = {r["perturbation"]: r for r in doc_rows if r.get("candidate_kind") == "perturbed"}
+        open_attr = " open" if i == 0 else ""
+        parts.append(f"<details class='doc' id='doc-{esc(did)}'{open_attr}>")
+        parts.append("<summary><span class='arrow'>▶</span>")
+        parts.append(f"<h2>{esc(meta.get('targetTitle') or did)}</h2>")
+        parts.append(f"<span class='muted' style='color:#6b7280'>({esc(meta.get('sourceTitle') or '')})</span></summary>")
+        parts.append("<div class='body'>")
+        links = []
+        if meta.get("sourceURL"):
+            links.append(f"<a href='{esc(meta['sourceURL'])}' target='_blank' rel='noopener'>source article ↗</a>")
+        if meta.get("targetURL"):
+            links.append(f"<a href='{esc(meta['targetURL'])}' target='_blank' rel='noopener'>target article ↗</a>")
+        links.append(f"<span class='muted'>doc_id {esc(did)} · published {esc(meta.get('publishedDate') or '?')}</span>")
+        parts.append("<div class='links'>" + "".join(links) + "</div>")
+        badges = [
+            f"<span class='badge'>{s['source_words']} source words</span>",
+            f"<span class='badge'>{s['target_words']} target words</span>",
+            f"<span class='badge'>{s['n_source_sections']} sections</span>",
+            f"<span class='badge'>MT coverage {s['mt_coverage_words']}</span>",
+            f"<span class='badge pe'>PE edit rate (proxy) {s['pe_edit_rate_mt_to_target']}</span>",
+            f"<span class='badge eng'>MT: {esc(', '.join(f'{k} ×{v}' for k, v in s['mt_engines'].items()) or 'none')}</span>",
+        ]
+        parts.append("<div class='badges'>" + "".join(badges) + "</div>")
+
+        # section-by-section tri-view
+        parts.append("<h3 class='sec-title'>Source · raw MT · human post-edited translation (section by section)</h3>")
+        for sec in d["sections"]:
+            src_t = sec.get("source") or ""
+            mt_t = sec.get("mt")
+            tgt_t = sec.get("target") or ""
+            if not (src_t or mt_t or tgt_t):
+                continue
+            mt_html = f"<div class='txt'>{esc(mt_t)}</div>" if mt_t else "<div class='txt empty'>— no MT used in this section —</div>"
+            eng = f" <span style='text-transform:none'>· {esc(sec.get('mt_engine'))}</span>" if sec.get("mt_engine") else ""
+            parts.append(
+                "<div class='sec'>"
+                f"<div class='sec-h'>§{sec['seq'] + 1} · {esc(sec.get('section_id'))} · "
+                f"{len(src_t.split())} src words / {len((mt_t or '').split())} MT words / {len(tgt_t.split())} target words</div>"
+                "<div class='tri'>"
+                f"<div class='col src'><div class='col-h'>Source ({esc(src_lang)})</div><div class='txt'>{esc(src_t) or '<span class=empty>—</span>'}</div></div>"
+                f"<div class='col mt'><div class='col-h'>Raw MT{eng}</div>{mt_html}</div>"
+                f"<div class='col pe'><div class='col-h'>Human post-edited translation ({esc(tgt_lang)})</div><div class='txt'>{esc(tgt_t) or '<span class=empty>—</span>'}</div></div>"
+                "</div></div>"
+            )
+
+        # perturbations
+        parts.append("<h3 class='sec-title'>Perturbed candidates (applied to the human post-edited text) — gold MQM labels by construction</h3>")
+        for kind, spec in PERTURBATIONS.items():
+            r = pert_rows.get(kind)
+            if not r:
+                continue
+            err = r["annotations"]["errors"][0]
+            sev = err["severity"]
+            orig = err.get("original_span_text")
+            removed = err.get("removed_text")
+            meta_bits = []
+            if orig is not None:
+                meta_bits.append(f"original <code>{esc(orig[:160])}</code> → <mark>{esc((err.get('span_text') or '')[:160])}</mark>")
+            if removed:
+                meta_bits.append(f"removed <code>{esc(removed[:160])}</code>")
+            meta_bits.append(f"offsets {err['span_start']}–{err['span_end']}")
+            meta_bits.append(f"origin: {esc(spec['research'])}")
+            parts.append(
+                "<div class='cand'>"
+                f"<div class='cand-head'><code class='op'>{esc(kind)}</code>"
+                f"<span class='pill {esc(sev)}'>{esc(err['type'])} · {esc(sev)}</span>"
+                f"<span class='weight'>weight {err['weight']:g} · penalty_total {r['annotations']['scores']['penalty_total']:g} · per-1k-words {r['annotations']['scores']['penalty_per_1k_words']:g} · raw score {r['annotations']['scores']['raw_quality_score_0_100']:g}/100</span></div>"
+                f"<div class='ctx'>{context_html(r['candidate_text'], err)}</div>"
+                f"<div class='meta'>{' · '.join(meta_bits)}</div>"
+                f"<pre>{esc(annotation_line(r['annotations']['errors'], r['annotations']['scores']))}</pre>"
+                "</div>"
+            )
+        parts.append("</div></details>")
+
+    parts.append("</main></div>")
+    parts.append("<footer>Generated by scripts/make_reader.py from data/pilot/" + esc(lp) + "/. "
+                 "Source texts: Wikipedia / Wikimedia Content Translation, CC BY-SA 4.0.</footer>")
+    parts.append("</div></body></html>")
+
+    out = out_dir / "reader.html"
+    out.write_text("".join(parts), encoding="utf-8")
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--lp", required=True, help="e.g. en2is or en2cs")
+    ap.add_argument("--data-dir", default=str(REPO_ROOT / "data"))
+    args = ap.parse_args()
+    out_dir = Path(args.data_dir) / "pilot" / args.lp
+    out = render_reader(args.lp, out_dir)
+    print(out, out.stat().st_size)
+
+
+if __name__ == "__main__":
+    main()
