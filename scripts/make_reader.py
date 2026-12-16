@@ -85,6 +85,21 @@ mark.del { background:var(--del); font-weight:600; }
 .cand pre { margin:6px 0 0; background:#f6f8fa; border:1px solid var(--line); border-radius:6px; padding:6px 9px; font-size:12px; overflow-x:auto; white-space:pre-wrap; }
 .note { background:#fff8e6; border:1px solid #f3dfb5; color:#7c4a03; border-radius:9px; padding:10px 13px; font-size:13.5px; margin: 10px 0 16px; }
 footer { color:var(--muted); font-size:12.5px; margin-top:30px; }
+.ladder { display:grid; grid-template-columns: repeat(3, 1fr); gap:10px; margin: 12px 0 6px; }
+@media (max-width: 900px) { .ladder { grid-template-columns: 1fr; } }
+.tier { border-radius:9px; padding:9px 12px; border:1px solid var(--line); background:#fff; }
+.tier.better { background:#eefaf2; border-color:#bfe6cc; }
+.tier.default { background:#f3f6fb; border-color:#cfdcee; }
+.tier.worse { background:#fff4f0; border-color:#f3cdbf; }
+.tier-h { font-size:12px; font-weight:750; letter-spacing:.07em; }
+.tier.better .tier-h { color:#166534; } .tier.default .tier-h { color:#1e3a8a; } .tier.worse .tier-h { color:#9a3412; }
+.tier-t { font-size:13.5px; margin-top:2px; } .tier-d { font-size:12px; color:var(--muted); }
+.badge.better { background:#eefaf2; border-color:#bfe6cc; color:#166534; }
+table.edits { width:100%; border-collapse:collapse; font-size:13.2px; margin:8px 0 4px; }
+table.edits th { text-align:left; font-size:11.5px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); padding:5px 8px; border-bottom:1px solid var(--line); }
+table.edits td { vertical-align:top; padding:7px 8px; border-bottom:1px solid var(--line); }
+del { background:#feecec; color:#8a1c1c; text-decoration:line-through; padding:0 2px; border-radius:3px; }
+ins { background:#e6f7ea; color:#14532d; text-decoration:none; padding:0 2px; border-radius:3px; font-weight:600; }
 """
 
 
@@ -127,6 +142,10 @@ def render_reader(lp: str, out_dir: Path) -> Path:
     docs = [json.loads(l) for l in (out_dir / "pilot_docs.jsonl").open(encoding="utf-8")]
     rows = [json.loads(l) for l in (out_dir / "pilot_candidates.jsonl").open(encoding="utf-8")]
     summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    improved_path = out_dir / "agent_improved.jsonl"
+    improved: Dict[str, Dict[str, Any]] = {}
+    if improved_path.exists():
+        improved = {r["doc_id"]: r for r in (json.loads(l) for l in improved_path.open(encoding="utf-8"))}
     src_lang = lp.split("2")[0]
     tgt_lang = lp.split("2")[1]
 
@@ -150,6 +169,15 @@ def render_reader(lp: str, out_dir: Path) -> Path:
     parts.append("<p>Texts are CC BY-SA 4.0 (Wikipedia / Wikimedia Content Translation). Every doc links to its source and target article. "
                  "Perturbations edit a copy of the human post-edited target; the raw MT column is unlabeled (no LLM judge run yet).</p>")
     parts.append("</header><div class='wrap'>")
+
+    if improved:
+        parts.append(
+            "<div class='note'><b>Quality ladder per document:</b> "
+            "<b>BETTER</b> (agent-improved translation, minimal edits with rationales; claimed, pending independent judge) → "
+            "<b>DEFAULT</b> (published human post-edited CX translation, assumed clean seed) → "
+            "<b>WORSE</b> (perturbed copies of DEFAULT with exact gold MQM errors). "
+            "The raw MT column in the tri-view is the original CX machine translation (unlabeled, proxy stats only).</div>"
+        )
 
     # Stat cards
     def st_card(v: str, l: str) -> str:
@@ -207,8 +235,47 @@ def render_reader(lp: str, out_dir: Path) -> Path:
         ]
         parts.append("<div class='badges'>" + "".join(badges) + "</div>")
 
+        # quality ladder + BETTER (agent-improved) block
+        imp = improved.get(did)
+        n_pert = len(pert_rows)
+        imp_desc = f"{imp['validation']['n_edits']} claimed edits" if imp else "agent-improver not run on this doc"
+        parts.append(
+            "<div class='ladder'>"
+            f"<div class='tier better'><div class='tier-h'>BETTER</div><div class='tier-t'>agent-improved translation</div><div class='tier-d'>{esc(imp_desc)}</div></div>"
+            "<div class='tier default'><div class='tier-h'>DEFAULT</div><div class='tier-t'>human post-edited translation (CX)</div><div class='tier-d'>assumed clean seed</div></div>"
+            f"<div class='tier worse'><div class='tier-h'>WORSE</div><div class='tier-t'>perturbed copies of DEFAULT</div><div class='tier-d'>{n_pert} candidates · exact gold MQM labels</div></div>"
+            "</div>"
+        )
+        if imp:
+            v = imp["validation"]
+            edits = imp.get("edits") or []
+            parts.append("<h3 class='sec-title'>BETTER — agent-improved translation (claimed minimal edits; pending independent judge verification)</h3>")
+            parts.append("<div class='cand'>")
+            status = "✓ edits reproduce improved_text" if v.get("reconstructs_improved_text") else "✗ edits do NOT reproduce improved_text"
+            extra = f" · {len(v['problems'])} validation problems" if v.get("problems") else ""
+            parts.append(
+                f"<div class='meta' style='font-size:13px'><b>{v['n_edits']}</b> claimed edits · word similarity {v['word_diff']['word_similarity']} · "
+                f"changed words {v['word_diff']['changed_words']} · {status}{esc(extra)}</div>"
+            )
+            if edits:
+                parts.append("<table class='edits'><thead><tr><th>#</th><th>Claimed MQM error fixed</th><th>Original (DEFAULT)</th><th>Improved (BETTER)</th><th>Reason</th></tr></thead><tbody>")
+                for j, e in enumerate(edits, 1):
+                    sev = esc(e.get("severity") or "")
+                    parts.append(
+                        f"<tr><td>{j}</td><td><span class='pill {sev}'>{esc(e.get('category'))} · {sev}</span></td>"
+                        f"<td><del>{esc(e.get('original'))}</del></td><td><ins>{esc(e.get('improved'))}</ins></td><td>{esc(e.get('reason'))}</td></tr>"
+                    )
+                parts.append("</tbody></table>")
+            else:
+                parts.append("<div class='meta'>No edits claimed for this document (target treated as already fine).</div>")
+            parts.append(
+                "<details style='margin-top:8px'><summary style='cursor:pointer;color:var(--accent);font-size:13px'>Show full BETTER translation</summary>"
+                f"<div class='txt' style='margin-top:8px'>{esc(imp['candidate_text'])}</div></details>"
+            )
+            parts.append("</div>")
+
         # section-by-section tri-view
-        parts.append("<h3 class='sec-title'>Source · raw MT · human post-edited translation (section by section)</h3>")
+        parts.append("<h3 class='sec-title'>DEFAULT — source · raw MT · human post-edited translation (section by section)</h3>")
         for sec in d["sections"]:
             src_t = sec.get("source") or ""
             mt_t = sec.get("mt")
@@ -229,7 +296,7 @@ def render_reader(lp: str, out_dir: Path) -> Path:
             )
 
         # perturbations
-        parts.append("<h3 class='sec-title'>Perturbed candidates (applied to the human post-edited text) — gold MQM labels by construction</h3>")
+        parts.append("<h3 class='sec-title'>WORSE — perturbed candidates of DEFAULT — gold MQM labels by construction</h3>")
         for kind, spec in PERTURBATIONS.items():
             r = pert_rows.get(kind)
             if not r:
