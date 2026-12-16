@@ -1,6 +1,6 @@
 # v1 build report — uv pipeline + gpt-6-luna integration + 5-document dataset
 
-Date: 2026-12-16 (updated 23:55 UTC after the QC/guide audit). Code: `b351359` (uv pipeline) → `69dca0c`/`13e64e8`/`3eabae3` (review fixes) → `def4f0e` (rebuilt replay dataset) → `f1be0b2` (Batch API backend) → **QC-fix commit: `10bd915`**. Scope: research refresh → production pipeline (uv) → small 5-Wikipedia-document dataset across 5 topics → independent agent reviews (research/design, code, dataset, QC/guide).
+Date: 2026-12-16 (updated 23:55 UTC after the QC/guide audit). Code: `b351359` (uv pipeline) → `69dca0c`/`13e64e8`/`3eabae3` (review fixes) → `def4f0e` (rebuilt replay dataset) → `f1be0b2` (Batch API backend) → **QC-fix commit: `74e2387`**. Scope: research refresh → production pipeline (uv) → small 5-Wikipedia-document dataset across 5 topics → independent agent reviews (research/design, code, dataset, QC/guide).
 
 ## 1. TL;DR
 
