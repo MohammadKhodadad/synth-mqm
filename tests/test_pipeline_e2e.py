@@ -174,6 +174,55 @@ def test_e2e_replay_build_is_deterministic(tmp_path, monkeypatch):
     assert (out1 / "candidates.jsonl").read_bytes() == (out2 / "candidates.jsonl").read_bytes()
 
 
+def _load_validator():
+    import importlib.util
+
+    repo_root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("validate_dataset", repo_root / "scripts" / "validate_dataset.py")
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_dataset_validator_accepts_and_flags_tampering(tmp_path, monkeypatch):
+    import shutil
+
+    data_dir, docs_path, fixture = _prepare_workspace(tmp_path)
+
+    def fake_fetch(title, **kwargs):
+        return dict(WIKI_FIXTURE[title.replace("_", " ")], lang="en")
+
+    monkeypatch.setattr(topics, "fetch_wikipedia_metadata", fake_fetch)
+    monkeypatch.setattr(topics.time, "sleep", lambda *_: None)
+    out = tmp_path / "out_ok"
+    rc = cli.main([
+        "build-dataset", "--lp", "en2is", "--name", "toy", "--docs-jsonl", str(docs_path), "--data-dir", str(data_dir),
+        "--out-dir", str(out), "--topics", "Medicine & Health,Business & economics", "--num-docs", "2", "--seed", "13",
+        "--backend", "replay", "--replay-file", str(fixture), "--llm-ops", "negation",
+    ])
+    assert rc == 0
+    validator = _load_validator()
+    assert validator.validate(out) == []
+
+    # tamper with one span in candidates.jsonl and out-of-date manifest counts
+    bad = tmp_path / "out_bad"
+    shutil.copytree(out, bad)
+    rows = [json.loads(line) for line in (bad / "candidates.jsonl").open(encoding="utf-8")]
+    target = next(r for r in rows if r["candidate_kind"] == "perturbed")
+    target["annotations"]["errors"][0]["span_end"] += 1
+    with (bad / "candidates.jsonl").open("w", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    errs = validator.validate(bad)
+    assert any("sha256 mismatch" in e for e in errs)
+    assert any("span text mismatch" in e for e in errs)
+
+    # deleting a required output file is detected
+    (bad / "REPORT.md").unlink()
+    assert any("missing output file: REPORT.md" in e for e in validator.validate(bad))
+
+
 def test_missing_replay_entry_fails_cleanly(tmp_path, monkeypatch):
     data_dir, docs_path, fixture = _prepare_workspace(tmp_path)
     monkeypatch.setattr(topics, "fetch_wikipedia_metadata", lambda title, **kw: dict(WIKI_FIXTURE[title.replace("_", " ")], lang="en"))
