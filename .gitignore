@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.ipynb_checkpoints/
+
+# Data / artifacts (never commit raw or generated corpora)
+data/
+raw/
+generated/
+outputs/
+*.parquet
+*.jsonl
+*.jsonl.gz
+*.tsv.gz
+
+# Env / secrets
+.env
+.env.*
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
