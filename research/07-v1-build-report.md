@@ -5,7 +5,7 @@ Date: 2026-12-16. Commit base: after `b351359` (uv pipeline) + this iteration's 
 ## 1. TL;DR
 
 - **Done:** uv-managed project (`pyproject.toml`, `uv.lock`, `.python-version`, Python 3.12), console entry `synth-mqm`, OpenAI **`gpt-6-luna`** backend (`reasoning_effort` low/none rules, Structured Outputs, cache, retries, usage/cost), offline replay backend, topic classifier + diverse selection, BETTER/DEFAULT/WORSE builder, dataset integrity validator, 14 tests, ruff-clean.
-- **Dataset built:** `data/datasets/wiki-5docs-en2is-v1/` — **5 Wikipedia CX documents, 5 topics (Medicine & Health, Business & economics, Geography & environment, History, Literature & writing)**, **162 candidate rows** (5 clean PE, 5 raw MT unlabeled, 5 BETTER claimed improvements, 72 deterministic perturbed gold, 45 LLM-perturbed pending audit, 30 doc-level stress gold), plus manifest/usage/failures/audit sheet/report/HTML reader. Zipped to `data/exports/wiki-5docs-en2is-v1.zip` (`sha256 e803ef50…e2`); see `data/exports/…sha256`.
+- **Dataset built:** `data/datasets/wiki-5docs-en2is-v1/` — **5 Wikipedia CX documents, 5 topics (Medicine & Health, Business & economics, Geography & environment, History, Literature & writing)**, **162 candidate rows** (5 clean PE, 5 raw MT unlabeled, 5 BETTER claimed improvements, 72 deterministic perturbed gold, 45 LLM-perturbed pending audit, 30 doc-level stress gold), plus manifest/usage/failures/audit sheet/report/HTML reader. Zipped to `data/exports/wiki-5docs-en2is-v1.zip` (`sha256 70416aa4…6f`); see `data/exports/…sha256`.
 - **API key blocker:** `OPENAI_API_KEY` in `.env` returned **401 "Your API key has expired"** on the first `gpt-6-luna` call (live probe took 1 s, aborted cleanly with no output folder finalized). Per instructions not to silently fall back, the v1 dataset was built with **`--backend replay`** from recorded subagent outputs; provenance labels say `subagent_fallback` everywhere (rows, `usage.json`, `manifest.json`, `REPORT.md`). Refresh the key in `.env` and rerun the openai reproduce command in `REPORT.md` to regenerate with luna (`uv run synth-mqm build-dataset … --backend openai --model gpt-6-luna`).
 - **Scope as agreed:** no MQM judge/annotation pass this iteration ("no need to do mqm so far"); construction labels (type/severity/weight/span/scores) for deterministic perturbations and doc stress, claimed-edit rationales for BETTER, exact-by-diff yet pending-audit spans for LLM perturbations, raw MT unlabeled, `audit_sheet.csv` exported for future audit.
 - **Reviews:** three independent subagent reviews — research/design (`research/reviews/01-research-design-review.md`), code, dataset. Findings and dispositions below.
@@ -37,7 +37,7 @@ Validation commands run: `uv run pytest -q` → 14 passed; `uv run ruff check sy
 
 ## 4. Dataset v1 — `wiki-5docs-en2is-v1`
 
-Location: `data/datasets/wiki-5docs-en2is-v1/` (git-ignored data). Export: `data/exports/wiki-5docs-en2is-v1.zip` + `.sha256` (`e803ef504cd515c82fd239c17470619954f2535a8f8a78c6c98f57187bba32e2`).
+Location: `data/datasets/wiki-5docs-en2is-v1/` (git-ignored data). Export: `data/exports/wiki-5docs-en2is-v1.zip` + `.sha256` (`70416aa48f643714ededf9728a88a9800fde14b9a273a036aa3a637cc3297c6f`).
 
 **LLM provenance:** backend `replay`, provider `subagent_fallback`, model label `subagent-fallback`; 55 requests logged, 50 accepted, 5 skipped, 0 rejected, cost $0 (0 tokens — recorded responses). Not live luna output; see §1 key blocker.
 

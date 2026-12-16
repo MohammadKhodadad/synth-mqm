@@ -222,6 +222,14 @@ def compute_selected_stats(selected: list[dict[str, Any]]) -> dict[str, Any]:
 # --------------------------------------------------------------------------------------------
 
 
+class _NoLLMBackend:
+    """Placeholder used with --no-llm so deterministic builds need no API key or client."""
+
+    name = "none"
+    model = "none"
+    source = None
+
+
 def make_backend(args: argparse.Namespace, cache_dir: Path, repo_root: Path):
     kind = (getattr(args, "backend", None) or "openai").lower()
     if kind == "replay":
@@ -566,7 +574,11 @@ def build_dataset(args: argparse.Namespace) -> Path:
     print(f"[select] {len(selected)} docs: " + ", ".join(f"{d['doc_id']} ({d.get('topic')} / {d.get('primary_topic')}, {d['stats'].get('source_words')}w)" for d in selected), flush=True)
 
     # -- 2. backend ---------------------------------------------------------------------------
-    backend = make_backend(args, cache_dir / "llm", repo_root)
+    if args.no_llm:
+        # Deterministic-only build: never construct an API client (works without a key/network).
+        backend = _NoLLMBackend()
+    else:
+        backend = make_backend(args, cache_dir / "llm", repo_root)
     print(f"[llm] backend={backend.name} model={backend.model}" + (f" source={getattr(backend, 'source', None)}" if backend.name == "replay" else ""), flush=True)
 
     calls: list[dict[str, Any]] = []
