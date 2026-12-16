@@ -7,7 +7,7 @@ Run date: 2026-12-16. CX dump snapshot: `20261211`. Code: `synth_mqm/cx.py`, `sy
 1. `cxpublishedtranslations` metadata (titles, URLs, dates, human/MT stats) + latest CX text dump for a directed pair.
 2. Rebuild full documents from section records: `source_text`, raw `mt_text`, human post-edited `target_text`; compute source/target words, sections, MT coverage, MT→target word edit rate (PE proxy), MT engines.
 3. Filter: main namespace, non-list/disambiguation titles, ≥ N source words (600 for en→is, 800 for en→cs), ≥ 8 sections, MT coverage ≥ 0.95 of source words, target/source length ratio 0.5–2.0, PE edit rate 0.05–0.9, prose ratio ≥ 0.6 (share of non-citation sentences).
-4. Per selected doc: 1 clean human PE candidate, 1 raw MT candidate (unlabeled + proxy stats), and 9 perturbed candidates (one error each, exact char spans, gold MQM category/severity/weight/score).
+4. Per selected doc: 1 clean human PE candidate, 1 raw MT candidate (unlabeled + proxy stats), and 15 perturbed candidates (one error each, exact char spans, gold MQM category/severity/weight/score; two omission ops apply only where a parenthetical / truncatable clause exists). Full taxonomy: `research/04-perturbation-taxonomy.md`.
 5. Outputs: docs JSONL, flat candidates JSONL, report, preview, summary.
 
 ## 2. Funnel and stats
@@ -20,8 +20,8 @@ Run date: 2026-12-16. CX dump snapshot: `20261211`. Code: `synth_mqm/cx.py`, `sy
 | Main-namespace docs | 843 | 8,946 | 9,632 |
 | Docs passing filters | **21** | **710** | **0** |
 | Docs in pilot | 21 | 12 (spread over length) | — |
-| Pilot candidate rows | 231 | 132 | — |
-| — clean PE / raw MT / perturbed | 21 / 21 / 189 | 12 / 12 / 108 | — |
+| Pilot candidate rows | 350 | 199 | — |
+| — clean PE / raw MT / perturbed | 21 / 21 / 308 | 12 / 12 / 175 | — |
 
 Selected docs (pilot):
 
@@ -34,9 +34,9 @@ Selected docs (pilot):
 | PE edit rate MT→target (proxy): median / p90 / max | 0.46 / 0.68 / 0.81 | 0.33 / 0.44 / 0.76 |
 | MT engines (sections in selected docs) | Google 132, Flores 336, MinT 44 | Google 301 |
 
-**en→is works end-to-end**: 21 long docs, 231 candidates, 189 with exact gold labels; pure stdlib + `requests`, 2 s runtime after cached download. Example target titles: Heyrnarfræði (Audiology), Timothy Snyder, Isabella Bird, Lady Hester Stanhope, Jeanne Baret, Sveitarfélagið El Hatillo, Orangefljót (Orange River)…
+**en→is works end-to-end**: 21 long docs, 350 candidates, 308 with exact gold labels; pure stdlib + `requests`, 2 s runtime after cached download. Example target titles: Heyrnarfræði (Audiology), Timothy Snyder, Isabella Bird, Lady Hester Stanhope, Jeanne Baret, Sveitarfélagið El Hatillo, Orangefljót (Orange River)…
 
-**en→cs works too and scales**: 10,266 docs reconstructed, 710 pass filters, 12 chosen for the pilot (132 candidates). 25 s runtime with cached metadata (first metadata fetch ≈ 2 min because of 22 API pages).
+**en→cs works too and scales**: 10,266 docs reconstructed, 710 pass filters, 12 chosen for the pilot (199 candidates). 25 s runtime with cached metadata (first metadata fetch ≈ 2 min because of 22 API pages).
 
 **en→de fails the default filter — informative, not a bug**: German Wikipedia editors translate from scratch almost always. Only **160 / 9,632** main-namespace docs have *any* MT section, **134** have ≥ 95% MT coverage, and only ~14 long docs (≥ 600 source words) have any MT. CX for en→de is a human-translation corpus, **not** an MT corpus. For high-resource targets we either need our own MT systems to produce candidates from the CX source docs, or drop raw-MT coverage to 0 and use the human target as the reference/clean tier.
 
@@ -54,23 +54,31 @@ Selected docs (pilot):
 
 \* en→is numbers are over all 858 reconstructed docs (843 main-namespace); 24 docs passed the first filter version, 22 after dropping list/disambiguation titles, 21 with the prose-ratio filter. North Germanic / Czech / Finnish target wikis are MT-heavy (Google, Yandex, MinT, Flores/NLLB seen in dumps). Kinds of engines observed overall: Google, Flores (NLLB), MinT, Yandex.
 
-## 3. Perturbation inventory (pilot)
+## 3. Perturbation inventory (pilot) — 15 deterministic ops
 
-All operations are deterministic, language-agnostic, apply to the clean PE text and record exact char offsets + MQM type/severity/weight. Applicability in the pilot: **9/9 per doc** for both pairs (all 21 en→is docs, all 12 en→cs docs).
+All operations are deterministic, language-agnostic, apply to the clean PE text and record exact char offsets + MQM type/severity/weight. Batch 1 = first 9 ops (from the initial pilot); batch 2 = 6 added ops (typography/spelling + omission variants). Full research mapping of DEMETR (35 perturbations), SMAUG, xCOMET and MetricX failure modes, plus batch-3 plans, is in `research/04-perturbation-taxonomy.md`.
 
-| Op | MQM type | Severity | Weight | What it does | Research origin |
-|---|---|---|---:|---|---|
-| `num_swap` | accuracy/mistranslation | major | 5 | one digit of a number changed (skips citations/URLs) | SMAUG `transf-swp-num`; DEMETR #10 incorrect numeric |
-| `ne_swap` | accuracy/mistranslation | major | 5 | named entity replaced by another entity | SMAUG `transf-swp-ne`; DEMETR #9 replaced NE |
-| `punct_delete` | fluency/punctuation | minor | 0.1 | sentence-final period removed | DEMETR #27 omitted final punctuation; SMAUG `transf-del-punct-span` |
-| `word_swap` | fluency/grammar | minor | 1 | two adjacent words swapped | DEMETR #14 switched word order |
-| `span_repeat` | accuracy/addition | major | 5 | 2–4 word span repeated three times | xCOMET oscillatory hallucination; DEMETR #1/#2 word repetition |
-| `sentence_duplicate` | accuracy/addition | major | 5 | one sentence duplicated | MetricX duplication |
-| `sentence_delete` | accuracy/omission | major | 5 | one sentence omitted | DEMETR omissions (#20–24); MetricX undertranslation |
-| `untranslated_insert` | accuracy/untranslated | major | 5 | 3–7 word source-language chunk inserted at a sentence boundary | DEMETR #4 untranslated word/codemix |
-| `unrelated_insert` | accuracy/addition | critical | 25 | sentence from another doc inserted (detached hallucination) | xCOMET detached hallucination; DEMETR #33; SMAUG insertion |
+| Op | Batch | MQM type | Severity | Weight | What it does | Research origin | Applied (is / cs) |
+|---|---|---|---:|---|---|---|---|
+| `num_swap` | 1 | accuracy/mistranslation | major | 5 | one digit of a number changed (inside prose sentences; skips citations/URLs) | SMAUG `transf-swp-num`; DEMETR #10 incorrect numeric | 21/21 · 12/12 |
+| `ne_swap` | 1 | accuracy/mistranslation | major | 5 | named entity replaced by another entity (same doc or pool) | SMAUG `transf-swp-ne`; DEMETR #9 replaced NE | 21/21 · 12/12 |
+| `punct_delete` | 1 | fluency/punctuation | minor | 0.1 | sentence-final period removed (guards abbreviations/list fragments) | DEMETR #27; SMAUG `transf-del-punct-span` | 21/21 · 12/12 |
+| `word_swap` | 1 | fluency/grammar | minor | 1 | two adjacent words swapped | DEMETR #14 switched word order | 21/21 · 12/12 |
+| `span_repeat` | 1 | accuracy/addition | major | 5 | 2–4 word span repeated three times | xCOMET oscillatory hallucination; DEMETR #1/#2 word repetition | 21/21 · 12/12 |
+| `sentence_duplicate` | 1 | accuracy/addition | major | 5 | one sentence duplicated | MetricX duplication | 21/21 · 12/12 |
+| `sentence_delete` | 1 | accuracy/omission | major | 5 | one sentence omitted | DEMETR omissions (#20–24); MetricX undertranslation | 21/21 · 12/12 |
+| `untranslated_insert` | 1 | accuracy/untranslated | major | 5 | 3–7 word source-language chunk inserted at a sentence boundary | DEMETR #4 untranslated word/codemix | 21/21 · 12/12 |
+| `unrelated_insert` | 1 | accuracy/addition | critical | 25 | sentence from another doc inserted (detached hallucination) | xCOMET detached hallucination; DEMETR #33; SMAUG insertion | 21/21 · 12/12 |
+| `char_typo` | 2 | fluency/spelling | minor | 1 | one character deleted or two adjacent characters transposed inside a long word | DEMETR #25 misspelled word / #26 deleted character | 21/21 · 12/12 |
+| `punct_add` | 2 | fluency/punctuation | minor | 0.1 | existing comma duplicated (extra punctuation) | DEMETR #28 added punctuation | 21/21 · 12/12 |
+| `case_error` | 2 | fluency/spelling | minor | 1 | sentence-initial capital letter lowercased | DEMETR #30/#31 lowercased sentence / first word lowercased | 21/21 · 12/12 |
+| `parenthetical_delete` | 2 | accuracy/omission | major | 5 | parenthetical phrase (3–18 words) omitted (skips year-only parentheses) | DEMETR #5 omitted PP / #20 omitted adj-adv; coverage deletion | 15/21 · 8/12 |
+| `word_drop` | 2 | accuracy/omission | major | 5 | one content word (alphabetic, length ≥ 6) deleted | DEMETR #21–#24 omitted content verb/noun/subject/NE | 21/21 · 12/12 |
+| `sentence_truncate` | 2 | accuracy/omission | major | 5 | final clause removed at a top-level punctuation boundary before a clause starter (15–55% of words dropped) | MetricX undertranslation (words removed from end) | 20/21 · 11/12 |
 
-**Not yet implemented (need language-aware tools/models):** negation flip (DEMETR #8, SMAUG `transf-neg`), antonym substitution (#7), gender pronoun (#11), tense/aspect (#17/#18), PoS shift (#13), function word errors (#16), mask in-fill via mT5 (SMAUG), generated NE/number swaps, PoS- conditioned insertions, word-order scrambling etc. SMAUG (`unbabel-smaug`, Apache-2.0) provides Stanza-NER/mT5-based transforms for these; DEMETR (`marzenakrp/demetr`, MIT) already ships 31K human-verified perturbed examples (not long docs, but an excellent pattern/validation source).
+Pilot totals after batch 2: **en→is = 350 candidate rows** (21 PE + 21 raw MT + 308 perturbed gold); **en→cs = 199 rows** (12 + 12 + 175). 13 of 15 ops apply to every doc in both pairs; `parenthetical_delete` and `sentence_truncate` apply only where a suitable parenthetical / clause boundary exists.
+
+**Not yet implemented (need language-aware tools/models; see `research/04-perturbation-taxonomy.md` §4):** negation flip (DEMETR #8, SMAUG `transf-neg`), antonym substitution (#7), hypernym / too-general word (#3), gender pronoun (#11), tense/aspect (#17/#18), case (#15), preposition/article (#16), PoS shift (#13), interrogative change (#19), omitted conjunction/subject/NE (#12, #23, #24), plausible content insertion, mT5/LLM mask in-fill (SMAUG), generated NE/number swaps, word-level codemix replace. SMAUG (`unbabel-smaug`, Apache-2.0) provides Stanza-NER/mT5-based transforms; DEMETR (`marzenakrp/demetr`, MIT) ships 31K human-verified perturbed examples. Also planned: trivial typography/stress variants (tokenized sentence, shuffled words, gibberish/empty/whole-doc-unrelated), multi-error candidates (2–4 errors each), and natural-error MT scoring via the LLM judge.
 
 Pilot weight choices are explicit in `source_inspiration`: localized content errors = major (5), only the unrelated-sentence insertion = critical (25); DEMETR labels most content perturbations critical — we can switch with one table edit.
 
@@ -103,7 +111,7 @@ Real MT vs PE example from the same CX data (Audiology, engine Google): raw MT h
 ## 6. What we got out of it
 
 - Proof that **Wikipedia CX gives real, long, section-aligned `(source, raw MT, human PE)` documents** suitable for synth-mqm — with zero scraping: one dump + one API call per 500 docs.
-- A working, reproducible pipeline with two real pilot sets: **33 long docs (en→is 21, en→cs 12)** → **363 candidate rows** (33 PE seeds, 33 raw-MT docs with proxy stats, **297 gold-by-construction perturbed docs with exact MQM type/severity/span/weight + doc scores**).
+- A working, reproducible pipeline with two real pilot sets: **33 long docs (en→is 21, en→cs 12)** → **549 candidate rows** (33 PE seeds, 33 raw-MT docs with proxy stats, **483 gold-by-construction perturbed docs with exact MQM type/severity/span/weight + doc scores**, generated by 15 perturbation ops).
 - A map of which language pairs are MT-rich in CX (cs, da, nb, sv, fi, is, …) vs human-translation-only (de), which determines how we scale and where we need our own MT generators.
 - Confirmation that perturbation research (DEMETR/SMAUG/xCOMET/MetricX) maps cleanly onto long docs when targets are restricted to prose and spans are computed exactly.
 
@@ -112,7 +120,7 @@ Real MT vs PE example from the same CX data (Audiology, engine Google): raw MT h
 1. **Pairs**: pick 3–5 MT-rich target languages (e.g. cs, da, nb, sv, is) + optionally a high-resource pair (de/es/fr) where we generate our own candidate translations from CX source docs.
 2. **Judge**: run a GEMBA-MQM V2-style LLM annotation pass over raw MT candidates (and PE audits) to get natural-error labels and compare with perturbation labels.
 3. **Cleaning**: strip infobox/template/heading/reference sections from CX docs before scoring and rendering.
-4. **Perturbation coverage**: add language-aware DEMETR/SMAUG-style ops (negation, antonym, tense/aspect, function words, mT5 mask in-fill) and multi-error candidates / quality tiers.
+4. **Perturbation coverage**: batch 2 added 6 deterministic typography/omission ops (15 total). Batch 3 (see `research/04-perturbation-taxonomy.md` §4): LLM/SMAUG-style language-aware ops (negation, antonym, hypernym, tense/aspect, case, gender pronoun, preposition/article, PoS shift, mask in-fill, generated insertions), trivial stress variants, multi-error candidates (2–4 errors each).
 5. **Schema & format**: freeze the record schema, score convention (additive WMT vs per-1k-words vs 0–100) and the final SFT rendering format; decide whether "triplet" = PE + MT + perturbed or `(source, A, B)` pairs.
 6. **Audit**: sample 100–200 segments for human MQM/error verification; report agreement.
 
@@ -121,7 +129,7 @@ Real MT vs PE example from the same CX data (Audiology, engine Google): raw MT h
 ```powershell
 cd synth-mqm
 pip install -r requirements.txt
-python scripts/run_pilot.py --src en --tgt is                 # 21 docs, 231 candidates
+python scripts/run_pilot.py --src en --tgt is                 # 21 docs, 350 candidates
 python scripts/run_pilot.py --src en --tgt cs --max-docs 12 --min-source-words 800
 ```
 
@@ -133,7 +141,7 @@ Per document we now define a three-tier ladder:
 |---|---|---|
 | **BETTER** | Agent "improver" pass over DEFAULT against the source: conservative, minimal edits, each with an MQM category, severity and rationale | `agent_claimed_improvement` — rationales only, **not yet independently judged** |
 | **DEFAULT** | Published human post-edited CX translation (`target_text`) | `clean_seed_assumed` (0 penalty baseline) |
-| **WORSE** | Perturbed copies of DEFAULT (9 ops, one gold error each) | `gold_by_construction` — exact span, type, severity, weight |
+| **WORSE** | Perturbed copies of DEFAULT (15 ops, one gold error each) | `gold_by_construction` — exact span, type, severity, weight |
 
 `scripts/agent_improve.py` has two subcommands:
 

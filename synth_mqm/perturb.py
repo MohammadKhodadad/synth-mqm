@@ -452,6 +452,225 @@ def op_unrelated_insert(text: str, rng: random.Random, ctx: Dict[str, Any]) -> O
     return new_text, err
 
 
+# ---- Batch 2: typography, spelling, omission variants (deterministic, language-agnostic) ----
+
+
+def op_char_typo(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Delete one interior character or transpose two adjacent characters inside a long word."""
+    sents = _eligible_sents(text, min_words=8)
+    rng.shuffle(sents)
+    for sent in sents:
+        cands = [w for w in sent.words if len(w[2]) >= 6 and _ALPHA_RE.match(w[2])]
+        if not cands:
+            continue
+        rng.shuffle(cands)
+        for w in cands:
+            s_rel, e_rel, tok = w
+            i = rng.randint(1, len(tok) - 2)
+            mode = rng.choice(["delete", "transpose"])
+            if mode == "delete":
+                new_tok = tok[:i] + tok[i + 1 :]
+            else:
+                if tok[i].lower() == tok[i + 1].lower():
+                    continue
+                new_tok = tok[:i] + tok[i + 1] + tok[i] + tok[i + 2 :]
+            if new_tok == tok or len(new_tok) < 5:
+                continue
+            ns = sent.start + s_rel
+            new_text = text[:ns] + new_tok + text[ns + len(tok) :]
+            err = make_error(
+                "fluency", "spelling", "minor", ns, ns + len(new_tok), new_tok,
+                perturbation="char_typo",
+                original_span_text=tok,
+                note=f"single-character {'deletion' if mode == 'delete' else 'transposition'} inside a word (misspelling)",
+                source_inspiration="DEMETR #25 misspelled word / #26 deleted character (minor)",
+            )
+            return new_text, err
+    return None
+
+
+def op_punct_add(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Duplicate an existing comma inside a prose sentence (extra punctuation)."""
+    cands: List[int] = []
+    for sent in _eligible_sents(text, min_words=8):
+        for m in re.finditer(",", sent.text):
+            i = m.start()
+            if i == 0 or i >= len(sent.text) - 1:
+                continue
+            prev_ch, next_ch = sent.text[i - 1], sent.text[i + 1]
+            if prev_ch.isdigit() and next_ch.isdigit():
+                continue
+            if prev_ch == "," or next_ch == ",":
+                continue
+            cands.append(sent.start + i)
+    if not cands:
+        return None
+    pos = rng.choice(cands)
+    new_text = text[:pos] + ",," + text[pos + 1 :]
+    err = make_error(
+        "fluency", "punctuation", "minor", pos, pos + 2, ",,",
+        perturbation="punct_add",
+        original_span_text=",",
+        note="extra comma added (duplicated existing comma)",
+        source_inspiration="DEMETR #28 added punctuation (minor)",
+    )
+    return new_text, err
+
+
+def op_case_error(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Lowercase the sentence-initial capital letter of one sentence."""
+    sents = [s for s in _eligible_sents(text, min_words=8) if s.text[0].isupper()]
+    if not sents:
+        return None
+    sent = rng.choice(sents)
+    new_first = sent.text[0].lower()
+    if new_first == sent.text[0]:
+        return None
+    new_text = text[: sent.start] + new_first + text[sent.start + 1 :]
+    err = make_error(
+        "fluency", "spelling", "minor", sent.start, sent.start + 1, new_first,
+        perturbation="case_error",
+        original_span_text=sent.text[0],
+        note="sentence-initial capital letter lowercased (casing error)",
+        source_inspiration="DEMETR #30 lowercased sentence / #31 first word lowercased (minor)",
+    )
+    return new_text, err
+
+
+_PAREN_RE = re.compile(r"\s?\(([^()]{12,180})\)")
+
+
+def op_parenthetical_delete(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Delete a parenthetical phrase (3-18 words) from a prose sentence."""
+    cands: List[Tuple[int, int, str]] = []
+    for sent in _eligible_sents(text, min_words=8):
+        for m in _PAREN_RE.finditer(sent.text):
+            inner = m.group(1)
+            wc = len(inner.split())
+            if not (3 <= wc <= 18):
+                continue
+            if not any(ch.isalpha() for ch in inner):
+                continue
+            # skip year/range-only parentheticals e.g. "(1563-1620)" or "(c. 1500)"
+            if all(not any(ch.isalpha() for ch in tok) for tok in inner.split()):
+                continue
+            cands.append((sent.start + m.start(), sent.start + m.end(), m.group(0)))
+    if not cands:
+        return None
+    s, e, removed = rng.choice(cands)
+    new_text = text[:s] + text[e:]
+    err = make_error(
+        "accuracy", "omission", "major", s, s, "",
+        perturbation="parenthetical_delete",
+        removed_text=removed.strip(),
+        note="parenthetical phrase omitted",
+        source_inspiration="DEMETR #5 omitted prepositional phrase / #20 omitted adj/adv; coverage deletion",
+    )
+    return new_text, err
+
+
+def op_word_drop(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Delete one content-like word (alphabetic, length >= 6, not sentence-initial) from a sentence."""
+    sents = _eligible_sents(text, min_words=8)
+    rng.shuffle(sents)
+    for sent in sents:
+        ws = sent.words
+        cands = [
+            (i, w) for i, w in enumerate(ws)
+            if 1 <= i < len(ws) - 1 and len(w[2]) >= 6 and _ALPHA_RE.match(w[2]) and not w[2][0].isupper()
+        ]
+        if not cands:
+            continue
+        _, w = rng.choice(cands)
+        s0, e0 = sent.start + w[0], sent.start + w[1]
+        if s0 > 0 and text[s0 - 1] == " ":
+            s0 -= 1
+        elif e0 < len(text) and text[e0] == " ":
+            e0 += 1
+        new_text = text[:s0] + text[e0:]
+        err = make_error(
+            "accuracy", "omission", "major", s0, s0, "",
+            perturbation="word_drop",
+            removed_text=w[2],
+            note="single content word deleted",
+            source_inspiration="DEMETR #21-#24 omitted content verb/noun/subject/NE (critical in DEMETR)",
+        )
+        return new_text, err
+    return None
+
+
+_CLAUSE_BOUNDARY_RE = re.compile(r"[,;:—–]|\s-\s")
+
+# Words that typically introduce a removable final clause (relative pronouns / conjunctions).
+# Multilingual set covering en, is, cs, de, fr, es, it, nl, sv, da, nb + others for our pilot pairs.
+_CLAUSE_STARTERS = {
+    "sem", "er", "en", "að", "þar", "þegar", "ef", "og", "kde", "který", "která", "které", "kteří",
+    "jež", "jenž", "což", "aby", "protože", "neboť", "když", "pokud", "ačkoli", "přestože", "jehož",
+    "jejíž", "jejichž", "ale", "či", "nebo", "die", "der", "das", "dass", "weil", "ob", "wenn",
+    "aber", "und", "that", "which", "who", "because", "when", "if", "and", "but", "or", "que", "qui",
+    "car", "parce", "quand", "si", "mais", "et", "ou", "dat", "omdat", "als", "maar", "of", "om",
+    "att", "som", "men", "fordi", "når", "hvis", "ett", "och", "eller", "där", "när",
+}
+
+
+def op_sentence_truncate(text: str, rng: random.Random, ctx: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Drop the final clause of a long sentence (cut at its last top-level comma/semicolon/dash)."""
+    sents = _eligible_sents(text, min_words=14)
+    rng.shuffle(sents)
+    for sent in sents:
+        st = sent.text
+        total_words = len(st.split())
+        depth = 0
+        cands: List[Tuple[int, str, int]] = []
+        for idx, ch in enumerate(st):
+            if ch == "(":
+                depth += 1
+                continue
+            if ch == ")":
+                depth = max(0, depth - 1)
+                continue
+            if depth > 0:
+                continue
+            is_boundary = ch in ",;:"
+            is_spaced_dash = ch in "—–" and 0 < idx < len(st) - 1 and st[idx - 1] == " " and st[idx + 1] == " "
+            if not (is_boundary or is_spaced_dash):
+                continue
+            # skip decimal commas like "1,5"
+            if ch == "," and 0 < idx < len(st) - 1 and st[idx - 1].isdigit() and st[idx + 1].isdigit():
+                continue
+            before = st[:idx].rstrip()
+            k = len(before.split())
+            if k < 5 or (total_words - k) < 4:
+                continue
+            if not (0.45 <= k / total_words <= 0.85):
+                continue
+            # Only cut before a clause starter (relative pronoun / conjunction) so the kept prefix
+            # usually remains a well-formed sentence.
+            after = st[idx + 1 :].lstrip(" ,;:—–-")
+            m_next = re.match(r"[^\W\d_]+", after, re.UNICODE)
+            if not m_next or m_next.group().lower() not in _CLAUSE_STARTERS:
+                continue
+            cands.append((idx, before, k))
+        if not cands:
+            continue
+        # Use the LAST boundary so the removed part is the final clause (most natural undertranslation).
+        i, before, k = cands[-1]
+        new_sent = before.rstrip(",;:—–- ") + "."
+        removed = st[i:].strip(" ,;:—–-")
+        new_text = text[: sent.start] + new_sent + text[sent.end :]
+        pos = sent.start + len(new_sent)
+        err = make_error(
+            "accuracy", "omission", "major", pos, pos, "",
+            perturbation="sentence_truncate",
+            removed_text=removed,
+            original_span_text=sent.text,
+            note=f"final clause removed at a punctuation boundary ({round((1 - k / total_words) * 100)}% of words dropped)",
+            source_inspiration="MetricX undertranslation failure mode (words removed from the end; score 5-25)",
+        )
+        return new_text, err
+    return None
+
+
 # kind -> (function, mqm error type, severity, source)
 PERTURBATIONS: Dict[str, Dict[str, Any]] = {
     "num_swap": {
@@ -498,6 +717,36 @@ PERTURBATIONS: Dict[str, Dict[str, Any]] = {
         "fn": op_unrelated_insert, "mqm": "accuracy/addition", "severity": "critical",
         "description": "unrelated sentence from another document inserted",
         "research": "xCOMET detached hallucination; DEMETR #33 unrelated translation; SMAUG insertion",
+    },
+    "char_typo": {
+        "fn": op_char_typo, "mqm": "fluency/spelling", "severity": "minor",
+        "description": "one character deleted or two adjacent characters transposed inside a long word",
+        "research": "DEMETR #25 misspelled word / #26 deleted character (minor)",
+    },
+    "punct_add": {
+        "fn": op_punct_add, "mqm": "fluency/punctuation", "severity": "minor",
+        "description": "extra comma added (existing comma duplicated; weight 0.1)",
+        "research": "DEMETR #28 added punctuation (minor)",
+    },
+    "case_error": {
+        "fn": op_case_error, "mqm": "fluency/spelling", "severity": "minor",
+        "description": "sentence-initial capital letter lowercased",
+        "research": "DEMETR #30 lowercased sentence / #31 first word lowercased (minor)",
+    },
+    "parenthetical_delete": {
+        "fn": op_parenthetical_delete, "mqm": "accuracy/omission", "severity": "major",
+        "description": "parenthetical phrase (3-18 words) omitted",
+        "research": "DEMETR #5 omitted PP / #20 omitted adj-adv; coverage deletion",
+    },
+    "word_drop": {
+        "fn": op_word_drop, "mqm": "accuracy/omission", "severity": "major",
+        "description": "one content word (alphabetic, length >= 6) deleted",
+        "research": "DEMETR #21-#24 omitted content verb/noun/subject/NE",
+    },
+    "sentence_truncate": {
+        "fn": op_sentence_truncate, "mqm": "accuracy/omission", "severity": "major",
+        "description": "final clause of a sentence removed at a comma/semicolon/dash boundary (25-60% of words dropped)",
+        "research": "MetricX undertranslation failure mode (words removed from end)",
     },
 }
 

@@ -13,7 +13,8 @@ synth-mqm/
 ├─ research/
 │  ├─ 01-mqm-research.md               # MQM framework, scoring, LLM judges, long-text issues, synthetic data prior art
 │  ├─ 02-wikipedia-parallel-sources.md # Wikipedia CX corpus, WikiMatrix, FLORES, other parallel sources
-│  └─ 03-pilot-results.md              # pilot on en→is / en→cs / en→de: numbers, perturbation inventory, caveats, next steps
+│  ├─ 03-pilot-results.md              # pilot on en→is / en→cs / en→de: numbers, perturbation inventory, caveats, next steps
+│  └─ 04-perturbation-taxonomy.md      # DEMETR/SMAUG/xCOMET/MetricX perturbation types → MQM mapping, status, batch-3 plans
 ├─ synth_mqm/
 │  ├─ cx.py        # fetch CX metadata + dumps, rebuild docs, doc stats, selection filters
 │  ├─ perturb.py   # research-inspired deterministic perturbations with exact MQM spans (DEMETR/SMAUG/xCOMET/MetricX)
@@ -33,7 +34,7 @@ Per doc quality ladder: **BETTER** (agent-improved PE with claimed MQM edit rati
 ```powershell
 pip install -r requirements.txt
 
-# en→is: 21 long docs, 231 candidate rows (21 PE + 21 raw MT + 189 perturbed)
+# en→is: 21 long docs, 350 candidate rows (21 PE + 21 raw MT + 308 perturbed)
 python scripts/run_pilot.py --src en --tgt is
 
 # en→cs: 12 docs spread over the length range (710 docs pass filters)
@@ -47,8 +48,8 @@ Outputs land in `data/pilot/<src>2<tgt>/`: `pilot_docs.jsonl`, `pilot_candidates
 | | en→is | en→cs |
 |---|---:|---:|
 | Docs passing filters → in pilot | 21 → 21 | 710 → 12 |
-| Candidate rows | 231 | 132 |
-| — clean human PE / raw MT / perturbed (gold) | 21 / 21 / 189 | 12 / 12 / 108 |
+| Candidate rows | 350 | 199 |
+| — clean human PE / raw MT / perturbed (gold) | 21 / 21 / 308 | 12 / 12 / 175 |
 | Source words median / max | 1,381 / 6,537 | 1,184 / 9,110 |
 | MT engines | Google, Flores (NLLB), MinT | Google |
 
