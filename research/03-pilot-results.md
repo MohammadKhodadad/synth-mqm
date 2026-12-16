@@ -168,4 +168,28 @@ The improver reported uncertainty on some term choices (e.g. Icelandic terms for
 
 ### Viewing
 
-`scripts/make_reader.py --lp en2is` renders `data/pilot/en2is/reader.html` with the ladder (BETTER → DEFAULT → WORSE) per doc, the claimed-edit table (original → improved, category/severity pill, rationale), the full BETTER text, the section-by-section source/MT/PE tri-view and the 9 gold perturbed candidates. Run it after `ingest`; reload the browser tab.
+`scripts/make_reader.py --lp en2is` renders `data/pilot/en2is/reader.html` with the ladder (BETTER → DEFAULT → WORSE) per doc, the claimed-edit table (original → improved, category/severity pill, rationale), the full BETTER text, the section-by-section source/MT/PE tri-view and the WORSE candidates (deterministic batch 1–2, optional LLM batch 3, doc-level stress variants). Run it after `ingest`; reload the browser tab.
+
+## 10. Batch 3: LLM perturber + doc-level stress variants (implemented, demo run)
+
+Based on the exact recipes from `05-perturbation-methods-and-prompts.md`:
+
+**A. LLM perturber for language-dependent ops** (`synth_mqm/llm_perturb.py`, `scripts/agent_perturb.py`, `data/pilot/<lp>/llm_perturb/`):
+- Catalogue of 15 DEMETR/SMAUG ops mapped to MQM type/severity: `negation` (critical), `antonym` (critical), `gender_pronoun` (critical), `omit_subject` (critical), `omit_ne` (critical), `plausible_insert` (critical), `hypernym` (major), `tense` (major), `aspect` (major), `interrogative` (major), `mask_infill` (major), `case` (minor), `preposition_article` (minor), `pos_shift` (minor), `omit_conjunction` (minor).
+- Task contract: one prose target sentence per (doc, op) + op instruction + desired category/severity; the agent returns `edited_sentence` (full sentence) + note, or `{"skip": true, "reason": ...}` if the sentence has no locus for the op. Instruction prompt is generated from `llm_perturb.build_instructions()` (adapted from InstructScore Table 12 + SMAUG/InstructScore validators).
+- Ingest computes the **exact span mechanically** (longest common prefix/suffix → one contiguous changed region), splices it into the full target document (sentence must be unique in the doc), and validates: edited ≠ original, non-empty, single line, char similarity ≥ 0.55, no newline, no new bracket/mask characters (`<>{}[]_`), no implausible length blow-up. Embedding/rewrites are rejected. Accepted rows are tagged `llm_generated_pending_audit` (span exact by construction; whether the requested error type was truly introduced still needs a second-judge/human audit).
+- **Demo run**: en→is docs `1288174` (Heyrnarfræði) and `2096638` (Jaðarkostnaður) × 10 ops = **20 tasks** → **18 accepted, 2 skipped** (`gender_pronoun` in both docs: no gendered pronoun/possessive in the chosen sentence), 0 rejected by validators; similarities 0.95–0.99. Examples: negation `…eru menntaðir…` → `…eru ekki menntaðir…`; antonym `innihalda` → `útiloka`; tense `minnkar` → `minnkaði`; aspect `hljómaði` → `var að hljóma`; hypernym `Heyrnarfræðingur` → `Sérfræðingur`; preposition `fyrir` → `af`; pos shift `notkun` → `nota`; mask infill `í ritum` → `í lögum`; interrogative fronts the finite verb (`Þeir ráðleggja…` → `Ráðleggja þeir…?`).
+- **Caveats from the demo**: the 18 rows are pending audit (e.g. `pos_shift` edits can look like agreement errors; `notkun` → `nota` leaves the list slightly ungrammatical; `interrogative` also changes `.` → `?` outside the fronted-verb span; hypernym spans are character-minimal so `Heyrnarfræðingur` → `Sérfræðingur` shows as `Heyrna` → `Sé`). Files: `llm_perturbed_candidates.jsonl` (18 rows), raw outputs in `llm_perturb/output/results.jsonl`.
+
+**B. Document-level stress variants** (`synth_mqm/doc_stress.py`, `scripts/add_doc_stress.py`, `doc_stress_candidates.jsonl`):
+| Variant | MQM mapping / weight | Construction |
+|---|---|---|
+| `doc_empty` | accuracy/non-translation · critical · 25 | empty document |
+| `doc_gibberish` | accuracy/non-translation · critical · 25 | replace every word by a random target-language word from other pilot docs (same word count) |
+| `doc_unrelated` | accuracy/non-translation · critical · 25 | replace the whole doc by another pilot doc of 0.5–2× length (detached hallucination) |
+| `doc_duplicate` | accuracy/addition · critical · 25 | duplicate the whole document with a space between copies (MetricX Table 1) |
+| `doc_shuffle` | accuracy/non-translation · critical · 25 | randomly shuffle all words |
+| `doc_tail_truncate` | accuracy/omission · major · 5 | drop trailing paragraphs until ≥ 20% of words removed (keep ≥ 2 paragraphs) — undertranslation |
+Counts: **en→is 125 rows** (21 each; `doc_unrelated` 20/21 because one doc had no 0.5–2× donor), **en→cs 71 rows** (12 each; `doc_unrelated` 11/12). Error records carry `doc_level: true` (no character span; whole document is affected). Note: for `doc_empty` the length-normalised scores are pathological by definition (`penalty_per_1k_words=25000`, `raw=-2400`); use `penalty_total=25` as the label there.
+
+**C. Reader totals after batch 3**: en→is **493 candidate rows** (21 clean PE + 21 raw MT + 308 deterministic perturbed gold + 18 LLM-perturbed pending audit + 125 doc-level stress); en→cs **270 rows** (12 + 12 + 175 + 71). The reader (left TOC → doc → ladder) now shows batch-1–2 deterministic cards, batch-3 LLM cards with a “pending audit” badge, and doc-level variants as excerpts instead of highlighted spans. Reproduce: see README quick start (add_doc_stress, agent_perturb prepare/ingest, make_reader).
