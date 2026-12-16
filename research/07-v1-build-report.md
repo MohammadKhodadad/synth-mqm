@@ -1,49 +1,48 @@
 # v1 build report — uv pipeline + gpt-6-luna integration + 5-document dataset
 
-Date: 2026-12-16. Commit base: after `b351359` (uv pipeline) + this iteration's review fixes. Scope: research refresh → production pipeline (uv) → small 5-Wikipedia-document dataset across 5 topics → independent agent reviews.
+Date: 2026-12-16. Code commits: `b351359` (uv pipeline) → `3eabae3` (review fixes) → final docs commit. Scope: research refresh → production pipeline (uv) → small 5-Wikipedia-document dataset across 5 topics → independent agent reviews (research/design, code, dataset).
 
 ## 1. TL;DR
 
-- **Done:** uv-managed project (`pyproject.toml`, `uv.lock`, `.python-version`, Python 3.12), console entry `synth-mqm`, OpenAI **`gpt-6-luna`** backend (`reasoning_effort` low/none rules, Structured Outputs, cache, retries, usage/cost), offline replay backend, topic classifier + diverse selection, BETTER/DEFAULT/WORSE builder, dataset integrity validator, 15 tests, ruff-clean.
-- **Dataset built:** `data/datasets/wiki-5docs-en2is-v1/` — **5 Wikipedia CX documents, 5 topics (Medicine & Health, Business & economics, Geography & environment, History, Literature & writing)**, **162 candidate rows** (5 clean PE, 5 raw MT unlabeled, 5 BETTER claimed improvements, 72 deterministic perturbed gold, 45 LLM-perturbed pending audit, 30 doc-level stress gold), plus manifest/usage/failures/audit sheet/report/HTML reader. Zipped to `data/exports/wiki-5docs-en2is-v1.zip` (`sha256 70416aa4…6f`); see `data/exports/…sha256`.
-- **API key blocker:** `OPENAI_API_KEY` in `.env` returned **401 "Your API key has expired"** on the first `gpt-6-luna` call (live probe took 1 s, aborted cleanly with no output folder finalized). Per instructions not to silently fall back, the v1 dataset was built with **`--backend replay`** from recorded subagent outputs; provenance labels say `subagent_fallback` everywhere (rows, `usage.json`, `manifest.json`, `REPORT.md`). Refresh the key in `.env` and rerun the openai reproduce command in `REPORT.md` to regenerate with luna (`uv run synth-mqm build-dataset … --backend openai --model gpt-6-luna`).
-- **Scope as agreed:** no MQM judge/annotation pass this iteration ("no need to do mqm so far"); construction labels (type/severity/weight/span/scores) for deterministic perturbations and doc stress, claimed-edit rationales for BETTER, exact-by-diff yet pending-audit spans for LLM perturbations, raw MT unlabeled, `audit_sheet.csv` exported for future audit.
-- **Reviews:** three independent subagent reviews — research/design (`research/reviews/01-research-design-review.md`), code, dataset. Findings and dispositions below.
+- **Done:** uv-managed project (`pyproject.toml`, `uv.lock`, `.python-version` = Python 3.12), console entry `synth-mqm`, OpenAI **`gpt-6-luna`** backend (Structured Outputs + `json_object` fallback with embedded schema, reasoning-effort/temperature rules, retries/backoff, content cache, usage incl. reasoning tokens, billed cost incl. rejected/refused/truncated calls), explicit offline **replay** backend, Wikipedia metadata/topic classifier + diverse selection, BETTER/DEFAULT/WORSE builder, atomic dataset finalization, dataset integrity validator, **26 tests**, ruff-clean.
+- **Dataset built:** `data/datasets/wiki-5docs-en2is-v1/` — **5 Wikipedia CX documents, 5 topics** (Medicine & Health, Business & economics, Geography & environment, History, Literature & writing), **163 candidate rows**: 5 clean PE, 5 raw MT (unlabeled), 5 BETTER claimed improvements (61 edits), 72 deterministic perturbed (`gold_by_construction`), 46 LLM-perturbed (`llm_generated_pending_audit`), 30 doc-level stress (`gold_by_construction`); plus `manifest.json`, `usage.json`, `failures.jsonl`, `audit_sheet.csv` (107 audit lines), `REPORT.md`, `LICENSE-DATA.md`, `reader.html`. Export: `data/exports/wiki-5docs-en2is-v1.zip` (`sha256 6b718e240beed30ea2a8413194c0ea60fecfd6cd490a6a5f52d5885f662c2f42`).
+- **API key blocker:** `OPENAI_API_KEY` in `.env` returns **401 "Your API key has expired"** (live `gpt-6-luna` probe aborts in ~1 s, no output folder written). No silent fallback: the v1 dataset is built with **`--backend replay`** from recorded subagent responses, labelled `provider=subagent_fallback`, `model=subagent-fallback` in every row, `usage.json`, `manifest.json`, `REPORT.md` and `reader.html`. Replace the key in `.env` and rerun the `--backend openai` command to regenerate with live luna.
+- **Scope:** no MQM judge/annotation pass this iteration ("no need to do mqm so far"); construction labels, claimed-improvement status and pending-audit flags are explicit.
+- **Reviews:** three independent subagent reviews; findings and dispositions in `research/reviews/01-research-design-review.md`, `02-code-review.md`, `03-dataset-review.md`.
 
-## 2. More research (new this iteration)
+## 2. Research refresh (`research/06-production-pipeline-research.md`)
 
-Saved in `research/06-production-pipeline-research.md` (reviewer corrections folded in):
-
-- **`luna` = `gpt-6-luna`**: most efficient GPT-6 model; **$0.10 input / $0.50 output / $1M** (cached input $0.01; Batch 50% off); 1.05M context, 128K max output; knowledge cutoff 2026-05-18; Structured Outputs supported; Chat Completions/Responses/Batch; `reasoning_effort` ∈ {none, low (used for BETTER), medium (default if omitted — always send explicitly), high, xhigh, max}. `temperature`/`top_p`/`logprobs` only accepted with `reasoning_effort="none"`; use `max_completion_tokens` (not `max_tokens`); reasoning tokens are billed as output (`usage.completion_tokens_details.reasoning_tokens`).
-- **Structured Outputs best practice:** small schemas, all fields required + nullable via `null`, `additionalProperties: false`, validate business rules after parsing, retry with validator feedback, version schemas/prompts, log model/provider/usage/provenance; handle refusals (`message.refusal`), `finish_reason="length"`, content filter; Batch API for large offline jobs.
-- **Topic diversity:** Wikimedia ORES Articletopic taxonomy (Culture / Geography / History & Society / STEM with 64 topics; WikiProject→topic mapping via wikitax). We implement lightweight deterministic keyword rules over real Wikipedia categories + short descriptions (auditable, stores raw categories & scores), custom labels mapped to ORES groups, and choose one doc per topic. Default 5-topic mix for v1: Medicine & Health, Business & economics, Geography & environment, History, Literature & writing (all available in the 21-doc en→is pilot pool; Film & media excluded because that pilot doc fails the prose-ratio filter).
-- **Cost model:** `(uncached_input × 0.10 + cached_input × 0.01 + output × 0.50) / 1e6` with output including reasoning tokens; actual usage/cost logged per call in `usage.json`. Expected live cost for this 5-doc build is cents (55 calls; inputs mostly single sentences except 5 improvement calls with full docs, max output 8K for improvement).
+- **`luna` = `gpt-6-luna`**: $0.10 input / $0.50 output / $1M tokens, cached input $0.01 / $1M; Structured Outputs supported; Chat Completions / Responses / Batch (do not rely on embeddings/fine-tuning for luna); `reasoning_effort` ∈ {none, low (used for BETTER), medium (default if omitted — always send explicitly), high, xhigh, max}; `temperature`/`top_p`/`logprobs` only accepted with `reasoning_effort="none"` (backend omits temperature when reasoning is on and auto-falls back); use `max_completion_tokens`; reasoning tokens are billed as output (`completion_tokens_details.reasoning_tokens`).
+- **Structured Outputs practice:** strict schemas (object root, all fields required, nullable via `null`, `additionalProperties: false`), business-rule validation + validator-feedback retries, handle refusals (`message.refusal`), `finish_reason="length"`, content filter; `json_object` fallback embeds the JSON Schema in the system prompt of every attempt.
+- **Cost model:** `(uncached_input×0.10 + cached_input×0.01 + output×0.50)/1e6`, output includes reasoning tokens; cost computed per call from recorded usage, never assumed; unknown-model usage is flagged (`cost_complete=false`, `unpriced_calls`) rather than silently counted as $0.
+- **Topic diversity:** Wikimedia ORES Articletopic taxonomy as reference; we use auditable keyword rules over real English Wikipedia categories + short descriptions (`prop=categories|description`, `clshow=!hidden`, cached, 429 `Retry-After` backoff, no retry on permanent 4xx/missing pages). Custom coarse labels stored with raw categories/scores on every document. Default 5-topic mix fully available in the 21-doc en→is pilot pool: Medicine & Health, Business & economics, Geography & environment, History, Literature & writing (the `Film & media` candidate `Gaga: Five Foot Two` fails the prose-ratio filter and is not in the pilot docs).
 
 ## 3. Engineering changes
 
 | Area | Files | Notes |
 |---|---|---|
-| uv project | `pyproject.toml`, `uv.lock`, `.python-version`, `LICENSE`, `.env.example`, `.gitignore` | `uv sync` resolves Python 3.12 venv; console script `synth-mqm`; MIT code license; `.env` ignored + `.env.example` allowed; `requirements.txt` removed |
-| LLM backend | `synth_mqm/llm.py` | `OpenAIJSONBackend` (`gpt-6-luna`, alias `luna`, Chat Completions json_schema→json_object fallback, reasoning/temperature rules, max_completion_tokens→max_tokens fallback, refusal/length handling, 401/404 non-retryable, 429/timeout/5xx backoff, cache by request content, usage incl. reasoning tokens + cost); `ReplayBackend` keyed by request_id, validates and returns provider/model labels; never silently falls back |
-| Topics | `synth_mqm/topics.py` | Wikipedia API fetch (categories + description; `clshow=!hidden`; cached; Retry-After/backoff; cold-cache spacing), classifier, `select_diverse_docs` (explicit topics / auto / doc_ids; unfilled topics reported) |
-| BETTER | `synth_mqm/improve.py` | System/user prompt with SOURCE/TARGET delimiter sections, strict JSON schema (edits with category/severity enums), validator (unique original, no no-op, reconstruction, paragraph-break count, char similarity ≥ 0.75, allowed enums, zero-edit allowed), row builder; candidate text reconstructed from validated edits |
-| WORSE (LLM) | `synth_mqm/llm_perturb.py` (+ `perturb.py`) | 15-op DEMETR/SMAUG catalogue; prompt/schema (`edited_sentence`, `note`, `skip`, `reason`); deterministic sentence selection per (seed, doc, ops); validator (single edit, similarity, no newline, no new bracket chars) + word-boundary span expansion; builders; 10 ops used in v1 build |
-| Orchestrator | `synth_mqm/pipeline.py`, `synth_mqm/cli.py` | `synth-mqm build-dataset` stages; canonical row ordering; manifest (config, selection, wiki metadata, counts, files sha256/bytes, usage, funnel/stats for reader), `usage.json` (per-call tokens/status/cost), `failures.jsonl`, `audit_sheet.csv`, `REPORT.md`, `LICENSE-DATA.md`, reader; `--no-llm` mode; atomic finalization (no dataset files if LLM error aborts); `render` subcommand |
-| Reader | `synth_mqm/reader.py` (moved from scripts), `scripts/make_reader.py` thin shim | Dataset mode (`documents.jsonl` + `candidates.jsonl` + `manifest.json`) and legacy pilot mode; top badges show topic; LLM cards show pending-audit badge; doc-level variants rendered as excerpts |
-| Tools | `scripts/build_replay_fixture.py`, `scripts/validate_dataset.py` | Recorded agent outputs → replay JSONL (request ids with prompt versions, provider/model labels); dataset integrity checker (hashes, counts, spans, reconstruction, usage consistency, secret scan) |
-| Tests | `tests/test_validators.py`, `test_topics.py` (golden real-category cases + selection), `test_llm.py` (aliases, JSON extraction, usage/cost, replay contract, missing key), `test_pipeline_e2e.py` (2-doc toy replay build, deterministic byte-identical rerun, missing replay entry fails without finalizing, report/audit/reader checks) | **15 passed**, ruff clean on package/tests/new scripts |
+| uv project | `pyproject.toml`, `uv.lock`, `.python-version`, `LICENSE` (MIT code), `.env.example`, `.gitignore` | `uv sync --locked` resolves Python 3.12 env; console script `synth-mqm`; `.env` ignored, `.env.example` allowed; `requirements.txt` removed |
+| LLM backend | `synth_mqm/llm.py` | `OpenAIJSONBackend`: `gpt-6-luna` default + `luna` alias, `OPENAI_MODEL` env honored, Chat Completions json_schema→json_object fallback (schema embedded per attempt), adaptive max_tokens/reasoning/temperature fallbacks, refusal & length handling with billed usage carried on `LLMValidationError`, auth/permission/404 non-retryable, 429/5xx/timeout retries with backoff, cache key v2 (model, prompts, schema, temperature, reasoning effort, max_output_tokens), unique temp cache writes, usage incl. cached/reasoning tokens + cost; `ReplayBackend` keyed by request_id with per-entry provider/model labels, unknown id → `LLMConfigError` |
+| BETTER | `synth_mqm/improve.py` | Prompt with SOURCE/TARGET sections, strict schema, validator (unique originals, no no-ops, reconstruction, paragraph breaks, char similarity ≥0.75, allowed category/severity, reasons), row builder; **no wall-clock timestamps in rows** (byte-deterministic replay) |
+| WORSE (LLM) | `synth_mqm/llm_perturb.py` | 15-op DEMETR/SMAUG-inspired catalogue; prompt/schema (`edited_sentence`, `note`, `skip`, `reason`); deterministic sentence choice per (seed, doc, ops); validator (single line/non-empty/differs, similarity ≥0.55, no new bracket chars, no-op, skip requires non-empty reason and no edited sentence); `single_edit_region` word-boundary spans (substitutions touching word chars, intra-word/word-final insertions, word-touching deletions expand to whole words; between-word insertions and punctuation-only swaps stay minimal); rows store `original_sentence` + `edited_sentence` + provenance |
+| WORSE (deterministic) | `synth_mqm/perturb.py`, `synth_mqm/doc_stress.py` | `split_sentences` now citation-aware (`.[1][2]`) and guards abbreviations/ordinals/initials (`s.s.`, `D.Phil.`, `25. september`, `Thomas W.`); `_entity_spans` token-boundary + abbreviation/stopword/hyphen guards; 15 deterministic batch 1–2 ops + 6 doc-level stress variants with exact MQM spans/weights/scores |
+| Topics/selection | `synth_mqm/topics.py` | Metadata fetch/caching/backoff; graceful per-doc fallback to `Other` with recorded error; deterministic primary-topic classifier (`tests/test_topics.py` golden on real categories); `select_diverse_docs`: one doc per requested topic (dedup, capped by `--num-docs`), `auto`, explicit `--doc-ids` (only chosen docs fetched), fallback fill, unfilled topics reported |
+| Orchestrator/CLI | `synth_mqm/pipeline.py`, `synth_mqm/cli.py` | `synth-mqm build-dataset` (topics/doc-ids/num-docs/seed/backend/replay/provider/model/reasoning-effort/llm-ops/no-llm/token budgets/semantic retries), `render`; staged output dir + `render_reader` inside staging → atomic swap (`_finalize_staging`) keeping old dataset until success; reader failure fails the build; `--no-llm` needs no API client; reproduce commands serialize all non-default flags; manifest embeds selection/wiki metadata/counts/hashes/usage/config; `usage.json` per-call tokens/status/cost incl. rejects, `cost_complete`; `audit_sheet.csv` one row per BETTER edit + per LLM row with `[[marked]]` context; REPORT shows backend/provenance first, label trust levels, applied/N yields, failures |
+| Reader | `synth_mqm/reader.py` (+ thin `scripts/make_reader.py`) | Dataset mode (`documents.jsonl` + `candidates.jsonl` + `manifest.json`) and legacy pilot mode; prominent backend/replay provenance banner; BETTER/LLM card provenance; selected-vs-pilot counts; topic badges; doc-level stress cards |
+| Tools | `scripts/build_replay_fixture.py`, `scripts/validate_dataset.py` | Fixture builder now strict (fails on missing/duplicate/unknown task results unless `--allow-missing`); validator checks hashes/counts/topics/label status/span invariants/usage consistency/BETTER reconstruction/LLM sentence & span invariants/URL sanity, loads `.env` for secret scan |
+| Tests | `tests/test_validators.py`, `test_topics.py`, `test_llm.py`, `test_pipeline_e2e.py` | **26 passed**; ruff clean on `synth_mqm tests scripts/build_replay_fixture.py scripts/make_reader.py scripts/validate_dataset.py` |
 
-Validation commands run: `uv run pytest -q` → 15 passed; `uv run ruff check synth_mqm tests scripts/build_replay_fixture.py scripts/make_reader.py scripts/validate_dataset.py` → all checks passed; `uv run python scripts/validate_dataset.py data\datasets\wiki-5docs-en2is-v1` → OK (5 docs, 162 candidates).
+Validation commands: `uv run pytest -q` → 26 passed; `uv run ruff check synth_mqm tests scripts/build_replay_fixture.py scripts/make_reader.py scripts/validate_dataset.py` → all checks passed; `uv run python scripts/validate_dataset.py data\datasets\wiki-5docs-en2is-v1` → OK (5 docs, 163 candidates).
 
 ## 4. Dataset v1 — `wiki-5docs-en2is-v1`
 
-Location: `data/datasets/wiki-5docs-en2is-v1/` (git-ignored data). Export: `data/exports/wiki-5docs-en2is-v1.zip` + `.sha256` (`70416aa48f643714ededf9728a88a9800fde14b9a273a036aa3a637cc3297c6f`).
+Location: `data/datasets/wiki-5docs-en2is-v1/` (git-ignored). Export: `data/exports/wiki-5docs-en2is-v1.zip` + `.sha256` (`6b718e240beed30ea2a8413194c0ea60fecfd6cd490a6a5f52d5885f662c2f42`). Rebuild reproducibility: two replay builds >2 s apart produced byte-identical `documents.jsonl`, `candidates.jsonl`, `audit_sheet.csv` and `reader.html`.
 
-**LLM provenance:** backend `replay`, provider `subagent_fallback`, model label `subagent-fallback`; 55 requests logged, 50 accepted, 5 skipped, 0 rejected, cost $0 (0 tokens — recorded responses). Not live luna output; see §1 key blocker.
+**LLM provenance:** backend `replay`, provider `subagent_fallback`, model `subagent-fallback`; 55 requests logged, 51 accepted (5 improve + 46 llm_perturb), 4 skipped, 0 rejected, 0 tokens, cost $0 (recorded responses; NOT live luna output — see key blocker). Prompt versions: improve `improve-v1`, perturb `perturb-v1`.
 
-### Documents (selected deterministically by topic)
+### Documents (selected deterministically, one per requested topic)
 
-| doc_id | topic (primary classifier) | source title | target title | src words | tgt words | sections | MT engine | classifier score |
+| doc_id | topic | source title | target title | src words | tgt words | sections | MT engines | classifier score |
 |---:|---|---|---|---:|---:|---:|---|---|
 | 1288174 | Medicine & Health | Audiology | Heyrnarfræði | 633 | 508 | 10 | Google ×10 | 10 |
 | 2096638 | Business & economics | Marginal cost | Jaðarkostnaður | 679 | 628 | 13 | Flores ×13 | 6 |
@@ -51,31 +50,31 @@ Location: `data/datasets/wiki-5docs-en2is-v1/` (git-ignored data). Export: `data
 | 3645134 | History | Timothy Snyder | Timothy Snyder | 920 | 616 | 14 | MinT ×14 | 9 |
 | 2735663 | Literature & writing | Johan Harstad | Johan Harstad | 933 | 807 | 9 | MinT ×9 | 6 |
 
-Selected stats: source words median 745 / p90 920 / max 933; target PE edit-rate (proxy) median 0.61; MT engines Google 10, Flores 29, MinT 23 sections. CX dump snapshot 20261211. Raw English Wikipedia categories, short descriptions and scores are stored in `documents.jsonl` (`wiki` field) and `manifest.json`.
+Selected stats: source words median 745 / p90 920 / max 933; target words median 616; sections median 13; PE edit-rate (proxy) median 0.61; MT engines Google 10, Flores 29, MinT 23. CX snapshot `20261211`; pilot funnel 21 passing filters / 858 reconstructed. Attribution URLs normalised (Timothy Snyder source URL fixed from `https:https://…` to `https://en.wikipedia.org/wiki/Timothy_Snyder`).
 
-### Candidate counts (162 rows)
+### Candidate counts (163 rows)
 
 | candidate_kind | rows | label_status | trust |
 |---|---:|---|---|
 | `cx_pe` (DEFAULT human post-edit) | 5 | `clean_seed_assumed` | assumed clean seed |
 | `cx_mt` (raw CX MT) | 5 | `unlabeled_proxy_only` | unlabeled (proxy stats only) |
 | `agent_improved` (BETTER) | 5 | `agent_claimed_improvement` | claimed minimal-edit improvement, pending audit |
-| `perturbed` (deterministic batch 1–2, 15 ops) | 72 | `gold_by_construction` | exact spans/type/severity/weight by construction |
-| `llm_perturbed` (LLM perturber, 10 ops) | 45 | `llm_generated_pending_audit` | span exact by diff, requested error type pending audit |
+| `perturbed` (deterministic batch 1–2, 15 ops) | 72 | `gold_by_construction` | exact spans/type/severity/weight/scores by construction |
+| `llm_perturbed` (LLM perturber, 10 ops) | 46 | `llm_generated_pending_audit` | span exact by diff, requested error type pending audit |
 | `doc_stress` (6 doc-level variants) | 30 | `gold_by_construction` | whole-document failure modes, gold by construction |
 
-Topics: Medicine & Health 32, Business & economics 33, Geography & environment 32, History 32, Literature & writing 33.
+Topics: Medicine & Health 32, Business & economics 32, Geography & environment 32, History 34, Literature & writing 33.
 
-**Deterministic perturbations (all 5 docs):** num_swap, ne_swap, punct_delete, word_swap, span_repeat, sentence_duplicate, sentence_delete, untranslated_insert, unrelated_insert, char_typo, punct_add, case_error, parenthetical_delete (3/5 applicable), word_drop, sentence_truncate (4/5). **Doc stress (5/5 each):** doc_empty, doc_gibberish, doc_unrelated, doc_duplicate, doc_shuffle, doc_tail_truncate.
+**Deterministic perturbations (all 5 docs unless noted):** `num_swap`, `ne_swap` (4/5 — Marginal cost has no named entity), `punct_delete`, `word_swap`, `span_repeat`, `sentence_duplicate`, `sentence_delete`, `untranslated_insert`, `unrelated_insert`, `char_typo`, `punct_add`, `case_error`, `parenthetical_delete` (4/5), `word_drop`, `sentence_truncate` (4/5). Spans and sentence boundaries were fixed after the dataset review (see §6.3): example `ne_swap` picks now `BSc→STI`, `Los Glaciares→Cerro Torre`, `Volodymyr Zelenskyy→On Tyranny`, `Harstad→Blissard`; `sentence_truncate`/`unrelated_insert` produce well-formed whole-sentence edits. **Doc stress (5/5 each):** `doc_empty`, `doc_gibberish`, `doc_unrelated`, `doc_duplicate`, `doc_shuffle`, `doc_tail_truncate`.
 
-**LLM perturbation yield (5 docs × 10 ops = 50 calls):**
+**LLM perturbation yield (5 docs × 10 ops = 50 calls, recorded responses):**
 
 | op | MQM type / severity | accepted | skipped | rejected |
 |---|---|---:|---:|---:|
 | negation | accuracy/mistranslation · critical (25) | 5 | 0 | 0 |
 | antonym | accuracy/mistranslation · critical | 5 | 0 | 0 |
 | hypernym | accuracy/mistranslation · major (5) | 5 | 0 | 0 |
-| gender_pronoun | accuracy/mistranslation · critical | 0 | **5** | 0 |
+| gender_pronoun | accuracy/mistranslation · critical | **1** (`Hann→Hún`, 3645134) | **4** (no gendered pronoun in selected sentence) | 0 |
 | tense | fluency/grammar · major | 5 | 0 | 0 |
 | aspect | fluency/grammar · major | 5 | 0 | 0 |
 | preposition_article | fluency/grammar · minor (1) | 5 | 0 | 0 |
@@ -83,56 +82,63 @@ Topics: Medicine & Health 32, Business & economics 33, Geography & environment 3
 | mask_infill | accuracy/mistranslation · major | 5 | 0 | 0 |
 | interrogative | fluency/grammar · major | 5 | 0 | 0 |
 
-All 5 `gender_pronoun` skips: the deterministically selected sentence had no gendered pronoun/possessive (documented in `failures.jsonl`). No rejections; all LLM edits passed the mechanical validators (single edit, similarity 0.906–0.997 from producing runs, no newline/bracket issues).
+All 46 accepted edits passed the mechanical validators (single line, similarity 0.936–0.998 from the producing set, single contiguous changed region, no introduced bracket/mask chars); spans are whole words/phrases (`original_span_text` + `span_text`, e.g. `jafn→jafnt` covers both whole words, `gerist→gerðist` whole word, between-word negation insertion keeps minimal `ekki `). 4 skips documented in `failures.jsonl`.
 
-**BETTER tier (5/5 docs accepted, 0 rejected):** 61 claimed edits total (1288174: 11, 2096638: 10, 2044571: 17, 3645134: 10, 2735663: 13); all reconstruct the improved text exactly, preserve paragraph breaks, char similarity 0.956–0.992; claimed-fix categories/severity/rationale in row `edits`.
+**BETTER tier (5/5 docs accepted):** 61 claimed edits (1288174: 11, 2096638: 10, 2044571: 17, 3645134: 10, 2735663: 13); every edit reconstructs `improved_text`, preserves paragraph breaks, char similarity 0.956–0.992; categories/severity/rationales in `edits`. (Caveats from review: doc 2044571 has 17 edits vs prompt's “prefer 0–15”; pending audit.)
 
-### Output files in dataset folder
+### Output files (dataset folder)
 
-`documents.jsonl` (5 docs with topic/wiki metadata/sections), `candidates.jsonl` (162 rows, `schema_version` 1.0, topic on every row), `manifest.json` (config incl. ops/reasoning/provider, selection, wiki metadata, counts, LLM usage, file sha256/bytes: documents 161,586 B / candidates 1,113,402 B, reproduce args), `usage.json` (per-call log + summary), `failures.jsonl` (5 skips), `audit_sheet.csv` (50 pending-audit items: 5 BETTER docs + 45 LLM-perturbed rows), `REPORT.md` (generated report), `LICENSE-DATA.md`, `reader.html` (312 KB browsable HTML with ladder view). Integrity validator: `uv run python scripts/validate_dataset.py data\datasets\wiki-5docs-en2is-v1` → OK.
+`documents.jsonl` (5 docs, 161,649 B, sha256 `fb902ca9…a43b6`), `candidates.jsonl` (163 rows, 1,124,852 B, sha256 `f200db09…9f54`), `manifest.json` (config/selection/wiki metadata/funnel 21/21/858 + docs_selected 5/counts/files hashes/usage/reproduce commands), `usage.json` (per-call + summary, 55 calls), `failures.jsonl` (4 skips), `audit_sheet.csv` (66,698 B; 107 data rows = 61 BETTER edit rows + 46 LLM rows with `[[marked]]` context + MQM type/severity columns), `REPORT.md`, `LICENSE-DATA.md`, `reader.html` (322,806 B; dataset-mode reader with REPLAY provenance banner, topic badges, BETTER/LLM provenance, doc-stress cards). Validator: `uv run python scripts/validate_dataset.py data\datasets\wiki-5docs-en2is-v1` → OK.
 
-### Example snippets (from generated rows)
+### Example snippets (rebuilt dataset)
 
-- **LLM negation (1288174):** `Heyrnarfræðingar eru [[ekki ]]menntaðir í líffærafræði …` → accuracy/mistranslation, critical, w=25.
-- **LLM hypernym (1288174):** `[[Sérfræðingur]] útskrifast venjulega með eftirfarandi hæfi: BSc, MSc (Audiology)…` (word-boundary span covers full changed word; original `Heyrnarfræðingur`).
-- **LLM mask_infill (1288174):** `Notkun hugtakanna heyrnarfræði og heyrnarfræðingur í [[lögum]] hefur aðeins verið rakin allt til ársins 1946.` (fluent meaning-changing replacement of `ritum`).
+- **LLM negation (1288174):** `… hjá ungbörnum og [[ekki ]] hjálpa til við að kenna fullorðnum …` (insertion of `ekki `, accuracy/mistranslation, critical).
+- **LLM tense (2735663):** `fjögur af verkum hans [[eru]] gefin út árið 2008 …` (`voru→eru`, fluency/grammar, major).
+- **LLM gender_pronoun (3645134):** `[[Hún]] er af kvekaraættum og hlaut menntun að hætti kvekara.` (`Hann→Hún`, accuracy/mistranslation, critical).
+- **LLM pos_shift (2096638):** `… er jaðarkostnaður [[jafnt]] breytingunni á heildarkostnaði …` (`jafn→jafnt`, word-level span covering both words, fluency/grammar, minor).
 - **BETTER (3645134):** `'Hann er af kvekaraættum og hlaut menntun að hætti kvekara.' → 'Hann hlaut menntun að hætti kvekara.'` (accuracy/addition, minor, removes unsupported claim) — claimed edit, pending audit.
-- **Doc stress (1288174):** `doc_tail_truncate` — last 1 paragraph omitted (104 words, 20% of the document), accuracy/omission major w=5.
+- **Doc stress (1288174):** `doc_tail_truncate` — last paragraph omitted (accuracy/omission, major, w=5).
 
 ## 5. API key issue and live-luna path
 
-- `.env` at the repo root contains `OPENAI_API_KEY` (git-ignored; `git check-ignore -v .env` → `.gitignore:21:.env`). No key value is stored in any project artifact/log.
-- First live call to `gpt-6-luna` returned `401 Your API key has expired. Create a new API key to continue.` A live probe (`synth-mqm build-dataset … --backend openai --model luna --llm-ops none`, 1 doc) aborted in ~1 s with `LLMAuthError`, did not create the output folder, and gave a hint to refresh `.env` or use `--backend replay`.
-- To regenerate with luna: refresh `.env`, then run the openai command in §4/`REPORT.md` (`uv run synth-mqm build-dataset --lp en2is --name wiki-5docs-en2is-v1 --topics "Medicine & Health,Business & economics,Geography & environment,History,Literature & writing" --llm-ops "negation,antonym,tense,aspect,hypernym,gender_pronoun,preposition_article,pos_shift,mask_infill,interrogative" --backend openai --model gpt-6-luna --reasoning-effort low`). The prompt/schema versions, validators, caching, usage/cost logging and `audit_sheet.csv` are already exercised by unit + replay tests and the subagent-recorded outputs.
+- `.env` at repo root holds `OPENAI_API_KEY` (164 chars, git-ignored via `.gitignore:21:.env`; `git ls-files` shows no `.env`, only `.env.example`). No key value appears in any tracked or dataset file (scan of dataset files and repo text files for `sk-…` patterns → empty).
+- Live probe of `gpt-6-luna` returned `401 Your API key has expired. Create a new API key to continue.` The CLI exited 1 in ~1 s with `LLMAuthError` and a hint, no output folder created.
+- To regenerate with live luna: replace `OPENAI_API_KEY` in `.env`, then run the `--backend openai --model gpt-6-luna --reasoning-effort low` reproduce command in `REPORT.md`/README (10 ops; expected cost well under $0.05 at $0.10 in / $0.50 out per 1M tokens: 5 full-doc improvement calls + 50 short sentence calls). Note the live run will overwrite the replay-built dataset with the same name.
 
 ## 6. Independent reviews
 
-### 6.1 Research & design review — `research/reviews/01-research-design-review.md`
-Reviewer `ses_d7f7cd468ffehMgjHwnqJrTV84`. Fixed in response: luna parameter/endpoint/cost/reasoning facts in `research/06`; refusal/truncation handling; `.env.example` + gitignore; word-boundary spans; dataset-mode reader; `audit_sheet.csv`; default topic mix changed to Literature & writing (Film doc not in pilot). Deferred (documented): op-specific semantic validators, multi-sentence retry on skip, request content hash beyond prompt versions, Batch/concurrency/budget guard.
+### 6.1 Research & design — `research/reviews/01-research-design-review.md`
+Reviewer `ses_d7f7cd468ffehMgjHwnqJrTV84`. 15 findings (luna params/endpoints/pricing, cost model incl. reasoning tokens & retries, refusal/truncation failure modes, default topic mix availability in pilot pool, real-category topic rules, secret hygiene/no silent fallback, BETTER validator gaps, span bugs, yield reporting, dataset-mode reader, manifest/usage/audit sheet, determinism/atomicity, prompt hardening, packaging). Fixed in code/docs; deferred items documented (op-specific semantic validators, multi-sentence retry on skip, request hash beyond prompt versions, concurrency/batch/budget guard).
 
-### 6.2 Code review — pending/recorded in `research/reviews/02-code-review.md`
-### 6.3 Dataset review — pending/recorded in `research/reviews/03-dataset-review.md`
+### 6.2 Code review — `research/reviews/02-code-review.md`
+Reviewer `ses_d7f698a3bffeWQeDwiPJfdO4Wb`. No P0; 7 P1 fixed: JSON-object fallback didn't embed schema; wall-clock `created_utc` in rows broke byte determinism; rejected/truncated calls lost token/cost accounting; non-atomic finalization + swallowed reader errors; incomplete reproduce commands; reader lacked replay/backend provenance; `--doc-ids` fetched all docs & permanent wiki errors retried. P2 fixed: CLI bounds/`0`-retry options, cache key/temp races, unknown-model cost, price table for non-openai, punctuation span swap swallowing preceding word, skip-reason validation, manifest funnel/provider/count semantics, `--topics auto`/`none`, dedupe, `OPENAI_MODEL` env honored, validator `.env` loading, strict fixture builder, mocked OpenAI tests + e2e tests (26 total). Deferred: multi-region scatter detector (would reject legitimate interrogative verb fronting).
+
+### 6.3 Dataset audit — `research/reviews/03-dataset-review.md`
+Reviewer `ses_d7f678814ffeamBiGpGYL0trNX` audited the earlier 162-row build. Found: P0 corrupted deterministic rows from abbreviation/ordinal/citation sentence splitting and `Phil` inside `D.Phil.`; P0 transient test failure from insertion span expansion; P1 malformed Snyder URLs; unusable audit sheet (truncated/no context, only first 5 BETTER edits); sub-word/zero-length LLM spans (`Fyrsti→Fyrst`, `gerist→gerðist`); all `ne_swap` rows targeting non-entities; P2 funnel `docs_in_pilot=5`, byte non-determinism, misleading REPORT notes, `gender_pronoun` all skipped, biography overlap in History/Literature, README `--llm-ops all` vs 10 ops, missing reader provenance banner.
+
+All fixed: splitter/entity rewrite (`perturb.py`), whole-word span rules (`llm_perturb.py`), URL normalisation, audit-sheet rewrite, entity/stopword/hyphen guards, replay sentence pool regenerated by a perturber subagent for the corrected sentences (50 tasks → 46 accepted / 4 skipped; new fixture `data\replay\wiki-5docs-en2is-v1.replay.jsonl` 55 entries), dataset rebuilt (163 rows), byte-identical across delayed rebuilds, validator extended (URLs, LLM sentence/span invariants, single-letter spans), reader provenance banner, REPORT applied/N notes, README 10-op live command. Documented residual: `History`/`Literature` documents are both biographies (topic labels still primary-topic correct, `Biography` fallback-only); one deterministic sentence per LLM op (no multi-sentence retry); single-token hyphenated technical terms excluded from `ne_swap`.
 
 ## 7. Limitations & next steps
 
-- **Pending valid API key** for the actual live `gpt-6-luna` pass (cost expected < $0.05; 55 calls: 5 full-doc improvement + 50 single-sentence perturbation calls).
-- **Pending-audit labels:** 45 LLM-perturbed rows and 5 BETTER docs (61 edits) need independent judge/human verification (see `audit_sheet.csv`); no MQM judge scoring run per scope.
-- **LLM perturbation quality/gaps:** `gender_pronoun` skipped on all 5 docs (no gendered pronoun in the selected sentence) — improve by trying multiple candidate sentences per op; `aspect`/`pos_shift`/`interrogative` outputs can be awkward (listed by the perturber agent as uncertain); op-specific validators (negation token checks, question mark presence, pronoun lists) would strengthen auto-acceptance.
-- **DEFAULT is not guaranteed MQM-clean** (CX human post-edit, PE edit-rate proxy median 0.61); BETTER is a same-model claim; raw MT unlabeled.
-- **Scale/production:** sequential API calls (fine for 5 docs; add bounded concurrency + Batch API for larger runs), optional SHA-based request IDs/raw prompt log, optional Stanza/dep-parse shortest-phrase spans (DCSQE-style), and an LLM judge pass later.
-- **Data licensing:** dataset text derived from Wikipedia/CX corpora is CC BY-SA 4.0 (attribution via URLs/titles/revisions + `LICENSE-DATA.md`); code under MIT.
+- **Live pass pending a valid key**: 5 BETTER + 50 LLM-perturb calls with `gpt-6-luna`; the replay-built dataset and all validations exercised the same prompts/schemas/validators but the LLM outputs here came from the perturber/improver subagents (provenance-labelled), not luna.
+- **Pending-audit labels:** 46 LLM-perturbed rows and 5 BETTER docs (61 edits) need independent judge/human verification (`audit_sheet.csv`); no MQM judge scoring run per scope.
+- **Judge pass** (out of scope now): add an MQM judge/annotation stage to score raw MT, audit LLM/BETTER flags, and populate `audit_verdict`/`audit_notes`.
+- **Selection robustness:** `gender_pronoun` skipped on 4/5 docs (one deterministic sentence per op); consider multi-candidate sentence attempts per op and locus-aware pre-filtering; `ne_swap` 4/5 because one doc lacks named entities.
+- **Topic taxonomy** is a deterministic keyword heuristic over real Wikipedia categories (not a learned ORES classifier); two of five docs are biographies; categories/scores stored for re-slicing.
+- **Scale/production:** sequential API calls (fine for 5 docs; add bounded concurrency + Batch API for larger runs), optional request content-hash IDs + raw response logging, optional dependency-based shortest-phrase spans (DCSQE), multi-scatter edit detection.
+- **Licensing:** dataset text derived from Wikipedia/CX is CC BY-SA 4.0 (attribution via URLs/titles/revisions + `LICENSE-DATA.md`); code MIT.
 
 ## 8. Reproduce (exact commands)
 
 ```powershell
 cd D:\jobs\Jobs\Synthmqm\synth-mqm
-uv sync
+uv sync --locked
 uv run pytest -q
 uv run ruff check synth_mqm tests scripts/build_replay_fixture.py scripts/make_reader.py scripts/validate_dataset.py
-# rebuild v1 deterministically from recorded fixture (no key needed):
-uv run synth-mqm build-dataset --lp en2is --name wiki-5docs-en2is-v1 --backend replay --replay-file data\replay\wiki-5docs-en2is-v1.replay.jsonl --replay-provider subagent_fallback --replay-model subagent-fallback --llm-ops "negation,antonym,tense,aspect,hypernym,gender_pronoun,preposition_article,pos_shift,mask_infill,interrogative" --seed 13
+# rebuild v1 deterministically from the recorded fixture (no API key needed):
+uv run synth-mqm build-dataset --lp en2is --name wiki-5docs-en2is-v1 --topics "Medicine & Health,Business & economics,Geography & environment,History,Literature & writing" --llm-ops "negation,antonym,tense,aspect,hypernym,gender_pronoun,preposition_article,pos_shift,mask_infill,interrogative" --backend replay --replay-file "data\replay\wiki-5docs-en2is-v1.replay.jsonl" --replay-provider subagent_fallback --replay-model subagent-fallback --seed 13
 uv run python scripts/validate_dataset.py data\datasets\wiki-5docs-en2is-v1
 uv run synth-mqm render data\datasets\wiki-5docs-en2is-v1
-# live luna build after fixing .env:
-uv run synth-mqm build-dataset --lp en2is --name wiki-5docs-en2is-v1 --topics "Medicine & Health,Business & economics,Geography & environment,History,Literature & writing" --llm-ops "negation,antonym,tense,aspect,hypernym,gender_pronoun,preposition_article,pos_shift,mask_infill,interrogative" --backend openai --model gpt-6-luna --reasoning-effort low
+# live luna build (after replacing the expired key in .env):
+uv run synth-mqm build-dataset --lp en2is --name wiki-5docs-en2is-v1 --topics "Medicine & Health,Business & economics,Geography & environment,History,Literature & writing" --llm-ops "negation,antonym,tense,aspect,hypernym,gender_pronoun,preposition_article,pos_shift,mask_infill,interrogative" --backend openai --model gpt-6-luna --reasoning-effort low --seed 13
 ```

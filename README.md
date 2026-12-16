@@ -83,7 +83,7 @@ Location: `data/datasets/wiki-5docs-en2is-v1/` (data is git-ignored; regenerate 
 | 3645134 | History | Timothy Snyder | 920 | 616 | MinT |
 | 2735663 | Literature & writing | Johan Harstad | 933 | 807 | MinT |
 
-Current build (built with `--backend replay` from recorded subagent responses because the `.env` key is expired — see the note above): **162 candidate rows** = 5 `cx_pe` + 5 `cx_mt` + 5 `agent_improved` + 72 deterministic `perturbed` + 45 `llm_perturbed` (pending audit) + 30 `doc_stress`; LLM ops: 10 (`gender_pronoun` skipped on all 5 docs — no gendered pronoun in the selected sentence). Export: `data/exports/wiki-5docs-en2is-v1.zip` (`sha256 70416aa48f643714ededf9728a88a9800fde14b9a273a036aa3a637cc3297c6f`).
+Current build (built with `--backend replay` from recorded subagent responses because the `.env` key is expired — see the note above): **163 candidate rows** = 5 `cx_pe` + 5 `cx_mt` + 5 `agent_improved` + 72 deterministic `perturbed` + 46 `llm_perturbed` (pending audit) + 30 `doc_stress`; LLM ops: 10 (`gender_pronoun` accepted on 1/5 docs — `Hann`→`Hún` — and honestly skipped on 4/5 where the selected sentence has no gendered pronoun; `ne_swap` applies to 4/5 docs because `Marginal cost` has no named entity). Deterministic `sentence_truncate` 4/5 and `parenthetical_delete` 4/5 (no eligible locus in one doc). Export: `data/exports/wiki-5docs-en2is-v1.zip` (`sha256 6b718e240beed30ea2a8413194c0ea60fecfd6cd490a6a5f52d5885f662c2f42`).
 
 See `data/datasets/wiki-5docs-en2is-v1/REPORT.md` for counts, yield per op, LLM backend provenance and reproduction commands, `manifest.json` for hashes/config and `research/07-v1-build-report.md` for the full build report. A browsable `reader.html` is generated with every build.
 

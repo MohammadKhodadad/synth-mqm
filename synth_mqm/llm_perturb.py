@@ -213,9 +213,10 @@ def single_edit_region(original: str, edited: str) -> tuple[int, int, int, int]:
         # characters. Pure punctuation substitutions (e.g. "," -> ";") keep their minimal span.
         expand = any(_is_word_char(c) for c in orig_mid) or any(_is_word_char(c) for c in edit_mid)
     elif edit_mid:
-        # Pure insertion: expand only when it happens INSIDE a word (e.g. "ger|ist" -> "gerðist").
-        # Inserting a word between words ("eru |ekki ") stays minimal.
-        expand = 0 < o_s < n and _is_word_char(original[o_s - 1]) and _is_word_char(original[o_s])
+        # Pure insertion: expand to the whole word when it is attached to the inside or end of a
+        # word (e.g. "ger|ist" -> "gerðist", "jafn" -> "jafnt"). Inserting a word after a space
+        # ("eru |ekki ") stays minimal.
+        expand = o_s > 0 and _is_word_char(original[o_s - 1])
     else:
         # Pure deletion: expand to the whole word when the deleted text touches word characters
         # (e.g. "Fyrst|i" -> "Fyrst" or a deleted word), so a span is never a bare sub-word letter.

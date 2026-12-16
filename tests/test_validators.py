@@ -184,7 +184,10 @@ def test_edit_region_punctuation_and_intra_word_spans():
     assert (o_s, o_e) == (3, 4) and (e_s, e_e) == (3, 4)
     # insertion inside a word expands to the whole changed word
     o_s, o_e, e_s, e_e = single_edit_region("Hann gerist frægur.", "Hann gerðist frægur.")
-    assert "gerist" in "Hann gerist frægur."[o_s:o_e] and "gerðist" in "Hann gerðist frægur."[e_s:e_e]
+    assert "Hann gerist frægur."[o_s:o_e] == "gerist" and "Hann gerðist frægur."[e_s:e_e] == "gerðist"
+    # word-final insertion ("jafn" -> "jafnt") also expands to the whole word, not a bare letter
+    o_s, o_e, e_s, e_e = single_edit_region("Það er jafn gott.", "Það er jafnt gott.")
+    assert "Það er jafn gott."[o_s:o_e] == "jafn" and "Það er jafnt gott."[e_s:e_e] == "jafnt"
     # trailing-letter deletion expands to the whole word instead of an empty sub-word span
     o_s, o_e, e_s, e_e = single_edit_region("Fyrsti hluti er hér.", "Fyrst hluti er hér.")
     assert "Fyrsti hluti er hér."[o_s:o_e] == "Fyrsti" and "Fyrst hluti er hér."[e_s:e_e] == "Fyrst"

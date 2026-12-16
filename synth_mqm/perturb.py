@@ -193,6 +193,9 @@ def _entity_spans(text: str) -> list[tuple[int, int, str]]:
                 continue
             if " " not in val and (val in _ENTITY_STOPWORDS or val.lower() in _ENTITY_STOPWORDS):
                 continue
+            # Hyphenated single tokens ("U-laga", "Mið-") are terms/prefixes, not named entities.
+            if " " not in val and "-" in val:
+                continue
             ents.append((sent.start + s0, sent.start + s0 + len(val), val))
     ents.sort(key=lambda x: (x[0], -(x[1] - x[0])))
     out: list[tuple[int, int, str]] = []
