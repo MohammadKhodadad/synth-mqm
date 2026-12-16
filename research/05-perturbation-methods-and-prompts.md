@@ -365,6 +365,8 @@ Scoring: up to 5 errors per sentence; **minor = −1, major = −5**; final scor
 4. **Phrase-covering + annotator-confidence severity from DCSQE/MQMQE** if we ever run a local MT model for Icelandic/Czech (Stanza dependency parser is lightweight): shortest dependency phrase covering bad tokens; severity from top-k probability ranks instead of hand thresholds.
 5. **Keep prompt-injection-resistant / instruction-explicit scoring:** record the exact prompt text + model + version in each generated candidate's provenance (InstructScore/GEMA style).
 
+**Implementation status (repo files):** item 1 → `synth_mqm/llm_perturb.py` (15-op catalogue + prompt + diff/validator logic) and `scripts/agent_perturb.py` (`prepare` / `ingest`, output `llm_perturbed_candidates.jsonl`, status `llm_generated_pending_audit`); items 2/3 → `synth_mqm/doc_stress.py` + `scripts/add_doc_stress.py` (6 doc-level ops, output `doc_stress_candidates.jsonl`); item 4 → not yet implemented (needs local NMT + Stanza); readers/statistics merge the additional files in `scripts/make_reader.py`. Validators copied from SMAUG/InstructScore: exact single-locus edit (common prefix/suffix diff), no rewrite (char similarity ≥ 0.55), no newline, no new bracket/mask characters, unique sentence in the document; skip allowed if an op has no locus in the sentence.
+
 ---
 
 ## 8. Sources inspected and snapshots

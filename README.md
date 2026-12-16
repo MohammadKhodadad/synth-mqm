@@ -17,14 +17,18 @@ synth-mqm/
 │  ├─ 04-perturbation-taxonomy.md      # DEMETR/SMAUG/xCOMET/MetricX perturbation types → MQM mapping, status, batch-3 plans
 │  └─ 05-perturbation-methods-and-prompts.md # exact recipes/models/params/prompts from DEMETR, SMAUG, xCOMET, MetricX, MQMQE/CBSQE/DCSQE, InstructScore
 ├─ synth_mqm/
-│  ├─ cx.py        # fetch CX metadata + dumps, rebuild docs, doc stats, selection filters
-│  ├─ perturb.py   # research-inspired deterministic perturbations with exact MQM spans (DEMETR/SMAUG/xCOMET/MetricX)
-│  ├─ scoring.py   # WMT-style MQM weights + length-normalised doc scores
-│  └─ render.py    # draft "score at the end" rendering
+│  ├─ cx.py           # fetch CX metadata + dumps, rebuild docs, doc stats, selection filters
+│  ├─ perturb.py      # batch 1-2: deterministic perturbations with exact MQM spans (DEMETR/SMAUG/xCOMET/MetricX)
+│  ├─ llm_perturb.py  # batch 3: LLM-perturber op catalogue (15 language-dependent DEMETR/SMAUG ops), prompt, validators
+│  ├─ doc_stress.py   # doc-level stress variants (empty/gibberish/unrelated/duplicate/shuffle/tail-truncate)
+│  ├─ scoring.py      # WMT-style MQM weights + length-normalised doc scores
+│  └─ render.py       # draft "score at the end" rendering
 ├─ scripts/
-│  ├─ run_pilot.py     # end-to-end pilot: docs + clean PE + raw MT + perturbed candidates + reports
-│  ├─ agent_improve.py # prepare/ingest the BETTER tier (agent minimal-edit improvement over DEFAULT PE)
-│  └─ make_reader.py   # readable HTML reader: ladder BETTER → DEFAULT → WORSE, edits, tri-view, candidates
+│  ├─ run_pilot.py       # end-to-end pilot: docs + clean PE + raw MT + perturbed candidates + reports
+│  ├─ add_doc_stress.py  # generate doc-level stress variants for the pilot docs
+│  ├─ agent_perturb.py   # prepare/ingest the LLM perturber (batch 3) tasks and validated results
+│  ├─ agent_improve.py   # prepare/ingest the BETTER tier (agent minimal-edit improvement over DEFAULT PE)
+│  └─ make_reader.py     # readable HTML reader: ladder BETTER → DEFAULT → WORSE, edits, tri-view, candidates
 └─ data/           # gitignored: raw dumps, processed docs, pilot outputs, reader.html
 ```
 
@@ -40,6 +44,15 @@ python scripts/run_pilot.py --src en --tgt is
 
 # en→cs: 12 docs spread over the length range (710 docs pass filters)
 python scripts/run_pilot.py --src en --tgt cs --max-docs 12 --min-source-words 800
+
+# batch 3 additions (run after the pilot)
+python scripts/add_doc_stress.py --lp en2is      # doc-level stress variants
+python scripts/agent_perturb.py prepare --lp en2is --doc-ids 1288174,2096638 \
+    --ops negation,antonym,tense,aspect,hypernym,gender_pronoun,preposition_article,pos_shift,mask_infill,interrogative
+#   -> an agent reads data/pilot/en2is/llm_perturb/input/{INSTRUCTIONS.md,tasks.jsonl}
+#      and writes data/pilot/en2is/llm_perturb/output/results.jsonl
+python scripts/agent_perturb.py ingest --lp en2is  # validate edits -> llm_perturbed_candidates.jsonl
+python scripts/make_reader.py --lp en2is           # merges deterministic + LLM + doc-stress candidates
 ```
 
 Outputs land in `data/pilot/<src>2<tgt>/`: `pilot_docs.jsonl`, `pilot_candidates.jsonl`, `summary.json`, `report.md`, `preview.md`.

@@ -11,6 +11,7 @@ import argparse
 import html
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -18,6 +19,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from synth_mqm.doc_stress import DOC_STRESS_OPS  # noqa: E402
+from synth_mqm.llm_perturb import LLM_OPS  # noqa: E402
 from synth_mqm.perturb import PERTURBATIONS, split_sentences  # noqa: E402
 from synth_mqm.render import annotation_line  # noqa: E402
 
@@ -141,6 +144,12 @@ def context_html(text: str, err: Dict[str, Any], width: int = 220) -> str:
 def render_reader(lp: str, out_dir: Path) -> Path:
     docs = [json.loads(l) for l in (out_dir / "pilot_docs.jsonl").open(encoding="utf-8")]
     rows = [json.loads(l) for l in (out_dir / "pilot_candidates.jsonl").open(encoding="utf-8")]
+    for extra_name in ("llm_perturbed_candidates.jsonl", "doc_stress_candidates.jsonl"):
+        extra_path = out_dir / extra_name
+        if extra_path.exists():
+            rows.extend(json.loads(l) for l in extra_path.open(encoding="utf-8"))
+    kind_counts = Counter(r.get("candidate_kind", "?") for r in rows)
+    status_counts = Counter(r["annotations"].get("label_status", "?") for r in rows)
     summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
     improved_path = out_dir / "agent_improved.jsonl"
     improved: Dict[str, Dict[str, Any]] = {}
@@ -163,19 +172,21 @@ def render_reader(lp: str, out_dir: Path) -> Path:
     parts.append(
         f"<p>Wikipedia Content Translation corpus (snapshot {esc(summary['snapshot'])}) · "
         f"{funnel['docs_in_pilot']} long docs (of {funnel['docs_passing_filters']} passing filters, {funnel['docs_reconstructed']} reconstructed) · "
-        f"{summary['candidates']['total_rows']} candidate rows "
-        f"({summary['candidates']['by_kind'].get('cx_pe', 0)} PE, {summary['candidates']['by_kind'].get('cx_mt', 0)} raw MT, "
-        f"{summary['candidates']['by_kind'].get('perturbed', 0)} perturbed with gold MQM labels)</p>")
+        f"{len(rows)} candidate rows — {kind_counts.get('cx_pe', 0)} clean PE, {kind_counts.get('cx_mt', 0)} raw MT (unlabeled), "
+        f"{kind_counts.get('perturbed', 0)} deterministic perturbed (gold), {kind_counts.get('llm_perturbed', 0)} LLM-perturbed (pending audit), "
+        f"{kind_counts.get('doc_stress', 0)} doc-level stress variants</p>")
     parts.append("<p>Texts are CC BY-SA 4.0 (Wikipedia / Wikimedia Content Translation). Every doc links to its source and target article. "
                  "Perturbations edit a copy of the human post-edited target; the raw MT column is unlabeled (no LLM judge run yet).</p>")
     parts.append("</header><div class='wrap'>")
 
-    if improved:
+    if improved or kind_counts.get("llm_perturbed") or kind_counts.get("doc_stress"):
         parts.append(
             "<div class='note'><b>Quality ladder per document:</b> "
             "<b>BETTER</b> (agent-improved translation, minimal edits with rationales; claimed, pending independent judge) → "
             "<b>DEFAULT</b> (published human post-edited CX translation, assumed clean seed) → "
-            "<b>WORSE</b> (perturbed copies of DEFAULT with exact gold MQM errors). "
+            "<b>WORSE</b> (copies of DEFAULT with MQM errors: batch 1–2 deterministic ops = exact gold labels; "
+            "batch 3 LLM-perturbed ops for language-dependent error types = exact span by diff, <i>pending audit</i>; "
+            "doc-level stress variants = whole-document failure modes, gold by construction). "
             "The raw MT column in the tri-view is the original CX machine translation (unlabeled, proxy stats only).</div>"
         )
 
@@ -185,8 +196,12 @@ def render_reader(lp: str, out_dir: Path) -> Path:
 
     parts.append("<div class='stats'>")
     parts.append(st_card(str(funnel["docs_in_pilot"]), "docs in pilot"))
-    parts.append(st_card(str(summary["candidates"]["total_rows"]), "candidate rows"))
-    parts.append(st_card(str(summary["candidates"]["by_kind"].get("perturbed", 0)), "gold perturbed candidates"))
+    parts.append(st_card(str(len(rows)), "candidate rows"))
+    parts.append(st_card(str(kind_counts.get("perturbed", 0)), "gold deterministic perturbed"))
+    if kind_counts.get("llm_perturbed"):
+        parts.append(st_card(str(kind_counts.get("llm_perturbed", 0)), "LLM-perturbed (pending audit)"))
+    if kind_counts.get("doc_stress"):
+        parts.append(st_card(str(kind_counts.get("doc_stress", 0)), "doc-level stress variants"))
     sw = sel["source_words"]
     parts.append(st_card(f"{sw['median']:g} / {sw['max']:g}", "source words median / max"))
     parts.append(st_card(f"{sel['pe_edit_rate_mt_to_target']['median']:g}", "PE edit-rate median (proxy)"))
@@ -211,7 +226,12 @@ def render_reader(lp: str, out_dir: Path) -> Path:
         s = d["stats"]
         did = d["doc_id"]
         doc_rows = by_doc.get(did, [])
-        pert_rows = {r["perturbation"]: r for r in doc_rows if r.get("candidate_kind") == "perturbed"}
+        det_rows = {r["perturbation"]: r for r in doc_rows if r.get("candidate_kind") == "perturbed"}
+        llm_rows = {
+            (r.get("op") or str(r.get("perturbation", "")).removeprefix("llm_")): r
+            for r in doc_rows if r.get("candidate_kind") == "llm_perturbed"
+        }
+        stress_rows = {r["perturbation"]: r for r in doc_rows if r.get("candidate_kind") == "doc_stress"}
         open_attr = " open" if i == 0 else ""
         parts.append(f"<details class='doc' id='doc-{esc(did)}'{open_attr}>")
         parts.append("<summary><span class='arrow'>▶</span>")
@@ -237,13 +257,15 @@ def render_reader(lp: str, out_dir: Path) -> Path:
 
         # quality ladder + BETTER (agent-improved) block
         imp = improved.get(did)
-        n_pert = len(pert_rows)
+        n_pert = len(det_rows) + len(llm_rows) + len(stress_rows)
+        n_gold = len(det_rows) + len(stress_rows)
         imp_desc = f"{imp['validation']['n_edits']} claimed edits" if imp else "agent-improver not run on this doc"
+        worse_desc = f"{n_pert} candidates · {n_gold} gold, {len(llm_rows)} LLM (pending audit)" if llm_rows else f"{n_pert} candidates · exact gold MQM labels"
         parts.append(
             "<div class='ladder'>"
             f"<div class='tier better'><div class='tier-h'>BETTER</div><div class='tier-t'>agent-improved translation</div><div class='tier-d'>{esc(imp_desc)}</div></div>"
             "<div class='tier default'><div class='tier-h'>DEFAULT</div><div class='tier-t'>human post-edited translation (CX)</div><div class='tier-d'>assumed clean seed</div></div>"
-            f"<div class='tier worse'><div class='tier-h'>WORSE</div><div class='tier-t'>perturbed copies of DEFAULT</div><div class='tier-d'>{n_pert} candidates · exact gold MQM labels</div></div>"
+            f"<div class='tier worse'><div class='tier-h'>WORSE</div><div class='tier-t'>perturbed copies of DEFAULT</div><div class='tier-d'>{esc(worse_desc)}</div></div>"
             "</div>"
         )
         if imp:
@@ -295,12 +317,8 @@ def render_reader(lp: str, out_dir: Path) -> Path:
                 "</div></div>"
             )
 
-        # perturbations
-        parts.append("<h3 class='sec-title'>WORSE — perturbed candidates of DEFAULT — gold MQM labels by construction</h3>")
-        for kind, spec in PERTURBATIONS.items():
-            r = pert_rows.get(kind)
-            if not r:
-                continue
+        # perturbations: deterministic (batch 1-2), LLM (batch 3), doc-level stress
+        def render_card(op_name: str, r: Dict[str, Any], origin: str, description: str = "") -> str:
             err = r["annotations"]["errors"][0]
             sev = err["severity"]
             orig = err.get("original_span_text")
@@ -310,18 +328,55 @@ def render_reader(lp: str, out_dir: Path) -> Path:
                 meta_bits.append(f"original <code>{esc(orig[:160])}</code> → <mark>{esc((err.get('span_text') or '')[:160])}</mark>")
             if removed:
                 meta_bits.append(f"removed <code>{esc(removed[:160])}</code>")
-            meta_bits.append(f"offsets {err['span_start']}–{err['span_end']}")
-            meta_bits.append(f"origin: {esc(spec['research'])}")
-            parts.append(
+            if not err.get("doc_level"):
+                meta_bits.append(f"offsets {err['span_start']}–{err['span_end']}")
+            meta_bits.append(f"origin: {esc(origin)}")
+            if description:
+                meta_bits.append(esc(description[:220]))
+            if err.get("doc_level"):
+                ctext = r["candidate_text"] or ""
+                if not ctext.strip():
+                    ctx_block = "<div class='ctx'><em>Document-level stress variant:</em> ⟨empty document⟩</div>"
+                else:
+                    excerpt = ctext[:360].replace("\n", " ")
+                    more = "…" if len(ctext) > 360 else ""
+                    ctx_block = f"<div class='ctx'><em>Document-level stress variant</em> — excerpt: “{esc(excerpt)}{more}”</div>"
+            else:
+                ctx_block = f"<div class='ctx'>{context_html(r['candidate_text'], err)}</div>"
+            sc = r["annotations"]["scores"]
+            status = r["annotations"].get("label_status", "")
+            status_note = ""
+            if status == "llm_generated_pending_audit":
+                status_note = (" <span class='pill minor' style='background:#fff7e6;color:#92400e;border-color:#f3dfb5'>"
+                               "LLM-perturbed · pending audit</span>")
+            return (
                 "<div class='cand'>"
-                f"<div class='cand-head'><code class='op'>{esc(kind)}</code>"
-                f"<span class='pill {esc(sev)}'>{esc(err['type'])} · {esc(sev)}</span>"
-                f"<span class='weight'>weight {err['weight']:g} · penalty_total {r['annotations']['scores']['penalty_total']:g} · per-1k-words {r['annotations']['scores']['penalty_per_1k_words']:g} · raw score {r['annotations']['scores']['raw_quality_score_0_100']:g}/100</span></div>"
-                f"<div class='ctx'>{context_html(r['candidate_text'], err)}</div>"
+                f"<div class='cand-head'><code class='op'>{esc(op_name)}</code>"
+                f"<span class='pill {esc(sev)}'>{esc(err['type'])} · {esc(sev)}</span>{status_note}"
+                f"<span class='weight'>weight {err['weight']:g} · penalty_total {sc['penalty_total']:g} · per-1k-words {sc['penalty_per_1k_words']:g} · raw score {sc['raw_quality_score_0_100']:g}/100</span></div>"
+                f"{ctx_block}"
                 f"<div class='meta'>{' · '.join(meta_bits)}</div>"
-                f"<pre>{esc(annotation_line(r['annotations']['errors'], r['annotations']['scores']))}</pre>"
+                f"<pre>{esc(annotation_line(r['annotations']['errors'], sc))}</pre>"
                 "</div>"
             )
+
+        parts.append("<h3 class='sec-title'>WORSE — deterministic perturbations of DEFAULT (batch 1–2) — gold MQM labels by construction</h3>")
+        for kind, spec in PERTURBATIONS.items():
+            r = det_rows.get(kind)
+            if r:
+                parts.append(render_card(kind, r, spec["research"], description=spec.get("description", "")))
+        if llm_rows:
+            parts.append("<h3 class='sec-title'>WORSE — LLM-perturbed candidates of DEFAULT (batch 3, language-dependent ops) — exact span by diff, pending audit</h3>")
+            for op, spec in LLM_OPS.items():
+                r = llm_rows.get(op)
+                if r:
+                    parts.append(render_card(f"llm_{op}", r, spec["research"], description=spec.get("description", "")))
+        if stress_rows:
+            parts.append("<h3 class='sec-title'>WORSE — document-level stress variants of DEFAULT (whole-document failure modes) — gold by construction</h3>")
+            for op in DOC_STRESS_OPS:
+                r = stress_rows.get(op)
+                if r:
+                    parts.append(render_card(op, r, "MetricX-24 / xCOMET / DEMETR baseline stress modes"))
         parts.append("</div></details>")
 
     parts.append("</main></div>")

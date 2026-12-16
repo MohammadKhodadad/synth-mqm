@@ -111,6 +111,11 @@ def _eligible_sents(text: str, min_words: int = 8) -> List[Sent]:
     return out
 
 
+def prose_sentences(text: str, min_words: int = 8) -> List[Sent]:
+    """Public helper: prose, non-citation, capitalised sentences with exact offsets."""
+    return _eligible_sents(text, min_words=min_words)
+
+
 def prose_ratio(text: str) -> float:
     """Share of sentence-like units that look like real prose (not citations/references)."""
     total = 0
