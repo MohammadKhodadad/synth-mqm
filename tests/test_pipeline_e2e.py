@@ -363,6 +363,104 @@ def test_rejected_llm_call_keeps_usage_and_cost(tmp_path, monkeypatch):
     assert "Model price table" in report and "cost USD: 0.0008" in report
 
 
+def test_build_with_mocked_batch_backend_records_batch_provenance_and_discount(tmp_path, monkeypatch):
+    import re as _re
+    from types import SimpleNamespace
+
+    from synth_mqm import pipeline
+    from synth_mqm.llm import OpenAIBatchBackend
+
+    data_dir, docs_path, _ = _prepare_workspace(tmp_path)
+    monkeypatch.setattr(topics, "fetch_wikipedia_metadata", lambda title, **kw: dict(WIKI_FIXTURE[title.replace("_", " ")], lang="en"))
+    monkeypatch.setattr(topics.time, "sleep", lambda *_: None)
+    target_re = _re.compile(r"=== TARGET \(is\) ===\n(.*?)\n\nReturn JSON:", _re.S)
+    docid_re = _re.compile(r"doc_id: (\S+)")
+
+    def responder(cid, body):
+        user_text = body["messages"][1]["content"]
+        if cid.startswith("improve:"):
+            did = docid_re.search(user_text).group(1)
+            content = json.dumps({"doc_id": did, "improved_text": target_re.search(user_text).group(1), "edits": []})
+        else:
+            content = json.dumps({"edited_sentence": None, "note": None, "skip": True, "reason": "test skip"})
+        return 200, {"choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                     "usage": {"prompt_tokens": 10_000, "completion_tokens": 2_000, "total_tokens": 12_000}}
+
+    class _FakeBatchClient:
+        def __init__(self):
+            self.inputs: list[list[dict]] = []
+            self.outputs: dict[str, str] = {}
+            self._objs: dict[str, SimpleNamespace] = {}
+            self._n = 0
+            self.files = SimpleNamespace(create=self._files_create, content=self._files_content)
+            self.batches = SimpleNamespace(create=self._batches_create, retrieve=self._batches_retrieve)
+
+        def _files_create(self, *, file, purpose):
+            _name, data, _ctype = file
+            self._n += 1
+            fid = f"file_in_{self._n}"
+            lines = [json.loads(x) for x in data.decode("utf-8").splitlines() if x.strip()]
+            self.inputs.append(lines)
+            self._uploads = getattr(self, "_uploads", {})
+            self._uploads[fid] = lines
+            return SimpleNamespace(id=fid)
+
+        def _batches_create(self, *, input_file_id, endpoint, completion_window, **_kw):
+            self._n += 1
+            bid = f"batch_{self._n}"
+            out_lines = []
+            for line in self._uploads[input_file_id]:
+                status, payload = responder(line["custom_id"], line["body"])
+                out_lines.append(json.dumps({"id": "r", "custom_id": line["custom_id"],
+                                             "response": {"status_code": status, "body": payload}, "error": None}))
+            out_fid = f"file_out_{self._n}"
+            self.outputs[out_fid] = "\n".join(out_lines) + "\n"
+            obj = SimpleNamespace(id=bid, status="completed", output_file_id=out_fid, error_file_id=None,
+                                  input_file_id=input_file_id, errors=None)
+            self._objs[bid] = obj
+            return obj
+
+        def _batches_retrieve(self, bid, **_kw):
+            return self._objs[bid]
+
+        def _files_content(self, fid, **_kw):
+            return SimpleNamespace(text=self.outputs[fid])
+
+    backend = OpenAIBatchBackend(api_key="test-key", repo_root=tmp_path,
+                                 batch_dir=data_dir / "cache" / "llm_batch", poll_interval=0.0)
+    backend.client = _FakeBatchClient()
+    monkeypatch.setattr(pipeline, "make_backend", lambda *a, **k: backend)
+    out = tmp_path / "out_batch"
+    rc = cli.main([
+        "build-dataset", "--lp", "en2is", "--name", "toy", "--docs-jsonl", str(docs_path), "--data-dir", str(data_dir),
+        "--out-dir", str(out), "--topics", "Medicine & Health,Business & economics", "--num-docs", "2", "--seed", "13",
+        "--backend", "openai-batch", "--model", "gpt-6-luna", "--llm-ops", "negation",
+    ])
+    assert rc == 0
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["llm"]["backend"] == "openai-batch" and manifest["llm"]["batch"] is True
+    assert manifest["llm"]["cost_basis"].startswith("batch")
+    assert len(manifest["llm"]["batch_ids"]) == 2  # one improve batch + one perturb batch
+    assert [b["requests"] for b in manifest["llm"]["batches"]] == [2, 2]
+    assert manifest["llm"]["batch_requests"] == 4
+    usage = json.loads((out / "usage.json").read_text(encoding="utf-8"))
+    calls = usage["calls"]
+    assert len(calls) == 4 and all(c.get("batch") is True and c.get("batch_id") for c in calls)
+    # 4 calls × (10k input × $0.10 + 2k output × $0.50)/1M × 50% batch discount = 4 × $0.001
+    assert usage["summary"]["cost_usd"] == pytest.approx(0.004)
+    assert usage["summary"]["batch_requests"] == 4 and usage["summary"]["cost_complete"] is True
+    rows = [json.loads(line) for line in (out / "candidates.jsonl").open(encoding="utf-8")]
+    better = [r for r in rows if r["candidate_kind"] == "agent_improved"]
+    assert len(better) == 2 and all(r["provenance"]["improver"] == "openai-batch" for r in better)
+    report = (out / "REPORT.md").read_text(encoding="utf-8")
+    assert "Batch API" in report and "50%" in report and "b2b" not in report
+    assert "--backend openai-batch" in manifest["reproduce_args"]
+    assert list((data_dir / "cache" / "llm_batch").glob("*.input.jsonl"))
+    # validator accepts the batch-built dataset
+    validator = _load_validator()
+    assert validator.validate(out) == []
+
+
 def test_missing_replay_entry_fails_cleanly(tmp_path, monkeypatch):
     data_dir, docs_path, fixture = _prepare_workspace(tmp_path)
     monkeypatch.setattr(topics, "fetch_wikipedia_metadata", lambda title, **kw: dict(WIKI_FIXTURE[title.replace("_", " ")], lang="en"))

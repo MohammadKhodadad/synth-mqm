@@ -34,6 +34,18 @@ def _pos_int(name: str):
     return parse
 
 
+def _pos_float(name: str):
+    def parse(value: str) -> float:
+        try:
+            x = float(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"{name} must be a number") from exc
+        if not x > 0:
+            raise argparse.ArgumentTypeError(f"{name} must be > 0")
+        return x
+    return parse
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="synth-mqm",
@@ -58,7 +70,11 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--doc-ids", default=None, help="comma-separated explicit doc ids (overrides --topics)")
     b.add_argument("--num-docs", type=int, default=5, help="number of documents to select (default 5)")
     b.add_argument("--seed", type=int, default=13, help="random seed for deterministic ops / sentence selection")
-    b.add_argument("--backend", choices=["openai", "replay"], default="openai", help="LLM backend (default openai; replay for offline runs/tests)")
+    b.add_argument(
+        "--backend", choices=["openai", "openai-batch", "replay"], default="openai",
+        help="LLM backend: openai (sync Chat Completions), openai-batch (Batch API, 50%% cheaper; separate queue, "
+             "up to 24h completion window) or replay (offline recorded responses)",
+    )
     b.add_argument("--model", default=None, help="OpenAI model id (default: OPENAI_MODEL env or gpt-6-luna; alias 'luna' accepted)")
     b.add_argument("--reasoning-effort", default="low", choices=["none", "low", "medium", "high", "xhigh", "max"],
                    help="reasoning effort for the OpenAI model (default low; temperature is only sent when effort is none)")
@@ -70,6 +86,10 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--improve-max-output-tokens", type=_pos_int("--improve-max-output-tokens"), default=8000, help="max output tokens for BETTER improvement calls")
     b.add_argument("--perturb-max-output-tokens", type=_pos_int("--perturb-max-output-tokens"), default=1024, help="max output tokens for single-sentence perturbation calls")
     b.add_argument("--max-semantic-retries", type=_nonneg_int("--max-semantic-retries"), default=2, help="semantic-validation retries for OpenAI calls (>= 0)")
+    b.add_argument("--batch-poll-interval", type=_pos_float("--batch-poll-interval"), default=10.0,
+                   help="seconds between Batch API status polls (default 10)")
+    b.add_argument("--batch-timeout", type=_pos_float("--batch-timeout"), default=7200.0,
+                   help="max seconds to wait for a Batch API job to finish (default 7200; API window is 24h)")
 
     r = sub.add_parser("render", help="Render reader.html for a dataset folder or pilot folder")
     r.add_argument("path", help="dataset folder (documents.jsonl + candidates.jsonl + manifest.json) or pilot folder")

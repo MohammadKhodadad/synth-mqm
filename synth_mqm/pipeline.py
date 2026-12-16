@@ -46,13 +46,16 @@ from .improve import (
 from .llm import (
     DEFAULT_MODEL,
     ChatResponse,
+    JSONRequest,
     LLMConfigError,
     LLMError,
     LLMValidationError,
+    OpenAIBatchBackend,
     OpenAIJSONBackend,
     ReplayBackend,
     load_env,
     resolve_model_name,
+    run_json_requests,
 )
 from .llm_perturb import (
     LLM_OPS,
@@ -276,10 +279,10 @@ def make_backend(args: argparse.Namespace, cache_dir: Path, repo_root: Path):
             model=getattr(args, "replay_model", None) or "replay",
             default_provider=getattr(args, "replay_provider", None) or "replay",
         )
-    if kind == "openai":
+    if kind in ("openai", "openai-batch", "batch"):
         perturb_max = getattr(args, "perturb_max_output_tokens", None)
         sem_retries = getattr(args, "max_semantic_retries", None)
-        return OpenAIJSONBackend(
+        common = dict(
             model=resolve_configured_model(getattr(args, "model", None)),
             cache_dir=cache_dir,
             repo_root=repo_root,
@@ -287,7 +290,17 @@ def make_backend(args: argparse.Namespace, cache_dir: Path, repo_root: Path):
             max_output_tokens=1024 if perturb_max is None else int(perturb_max),
             max_semantic_retries=2 if sem_retries is None else int(sem_retries),
         )
-    raise LLMConfigError(f"Unknown backend {kind!r} (expected 'openai' or 'replay')")
+        if kind in ("openai-batch", "batch"):
+            poll = getattr(args, "batch_poll_interval", None)
+            timeout = getattr(args, "batch_timeout", None)
+            return OpenAIBatchBackend(
+                **common,
+                batch_dir=cache_dir.parent / "llm_batch",
+                poll_interval=10.0 if poll is None else float(poll),
+                batch_timeout=7200.0 if timeout is None else float(timeout),
+            )
+        return OpenAIJSONBackend(**common)
+    raise LLMConfigError(f"Unknown backend {kind!r} (expected 'openai', 'openai-batch' or 'replay')")
 
 
 def _log_call(calls: list[dict[str, Any]], *, request_id: str, kind: str, doc_id: str, op: str | None,
@@ -300,6 +313,9 @@ def _log_call(calls: list[dict[str, Any]], *, request_id: str, kind: str, doc_id
             "provider": resp.provider, "model": resp.model, "cached": resp.cached, "attempts": resp.attempts,
             "usage": resp.usage, "cost_usd": resp.cost_usd, "latency_sec": resp.latency_sec,
         })
+        if getattr(resp, "batch", False):
+            entry["batch"] = True
+            entry["batch_id"] = getattr(resp, "batch_id", None)
     elif usage is not None or cost_usd is not None:
         # Usage from a rejected/refused/truncated call (no ChatResponse) — keep the billed tokens.
         entry.update({
@@ -313,10 +329,21 @@ def _log_call(calls: list[dict[str, Any]], *, request_id: str, kind: str, doc_id
     calls.append(entry)
 
 
+def _log_rejected_error(calls: list[dict[str, Any]], failures: list[dict[str, Any]], *, backend: Any, kind: str,
+                        request_id: str, doc_id: str, op: str | None, exc: LLMValidationError) -> None:
+    _log_call(calls, request_id=request_id, kind=kind, doc_id=doc_id, op=op, status="rejected",
+              problems=exc.problems, error=str(exc), usage=exc.usage, cost_usd=exc.cost_usd,
+              attempts=exc.attempts, provider=getattr(backend, "name", None), model=getattr(backend, "model", None))
+    failures.append({"request_id": request_id, "kind": kind, "doc_id": doc_id, **({"op": op} if op else {}),
+                     "status": "rejected", "error": str(exc)[:600]})
+
+
 def run_llm_improvements(backend, selected: list[dict[str, Any]], lp: str, src: str, tgt: str, *,
                          max_output_tokens: int, calls: list[dict[str, Any]], failures: list[dict[str, Any]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     system = build_improve_system_prompt(src, tgt)
+    docs_by_rid: dict[str, dict[str, Any]] = {}
+    requests: list[JSONRequest] = []
     for doc in selected:
         did = doc["doc_id"]
         request_id = f"improve:{lp}:{did}:{IMPROVE_PROMPT_VERSION}"
@@ -327,17 +354,24 @@ def run_llm_improvements(backend, selected: list[dict[str, Any]], lp: str, src: 
             ok, problems, _ = validate_improve_payload(payload, _target, _doc_id)
             return ok, problems
 
-        try:
-            resp = backend.complete_json(
-                request_id, system, user, schema_name="translation_improvement", schema=IMPROVE_SCHEMA,
-                validator=validator, max_output_tokens=max_output_tokens,
-            )
-        except LLMValidationError as exc:
-            _log_call(calls, request_id=request_id, kind="improve", doc_id=did, op=None, status="rejected",
-                      problems=exc.problems, error=str(exc), usage=exc.usage, cost_usd=exc.cost_usd,
-                      attempts=exc.attempts, provider=getattr(backend, "name", None), model=getattr(backend, "model", None))
-            failures.append({"request_id": request_id, "kind": "improve", "doc_id": did, "status": "rejected", "error": str(exc)[:600]})
+        requests.append(JSONRequest(
+            request_id=request_id, system=system, user=user, schema_name="translation_improvement",
+            schema=IMPROVE_SCHEMA, validator=validator, max_output_tokens=max_output_tokens,
+        ))
+        docs_by_rid[request_id] = doc
+    results = run_json_requests(backend, requests)
+    for req in requests:
+        request_id = req.request_id
+        doc = docs_by_rid[request_id]
+        did = doc["doc_id"]
+        res = results.get(request_id)
+        if isinstance(res, LLMValidationError):
+            _log_rejected_error(calls, failures, backend=backend, kind="improve", request_id=request_id, doc_id=did,
+                                op=None, exc=res)
             continue
+        if res is None:
+            raise LLMError(f"no response produced for improve request {request_id!r}")
+        resp: ChatResponse = res
         # re-validate successful payload to obtain the full info dict
         ok, problems, info = validate_improve_payload(resp.parsed, doc["target_text"], did)
         if not ok:
@@ -365,13 +399,16 @@ def run_llm_perturbations(backend, selected: list[dict[str, Any]], lp: str, src:
     if not ops:
         return rows
     system = build_perturb_system_prompt(src, tgt)
+    requests: list[JSONRequest] = []
+    meta_by_rid: dict[str, dict[str, Any]] = {}
     for doc in selected:
         did = doc["doc_id"]
         sent_map = select_op_sentences(doc["target_text"], ops, seed, did)
         for op in ops:
             sentence = sent_map.get(op)
             if not sentence:
-                failures.append({"request_id": None, "kind": "llm_perturb", "doc_id": did, "op": op, "status": "skipped_no_sentence",
+                failures.append({"request_id": None, "kind": "llm_perturb", "doc_id": did, "op": op,
+                                 "status": "skipped_no_sentence",
                                  "reason": "no unique prose sentence of eligible length in this document"})
                 continue
             request_id = f"perturb:{lp}:{did}:{op}:{PERTURB_PROMPT_VERSION}"
@@ -381,38 +418,45 @@ def run_llm_perturbations(backend, selected: list[dict[str, Any]], lp: str, src:
                 ok, problems, _ = validate_llm_perturb_payload(_op, _sent, payload)
                 return ok, problems
 
-            try:
-                resp = backend.complete_json(
-                    request_id, system, user, schema_name="single_error_perturbation", schema=PERTURB_SCHEMA,
-                    validator=validator, max_output_tokens=max_output_tokens,
-                )
-            except LLMValidationError as exc:
-                _log_call(calls, request_id=request_id, kind="llm_perturb", doc_id=did, op=op, status="rejected",
-                          problems=exc.problems, error=str(exc), usage=exc.usage, cost_usd=exc.cost_usd,
-                          attempts=exc.attempts, provider=getattr(backend, "name", None), model=getattr(backend, "model", None))
-                failures.append({"request_id": request_id, "kind": "llm_perturb", "doc_id": did, "op": op, "status": "rejected",
-                                 "error": str(exc)[:600]})
-                continue
-            payload = resp.parsed
-            if payload.get("skip") is True:
-                _log_call(calls, request_id=request_id, kind="llm_perturb", doc_id=did, op=op, status="skipped", resp=resp)
-                failures.append({"request_id": request_id, "kind": "llm_perturb", "doc_id": did, "op": op, "status": "skipped",
-                                 "reason": str(payload.get("reason") or "")[:300], "target_sentence": sentence})
-                continue
-            ok, problems, info = validate_llm_perturb_payload(op, sentence, payload)
-            if not ok:
-                _log_call(calls, request_id=request_id, kind="llm_perturb", doc_id=did, op=op, status="rejected", resp=resp, problems=problems)
-                failures.append({"request_id": request_id, "kind": "llm_perturb", "doc_id": did, "op": op, "status": "rejected", "problems": problems})
-                continue
-            row, err = build_llm_perturb_row(lp, doc, op, sentence, payload, provenance={
-                "provider": resp.provider, "model": resp.model, "request_id": resp.request_id, "cached": resp.cached,
-            })
-            if row is None:
-                _log_call(calls, request_id=request_id, kind="llm_perturb", doc_id=did, op=op, status="rejected", resp=resp, error=err)
-                failures.append({"request_id": request_id, "kind": "llm_perturb", "doc_id": did, "op": op, "status": "rejected", "error": err})
-                continue
-            rows.append(row)
-            _log_call(calls, request_id=request_id, kind="llm_perturb", doc_id=did, op=op, status="accepted", resp=resp)
+            requests.append(JSONRequest(
+                request_id=request_id, system=system, user=user, schema_name="single_error_perturbation",
+                schema=PERTURB_SCHEMA, validator=validator, max_output_tokens=max_output_tokens,
+            ))
+            meta_by_rid[request_id] = {"doc": doc, "op": op, "sentence": sentence}
+    results = run_json_requests(backend, requests)
+    for req in requests:
+        request_id = req.request_id
+        meta = meta_by_rid[request_id]
+        doc, op, sentence = meta["doc"], meta["op"], meta["sentence"]
+        did = doc["doc_id"]
+        res = results.get(request_id)
+        if isinstance(res, LLMValidationError):
+            _log_rejected_error(calls, failures, backend=backend, kind="llm_perturb", request_id=request_id,
+                                doc_id=did, op=op, exc=res)
+            continue
+        if res is None:
+            raise LLMError(f"no response produced for llm_perturb request {request_id!r}")
+        resp: ChatResponse = res
+        payload = resp.parsed
+        if payload.get("skip") is True:
+            _log_call(calls, request_id=request_id, kind="llm_perturb", doc_id=did, op=op, status="skipped", resp=resp)
+            failures.append({"request_id": request_id, "kind": "llm_perturb", "doc_id": did, "op": op, "status": "skipped",
+                             "reason": str(payload.get("reason") or "")[:300], "target_sentence": sentence})
+            continue
+        ok, problems, info = validate_llm_perturb_payload(op, sentence, payload)
+        if not ok:
+            _log_call(calls, request_id=request_id, kind="llm_perturb", doc_id=did, op=op, status="rejected", resp=resp, problems=problems)
+            failures.append({"request_id": request_id, "kind": "llm_perturb", "doc_id": did, "op": op, "status": "rejected", "problems": problems})
+            continue
+        row, err = build_llm_perturb_row(lp, doc, op, sentence, payload, provenance={
+            "provider": resp.provider, "model": resp.model, "request_id": resp.request_id, "cached": resp.cached,
+        })
+        if row is None:
+            _log_call(calls, request_id=request_id, kind="llm_perturb", doc_id=did, op=op, status="rejected", resp=resp, error=err)
+            failures.append({"request_id": request_id, "kind": "llm_perturb", "doc_id": did, "op": op, "status": "rejected", "error": err})
+            continue
+        rows.append(row)
+        _log_call(calls, request_id=request_id, kind="llm_perturb", doc_id=did, op=op, status="accepted", resp=resp)
     return rows
 
 
@@ -448,8 +492,12 @@ def write_report(out_dir: Path, manifest: dict[str, Any], selected: list[dict[st
     lines.append("## LLM backend (read this first)")
     lines.append("")
     lines.append(f"- Backend: **{backend_label}** · model label: **{llm.get('model')}** · provider label: **{provider_label}**")
-    if backend_label == "openai":
-        lines.append(f"- Model price table: {llm.get('price_table_date')} (`gpt-6-luna`: $0.10 in / $0.50 out / $1M, cached input $0.01; reasoning tokens billed as output).")
+    if backend_label in ("openai", "openai-batch"):
+        price_line = (f"- Model price table: {llm.get('price_table_date')} (`gpt-6-luna`: $0.10 in / $0.50 out / $1M, cached input $0.01; "
+                      "reasoning tokens billed as output).")
+        if backend_label == "openai-batch" or llm.get("batch"):
+            price_line += (" **Batch API: 50% off — $0.05 in / $0.25 out / $1M, cached input $0.005; cost_usd in `usage.json` is computed at batch rates.**")
+        lines.append(price_line)
     elif llm.get("replay_source"):
         lines.append(f"- Replay source: `{llm.get('replay_source')}` — these are **recorded/offline responses**, not live API calls (cost $0).")
     else:
@@ -464,6 +512,10 @@ def write_report(out_dir: Path, manifest: dict[str, Any], selected: list[dict[st
     if usage["summary"].get("cost_complete") is False:
         usage_line += f" (unpriced calls: {usage['summary'].get('unpriced_calls', 0)} — cost is a lower bound)"
     lines.append(usage_line)
+    if llm.get("batch") or llm.get("batch_ids"):
+        batch_ids = llm.get("batch_ids") or []
+        lines.append(f"- Batch API jobs: {len(batch_ids)} ({', '.join(f'`{b}`' for b in batch_ids[:10])}"
+                     f"{' …' if len(batch_ids) > 10 else ''}) · {llm.get('batch_requests', 0)} requests billed at batch rates (50% off).")
     lines.append("")
     lines.append("## Documents")
     lines.append("")
@@ -727,7 +779,7 @@ def build_dataset(args: argparse.Namespace) -> Path:
         except LLMError as exc:
             # Fatal API/config error: abort without writing a half dataset. (Replay missing entries / 401 land here.)
             print(f"\n[LLM ERROR] {type(exc).__name__}: {exc}", flush=True)
-            if backend.name == "openai":
+            if backend.name.startswith("openai"):
                 print("Hint: check OPENAI_API_KEY in .env (an expired/invalid key gives 401), or run with "
                       "--backend replay --replay-file <fixture.jsonl> for an offline build.", flush=True)
             raise
@@ -846,6 +898,7 @@ def _write_outputs(
         "cost_usd": round(sum(float(c.get("cost_usd") or 0.0) for c in calls), 8),
         "cost_complete": unpriced_calls == 0,
         "unpriced_calls": unpriced_calls,
+        "batch_requests": sum(1 for c in calls if c.get("batch")),
         "by_kind": by_kind,
     }
     usage = {"summary": summary_usage, "calls": calls, "failures": failures}
@@ -869,6 +922,8 @@ def _write_outputs(
     by_status = dict(Counter((r.get("annotations") or {}).get("label_status", "?") for r in rows))
     by_topic = dict(Counter(r.get("topic") for r in rows))
     replay_source = getattr(backend, "source", None) if backend.name == "replay" else None
+    batch_history = list(getattr(backend, "batch_history", None) or [])
+    batch_ids = sorted({str(b.get("batch_id")) for b in batch_history if b.get("batch_id")})
     provider_labels = sorted({str(c.get("provider") or "") for c in calls if c.get("provider")})
     model_labels = sorted({str(c.get("model") or "") for c in calls if c.get("model")})
     manifest: dict[str, Any] = {
@@ -900,8 +955,11 @@ def _write_outputs(
             for d in selected
         ],
         "config": {
-            "backend": backend.name, "model": backend.model, "reasoning_effort": getattr(args, "reasoning_effort", None) if backend.name == "openai" else None,
+            "backend": backend.name, "model": backend.model,
+            "reasoning_effort": getattr(args, "reasoning_effort", None) if backend.name.startswith("openai") else None,
             "llm_ops": llm_ops if not args.no_llm else [], "no_llm": bool(args.no_llm),
+            "batch_poll_interval": getattr(args, "batch_poll_interval", None) if backend.name == "openai-batch" else None,
+            "batch_timeout": getattr(args, "batch_timeout", None) if backend.name == "openai-batch" else None,
             "improve_max_output_tokens": args.improve_max_output_tokens, "perturb_max_output_tokens": args.perturb_max_output_tokens,
             "topics": topics, "doc_ids": doc_ids, "num_docs": args.num_docs, "docs_jsonl": str(docs_path),
             "data_dir": str(data_dir), "out_dir": str(final_out_dir), "seed": args.seed,
@@ -921,6 +979,10 @@ def _write_outputs(
             "output_tokens": summary_usage["output_tokens"], "reasoning_tokens": summary_usage["reasoning_tokens"],
             "cost_usd": summary_usage["cost_usd"], "cost_complete": summary_usage["cost_complete"],
             "unpriced_calls": summary_usage["unpriced_calls"],
+            "batch": backend.name == "openai-batch" or bool(batch_ids),
+            "batch_ids": batch_ids, "batches": batch_history,
+            "batch_requests": summary_usage["batch_requests"],
+            "cost_basis": "batch (50% off standard rates)" if backend.name == "openai-batch" else "standard",
         },
         "counts": {"total_candidates": len(rows), "by_kind": by_kind, "by_label_status": by_status, "by_topic": by_topic},
     }
@@ -997,8 +1059,17 @@ def _reproduce_args(args: argparse.Namespace, lp: str, docs_path: Path, *, repla
         else:
             parts.append("--backend replay --replay-file <fixture.jsonl>")
     else:
+        kind = (getattr(args, "backend", None) or "openai").lower()
+        backend_flag = "openai-batch" if kind in ("openai-batch", "batch") else "openai"
         parts.append(
-            f"--backend openai --model {resolve_configured_model(getattr(args, 'model', None))} "
+            f"--backend {backend_flag} --model {resolve_configured_model(getattr(args, 'model', None))} "
             f"--reasoning-effort {getattr(args, 'reasoning_effort', None) or 'low'}"
         )
+        if backend_flag == "openai-batch":
+            poll = getattr(args, "batch_poll_interval", 10.0)
+            timeout = getattr(args, "batch_timeout", 7200.0)
+            if poll != 10.0:
+                parts.append(f"--batch-poll-interval {poll}")
+            if timeout != 7200.0:
+                parts.append(f"--batch-timeout {timeout}")
     return " ".join(parts)

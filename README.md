@@ -5,7 +5,7 @@ Synthetic **long-text translation dataset** builder built on Wikipedia Content T
 **BETTER** (LLM minimal-edit improvement of the human post-edit) → **DEFAULT** (published human post-edited translation) → **WORSE** (deterministic + LLM perturbations and document-level stress variants).
 
 - **Code:** Python 3.12 project managed by **[uv](https://docs.astral.sh/uv/)** (dev + test deps included).
-- **LLM backend:** OpenAI **`gpt-6-luna`** (model alias `luna`) via Chat Completions with Structured Outputs, prompt caching, retries, usage/cost accounting; plus an offline **`replay`** backend for deterministic tests/demos and for rebuilding a dataset from recorded LLM responses.
+- **LLM backend:** OpenAI **`gpt-6-luna`** (model alias `luna`) via Chat Completions with Structured Outputs, prompt caching, retries, usage/cost accounting — synchronous (`--backend openai`) or **Batch API** (`--backend openai-batch`, 50% cheaper, separate queue, ≤ 24 h completion window, batch ids/artifacts recorded); plus an offline **`replay`** backend for deterministic tests/demos and for rebuilding a dataset from recorded LLM responses.
 - **Dataset scope:** 5 Wikipedia documents from 5 different topics; no MQM judge/annotation pass yet (construction labels, claimed improvements and pending-audit flags are explicit). See `research/06-production-pipeline-research.md` and `research/reviews/`.
 
 ## Quick start
@@ -20,13 +20,14 @@ Copy-Item .env.example .env  # then edit .env: OPENAI_API_KEY=...
 
 # 3. tests & lint
 uv run pytest -q
-uv run ruff check synth_mqm tests scripts/build_replay_fixture.py scripts/make_reader.py
+uv run ruff check synth_mqm tests scripts/build_replay_fixture.py scripts/make_reader.py scripts/validate_dataset.py
 
-# 4. build a dataset (live OpenAI gpt-6-luna)
+# 4. build a dataset (live OpenAI gpt-6-luna via Batch API — 50% cheaper; separate queue, up to 24 h)
 uv run synth-mqm build-dataset --lp en2is --name wiki-5docs-en2is-v1 `
   --topics "Medicine & Health,Business & economics,Geography & environment,History,Literature & writing" `
-  --backend openai --model gpt-6-luna --reasoning-effort low `
+  --backend openai-batch --model gpt-6-luna --reasoning-effort low `
   --llm-ops "negation,antonym,tense,aspect,hypernym,gender_pronoun,preposition_article,pos_shift,mask_infill,interrogative"
+# (use --backend openai for the synchronous Chat Completions path instead; same prompts/schemas/validators)
 
 # offline/deterministic rebuild from recorded responses (no API key needed)
 uv run synth-mqm build-dataset --lp en2is --name wiki-5docs-en2is-v1 `
@@ -41,7 +42,7 @@ uv run synth-mqm render data\datasets\wiki-5docs-en2is-v1
 
 Prerequisites: the CX pilot acquisition stage has been run (`scripts/run_pilot.py --src en --tgt is`) producing `data/pilot/en2is/pilot_docs.jsonl`; `build-dataset` reads that by default (override with `--docs-jsonl`).
 
-> **API key note (2026-12-16):** the `OPENAI_API_KEY` present in the local `.env` returned `401 Your API key has expired` when tested against `gpt-6-luna`. The v1 dataset was therefore built with `--backend replay` from recorded subagent responses; those rows are provenance-labelled (`subagent_fallback`), not live luna calls. Replace the key in `.env` and rerun the `--backend openai` command to regenerate with luna.
+> **API key note (2026-12-16):** the `OPENAI_API_KEY` present in the local `.env` returned `401 Your API key has expired` when tested against `gpt-6-luna`. The v1 dataset was therefore built with `--backend replay` from recorded subagent responses; those rows are provenance-labelled (`subagent_fallback`), not live luna calls. Replace the key in `.env` and rerun the `--backend openai-batch` (or `--backend openai`) command to regenerate with luna.
 
 ## CLI
 
@@ -51,7 +52,9 @@ synth-mqm build-dataset --help
 synth-mqm render <dataset-or-pilot-folder>
 ```
 
-`build-dataset` options (see `--help`): `--lp`, `--name`, `--topics` (comma list, `auto`, or `none` with `--doc-ids`), `--doc-ids`, `--num-docs`, `--seed`, `--backend {openai,replay}`, `--model` (default `gpt-6-luna`), `--reasoning-effort`, `--replay-file`, `--replay-provider`, `--replay-model`, `--llm-ops` (`all`/`none`/comma list), `--no-llm`, `--improve-max-output-tokens`, `--perturb-max-output-tokens`, `--max-semantic-retries`, `--docs-jsonl`, `--data-dir`, `--out-dir`.
+`build-dataset` options (see `--help`): `--lp`, `--name`, `--topics` (comma list, `auto`, or `none` with `--doc-ids`), `--doc-ids`, `--num-docs`, `--seed`, `--backend {openai,openai-batch,replay}`, `--model` (default `gpt-6-luna`), `--reasoning-effort`, `--replay-file`, `--replay-provider`, `--replay-model`, `--llm-ops` (`all`/`none`/comma list), `--no-llm`, `--improve-max-output-tokens`, `--perturb-max-output-tokens`, `--max-semantic-retries`, `--batch-poll-interval` (default 10 s), `--batch-timeout` (default 7200 s), `--docs-jsonl`, `--data-dir`, `--out-dir`.
+
+**Batch API (`--backend openai-batch`):** each LLM stage (BETTER, then LLM perturbations) is submitted as one Batch job: a JSONL file of Chat Completions requests (`custom_id` = request id) is uploaded, polled until `completed`, and its output/error files are parsed with the same cache, refusal/truncation/content-filter handling, validator-feedback retry rounds (failed items go into a follow-up batch) and parameter-style fallbacks as the sync path. Costs are computed at the 50%-discounted batch rates (`gpt-6-luna`: $0.05 in / $0.25 out / $1M, cached input $0.005); batch ids, request counts and input/output artifacts (`data/cache/llm_batch/`) are recorded in `manifest.json`/`usage.json`/`REPORT.md`. Limits: ≤ 50,000 requests and ≤ 200 MB per batch file; BETTER and LLM-perturb each wait for their batch to complete (5 + 50 requests for the default build).
 
 ## What the pipeline does
 
@@ -83,7 +86,7 @@ Location: `data/datasets/wiki-5docs-en2is-v1/` (data is git-ignored; regenerate 
 | 3645134 | History | Timothy Snyder | 920 | 616 | MinT |
 | 2735663 | Literature & writing | Johan Harstad | 933 | 807 | MinT |
 
-Current build (built with `--backend replay` from recorded subagent responses because the `.env` key is expired — see the note above): **163 candidate rows** = 5 `cx_pe` + 5 `cx_mt` + 5 `agent_improved` + 72 deterministic `perturbed` + 46 `llm_perturbed` (pending audit) + 30 `doc_stress`; LLM ops: 10 (`gender_pronoun` accepted on 1/5 docs — `Hann`→`Hún` — and honestly skipped on 4/5 where the selected sentence has no gendered pronoun; `ne_swap` applies to 4/5 docs because `Marginal cost` has no named entity). Deterministic `sentence_truncate` 4/5 and `parenthetical_delete` 4/5 (no eligible locus in one doc). Export: `data/exports/wiki-5docs-en2is-v1.zip` (`sha256 6b718e240beed30ea2a8413194c0ea60fecfd6cd490a6a5f52d5885f662c2f42`).
+Current build (built with `--backend replay` from recorded subagent responses because the `.env` key is expired — see the note above): **163 candidate rows** = 5 `cx_pe` + 5 `cx_mt` + 5 `agent_improved` + 72 deterministic `perturbed` + 46 `llm_perturbed` (pending audit) + 30 `doc_stress`; LLM ops: 10 (`gender_pronoun` accepted on 1/5 docs — `Hann`→`Hún` — and honestly skipped on 4/5 where the selected sentence has no gendered pronoun; `ne_swap` applies to 4/5 docs because `Marginal cost` has no named entity). Deterministic `sentence_truncate` 4/5 and `parenthetical_delete` 4/5 (no eligible locus in one doc). Export: `data/exports/wiki-5docs-en2is-v1.zip` (`sha256 f78e06ac462c6dee8f508b7c6a54f176d1788afa5db67e47d4db8cfbd96011be`).
 
 See `data/datasets/wiki-5docs-en2is-v1/REPORT.md` for counts, yield per op, LLM backend provenance and reproduction commands, `manifest.json` for hashes/config and `research/07-v1-build-report.md` for the full build report. A browsable `reader.html` is generated with every build.
 
@@ -97,7 +100,7 @@ synth-mqm/
 ├─ synth_mqm/
 │  ├─ cli.py           # `synth-mqm` CLI (build-dataset, render, --version)
 │  ├─ pipeline.py      # end-to-end dataset builder, manifest/usage/report/audit sheet
-│  ├─ llm.py           # OpenAI gpt-6-luna backend (Structured Outputs, retries, cache, usage) + ReplayBackend
+│  ├─ llm.py           # OpenAI gpt-6-luna backends (sync Chat Completions + Batch API, Structured Outputs, retries, cache, usage) + ReplayBackend
 │  ├─ topics.py        # Wikipedia categories/description fetch + topic classifier + diverse selection
 │  ├─ improve.py       # BETTER prompt/schema/validator/row builder
 │  ├─ llm_perturb.py   # LLM perturber op catalogue (15 DEMETR/SMAUG ops), prompts, validators, row builder

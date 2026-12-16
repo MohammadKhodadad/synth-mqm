@@ -43,7 +43,10 @@ def test_usage_normalisation_and_cost_math():
                  "cached_input_tokens": 200_000, "reasoning_tokens": 100_000}
     # 800k uncached input * $0.10 + 200k cached * $0.01 + 1M output * $0.50 = 0.08 + 0.002 + 0.50
     assert estimate_cost_usd("gpt-6-luna", u) == pytest.approx(0.582)
+    # Batch API is 50% cheaper on all token rates
+    assert estimate_cost_usd("gpt-6-luna", u, batch=True) == pytest.approx(0.291)
     assert estimate_cost_usd("unknown-model", u) is None
+    assert estimate_cost_usd("unknown-model", u, batch=True) is None
     assert estimate_cost_usd("gpt-6-luna", {}) is None
     # responses-style keys
     u2 = _normalize_usage({"input_tokens": 10, "output_tokens": 5, "total_tokens": 15, "input_tokens_details": {"cached_tokens": 2}})
@@ -117,7 +120,7 @@ from types import SimpleNamespace  # noqa: E402
 import httpx2 as httpx  # noqa: E402  (HTTP client vendored with openai 3.x)
 import openai  # noqa: E402
 
-from synth_mqm.llm import LLMAuthError, _cache_key  # noqa: E402
+from synth_mqm.llm import ChatResponse, JSONRequest, LLMAuthError, OpenAIBatchBackend, _cache_key, run_json_requests  # noqa: E402
 
 
 class _FakeCompletions:
@@ -233,3 +236,204 @@ def test_cache_hit_and_cache_key_includes_max_output_tokens(tmp_path):
     k1 = _cache_key("gpt-6-luna", "s", "u", "x", {"type": "object"}, 0.0, "low", 1024)
     k2 = _cache_key("gpt-6-luna", "s", "u", "x", {"type": "object"}, 0.0, "low", 8000)
     assert k1 != k2
+
+
+# ---- mocked Batch API tests (no network) ------------------------------------------------------
+
+def _batch_ok(payload, *, prompt=1_000_000, completion=100_000, cached=0, reasoning=0, finish="stop", refusal=None):
+    content = payload if isinstance(payload, str) else json.dumps(payload)
+    return 200, {
+        "choices": [{"message": {"content": content, "refusal": refusal}, "finish_reason": finish}],
+        "usage": {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion,
+                  "prompt_tokens_details": {"cached_tokens": cached},
+                  "completion_tokens_details": {"reasoning_tokens": reasoning}},
+    }
+
+
+class _FakeBatchClient:
+    """Minimal stand-in for client.files + client.batches (Batch API)."""
+
+    def __init__(self, responder, *, polls_before_done=1):
+        self.responder = responder
+        self.polls_before_done = polls_before_done
+        self.uploads: dict[str, str] = {}
+        self.outputs: dict[str, str] = {}
+        self.inputs: list[list[dict]] = []
+        self._batch_objs: dict[str, SimpleNamespace] = {}
+        self._polls: dict[str, int] = {}
+        self._n = 0
+        self.files = SimpleNamespace(create=self._files_create, content=self._files_content)
+        self.batches = SimpleNamespace(create=self._batches_create, retrieve=self._batches_retrieve)
+
+    def _files_create(self, *, file, purpose):
+        _name, data, _ctype = file
+        self._n += 1
+        fid = f"file_in_{self._n}"
+        text = data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else str(data)
+        self.uploads[fid] = text
+        self.inputs.append([json.loads(line) for line in text.splitlines() if line.strip()])
+        return SimpleNamespace(id=fid, purpose=purpose)
+
+    def _files_content(self, fid, **_kw):
+        return SimpleNamespace(text=self.outputs[fid], content=self.outputs[fid].encode("utf-8"))
+
+    def _batches_create(self, *, input_file_id, endpoint, completion_window, **_kw):
+        assert endpoint == "/v1/chat/completions" and completion_window == "24h"
+        self._n += 1
+        bid = f"batch_{self._n}"
+        lines = [json.loads(line) for line in self.uploads[input_file_id].splitlines() if line.strip()]
+        out_lines, err_lines = [], []
+        for line in lines:
+            cid, body = line["custom_id"], line["body"]
+            res = self.responder(cid, body)
+            if res is None:
+                continue
+            status, payload = res
+            if status == 200:
+                out_lines.append(json.dumps({"id": f"r_{cid}", "custom_id": cid,
+                                             "response": {"status_code": 200, "body": payload}, "error": None}))
+            elif status == "error_file":
+                err_lines.append(json.dumps({"id": f"e_{cid}", "custom_id": cid, "error": payload}))
+            else:
+                out_lines.append(json.dumps({"id": f"r_{cid}", "custom_id": cid,
+                                             "response": {"status_code": status, "body": payload}, "error": None}))
+        out_fid = err_fid = None
+        if out_lines:
+            self._n += 1
+            out_fid = f"file_out_{self._n}"
+            self.outputs[out_fid] = "\n".join(out_lines) + "\n"
+        if err_lines:
+            self._n += 1
+            err_fid = f"file_err_{self._n}"
+            self.outputs[err_fid] = "\n".join(err_lines) + "\n"
+        obj = SimpleNamespace(id=bid, status="in_progress", output_file_id=out_fid, error_file_id=err_fid,
+                              input_file_id=input_file_id, errors=None,
+                              request_counts=SimpleNamespace(total=len(lines), completed=0, failed=0))
+        self._batch_objs[bid] = obj
+        self._polls[bid] = 0
+        return obj
+
+    def _batches_retrieve(self, bid, **_kw):
+        obj = self._batch_objs[bid]
+        self._polls[bid] += 1
+        if self._polls[bid] >= self.polls_before_done:
+            obj.status = "completed"
+        return obj
+
+
+def _batch_backend(tmp_path, responder, **kwargs):
+    b = OpenAIBatchBackend(api_key="test-key", repo_root=tmp_path, poll_interval=0.0, **kwargs)
+    b.client = _FakeBatchClient(responder)
+    return b
+
+
+def test_batch_backend_pricing_artifacts_and_cache(tmp_path):
+    def responder(cid, body):
+        if cid == "r1":
+            return _batch_ok({"a": 1}, prompt=1_000_000, completion=100_000, cached=500_000, reasoning=20_000)
+        return _batch_ok({"b": 2}, prompt=1000, completion=500)
+
+    client = _FakeBatchClient(responder, polls_before_done=2)
+    b = OpenAIBatchBackend(api_key="test-key", repo_root=tmp_path, cache_dir=tmp_path / "cache",
+                           batch_dir=tmp_path / "batches", poll_interval=0.0, batch_timeout=60.0)
+    b.client = client
+    reqs = [
+        JSONRequest("r1", "SYS", "USER1", "s1", {"type": "object"},
+                    validator=lambda p: (p.get("a") == 1, ["bad a"])),
+        JSONRequest("r2", "SYS", "USER2", "s2", {"type": "object"}),
+    ]
+    res = run_json_requests(b, reqs)
+    r1 = res["r1"]
+    assert isinstance(r1, ChatResponse) and r1.parsed == {"a": 1}
+    assert r1.batch is True and r1.batch_id == b.batch_history[0]["batch_id"] and r1.provider == "openai-batch"
+    assert r1.attempts == 1
+    # batch cost = 50% of standard: (500k uncached*0.10 + 500k cached*0.01 + 100k out*0.50)/1e6 * 0.5
+    assert r1.cost_usd == pytest.approx(0.0525)
+    assert r1.usage["input_tokens"] == 1_000_000 and r1.usage["output_tokens"] == 100_000
+    r2 = res["r2"]
+    assert isinstance(r2, ChatResponse) and r2.cost_usd == pytest.approx((1000 * 0.10 + 500 * 0.50) / 1e6 * 0.5)
+    # uploaded JSONL request bodies
+    line1 = client.inputs[0][0]
+    body1 = line1["body"]
+    assert line1["custom_id"] == "r1" and line1["url"] == "/v1/chat/completions" and line1["method"] == "POST"
+    assert body1["model"] == "gpt-6-luna" and body1["max_completion_tokens"] == 4096
+    assert body1["reasoning_effort"] == "low" and "temperature" not in body1
+    assert body1["response_format"]["type"] == "json_schema" and body1["response_format"]["json_schema"]["strict"] is True
+    # batch history + saved artifacts (input/output JSONL under batch_dir)
+    assert len(b.batch_history) == 1 and b.batch_history[0]["requests"] == 2
+    assert b.batch_history[0]["status"] == "completed" and b.batch_history[0]["batch_id"] == r1.batch_id
+    assert list((tmp_path / "batches").glob("*.input.jsonl"))
+    assert (tmp_path / "batches" / f"{r1.batch_id}.output.jsonl").exists()
+    # second run is served from the cache (no new batch, zero cost)
+    res2 = run_json_requests(b, reqs)
+    assert res2["r1"].cached is True and res2["r1"].cost_usd == 0.0 and res2["r1"].attempts == 0
+    assert len(b.batch_history) == 1 and len(client.inputs) == 1
+    # the batch backend refuses the synchronous interface
+    with pytest.raises(LLMConfigError):
+        b.complete_json("r1", "s", "u", schema_name="x", schema={})
+
+
+def test_batch_backend_semantic_retries_and_rejected_usage(tmp_path):
+    def responder(cid, body):
+        if cid == "retry-me":
+            user_text = body["messages"][1]["content"]
+            if "failed validation" in user_text or "could not be parsed" in user_text:
+                return _batch_ok({"ok": True}, prompt=1_000_000, completion=100_000)
+            return _batch_ok({"ok": False}, prompt=1_000_000, completion=100_000)
+        return _batch_ok({"ok": False}, prompt=1_000_000, completion=100_000)
+
+    b = _batch_backend(tmp_path, responder, max_semantic_retries=1)
+    reqs = [
+        JSONRequest("retry-me", "SYS", "U1", "s", {"type": "object"}, validator=lambda p: (p.get("ok") is True, ["ok must be true"])),
+        JSONRequest("always-bad", "SYS", "U2", "s", {"type": "object"}, validator=lambda p: (False, ["nope"])),
+    ]
+    res = run_json_requests(b, reqs)
+    good = res["retry-me"]
+    assert isinstance(good, ChatResponse) and good.attempts == 2
+    per_attempt = (1_000_000 * 0.10 + 100_000 * 0.50) / 1e6 * 0.5
+    assert good.cost_usd == pytest.approx(2 * per_attempt)
+    assert len(b.batch_history) == 2  # initial round + semantic-retry round
+    bad = res["always-bad"]
+    assert isinstance(bad, LLMValidationError) and bad.attempts == 2
+    assert bad.usage["input_tokens"] == 2_000_000 and bad.usage["output_tokens"] == 200_000
+    assert bad.cost_usd == pytest.approx(2 * per_attempt)  # rejected calls keep their billed batch usage
+
+
+def test_batch_backend_style_fallback_refusal_truncation_and_error_file(tmp_path):
+    schema_modes = []
+
+    def responder(cid, body):
+        if cid == "style":
+            schema_modes.append(body["response_format"]["type"])
+            if body["response_format"]["type"] == "json_schema":
+                return 400, {"error": {"message": "Invalid parameter: 'response_format' json_schema is not supported"}}
+            assert "JSON Schema" in body["messages"][0]["content"]
+            return _batch_ok({"a": 7}, prompt=100, completion=10)
+        if cid == "refuse":
+            return 200, {"choices": [{"message": {"content": "", "refusal": "Sorry, I can't help."}, "finish_reason": "stop"}],
+                         "usage": {"prompt_tokens": 200, "completion_tokens": 20}}
+        if cid == "long":
+            return _batch_ok('{"a": 1', prompt=200, completion=1024, finish="length")
+        if cid == "errfile":
+            return "error_file", {"code": "invalid_request_error", "message": "bad prompt"}
+        raise AssertionError(cid)
+
+    b = _batch_backend(tmp_path, responder)
+    reqs = [JSONRequest("style", "SYS", "U", "s", {"type": "object"}),
+            JSONRequest("refuse", "SYS", "U", "s", {}),
+            JSONRequest("long", "SYS", "U", "s", {})]
+    res = run_json_requests(b, reqs)
+    good = res["style"]
+    assert isinstance(good, ChatResponse) and good.parsed == {"a": 7} and good.attempts == 1
+    assert schema_modes == ["json_schema", "json_object"]
+    assert len(b.batch_history) == 2
+    refused, trunc = res["refuse"], res["long"]
+    assert isinstance(refused, LLMValidationError) and "refused" in str(refused) and refused.cost_usd > 0
+    assert refused.cost_usd == pytest.approx((200 * 0.10 + 20 * 0.50) / 1e6 * 0.5)
+    assert isinstance(trunc, LLMValidationError) and "truncated" in str(trunc)
+    assert trunc.usage["output_tokens"] == 1024
+    assert trunc.cost_usd == pytest.approx((200 * 0.10 + 1024 * 0.50) / 1e6 * 0.5)
+    # a non-retryable request error reported in the error file aborts with an LLMError
+    b2 = _batch_backend(tmp_path, responder)
+    with pytest.raises(llm.LLMError):
+        run_json_requests(b2, [JSONRequest("errfile", "SYS", "U", "s", {})])

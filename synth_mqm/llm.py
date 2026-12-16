@@ -81,6 +81,25 @@ class ChatResponse:
     attempts: int = 1
     latency_sec: float = 0.0
     provider: str = "openai"
+    batch: bool = False
+    batch_id: str | None = None
+
+
+@dataclass
+class JSONRequest:
+    """One validated JSON completion request (used by both single-call and batch backends)."""
+
+    request_id: str
+    system: str
+    user: str
+    schema_name: str
+    schema: dict[str, Any]
+    validator: Validator | None = None
+    max_output_tokens: int | None = None
+
+
+def _zero_usage() -> dict[str, int]:
+    return {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "cached_input_tokens": 0, "reasoning_tokens": 0}
 
 
 def resolve_model_name(model: str | None) -> str:
@@ -173,7 +192,11 @@ def _normalize_usage(raw: Any) -> dict[str, int]:
             "cached_input_tokens": int(cached), "reasoning_tokens": int(reasoning)}
 
 
-def estimate_cost_usd(model: str, usage: dict[str, int]) -> float | None:
+# Batch API applies a 50% discount to all token rates (input, cached input and output).
+BATCH_DISCOUNT = 0.5
+
+
+def estimate_cost_usd(model: str, usage: dict[str, int], *, batch: bool = False) -> float | None:
     price = MODEL_PRICES_PER_MTOK.get(model)
     if not price or not usage:
         return None
@@ -181,6 +204,8 @@ def estimate_cost_usd(model: str, usage: dict[str, int]) -> float | None:
     cached = min(usage.get("cached_input_tokens", 0), inp)
     out = usage.get("output_tokens", 0)
     cost = (inp - cached) * price["input"] / 1e6 + cached * price["cached_input"] / 1e6 + out * price["output"] / 1e6
+    if batch:
+        cost *= BATCH_DISCOUNT
     return round(cost, 8)
 
 
@@ -488,6 +513,424 @@ class OpenAIJSONBackend:
             problems=problems, usage=total_usage,
             cost_usd=estimate_cost_usd(self.model, total_usage), attempts=total_attempts,
         )
+
+
+def _error_message(body: Any) -> str:
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            return str(err.get("message") or err)[:400]
+        if err:
+            return str(err)[:400]
+        return json.dumps(body, ensure_ascii=False)[:400]
+    return str(body)[:400]
+
+
+class OpenAIBatchBackend(OpenAIJSONBackend):
+    """OpenAI **Batch API** backend (50% cheaper, separate queue, 24h completion window).
+
+    Requests are collected per pipeline stage, uploaded as one JSONL file of Chat Completions
+    requests (`custom_id` = request_id), polled until completion, and the output/error files are
+    parsed with the same validation, semantic-retry, style-fallback and caching rules as the
+    synchronous backend. Batch ids and request usage are recorded for provenance.
+    """
+
+    name = "openai-batch"
+
+    def __init__(
+        self,
+        model: str | None = None,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        cache_dir: Path | None = None,
+        repo_root: Path | None = None,
+        temperature: float = 0.0,
+        reasoning_effort: str | None = "low",
+        max_output_tokens: int = 4096,
+        max_retries: int = 4,
+        max_semantic_retries: int = 2,
+        timeout: float = 240.0,
+        batch_dir: Path | None = None,
+        poll_interval: float = 10.0,
+        batch_timeout: float = 7200.0,
+    ):
+        super().__init__(
+            model=model, api_key=api_key, base_url=base_url, cache_dir=cache_dir, repo_root=repo_root,
+            temperature=temperature, reasoning_effort=reasoning_effort, max_output_tokens=max_output_tokens,
+            max_retries=max_retries, max_semantic_retries=max_semantic_retries, timeout=timeout,
+        )
+        self.batch_dir = Path(batch_dir) if batch_dir else None
+        self.poll_interval = poll_interval
+        self.batch_timeout = batch_timeout
+        self.batch_history: list[dict[str, Any]] = []
+
+    def complete_json(self, *args: Any, **kwargs: Any) -> ChatResponse:  # type: ignore[override]
+        raise LLMConfigError("OpenAIBatchBackend executes requests only via run_json_requests(backend, requests)")
+
+    # -- batch helpers ---------------------------------------------------------------------------
+    def _maybe_adapt_style(self, msg: str) -> bool:
+        """Mirror the synchronous backend's parameter-style fallbacks after a 400 error."""
+        low = msg.lower()
+        if "reasoning" in low and self._style["use_reasoning"]:
+            self._style["use_reasoning"] = False
+            return True
+        if ("response_format" in low or "json_schema" in low or "schema" in low) and self._style["schema_mode"] == "json_schema":
+            self._style["schema_mode"] = "json_object"
+            return True
+        if ("max_completion_tokens" in low or "max_tokens" in low) and self._style["max_param"] == "max_completion_tokens":
+            self._style["max_param"] = "max_tokens"
+            return True
+        if ("temperature" in low or "top_p" in low) and self._style.get("use_temperature", True):
+            self._style["use_temperature"] = False
+            return True
+        return False
+
+    def _batch_body(self, system: str, user: str, schema_name: str, schema: dict[str, Any], max_tokens: int) -> dict[str, Any]:
+        schema_text = ""
+        if self._style["schema_mode"] != "json_schema":
+            schema_text = ("\n\nReturn ONLY a JSON object matching this JSON Schema (no markdown):\n"
+                           + json.dumps(schema, ensure_ascii=False))
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": [{"role": "system", "content": system + schema_text}, {"role": "user", "content": user}],
+            self._style["max_param"]: max_tokens,
+        }
+        if self._style.get("use_temperature", True):
+            body["temperature"] = self.temperature
+        if self._style["use_reasoning"] and self.reasoning_effort:
+            body["reasoning_effort"] = self.reasoning_effort
+        if self._style["schema_mode"] == "json_schema":
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": schema_name, "strict": True, "schema": schema},
+            }
+        else:
+            body["response_format"] = {"type": "json_object"}
+        return body
+
+    @staticmethod
+    def _read_content(obj: Any) -> str:
+        text = getattr(obj, "text", None)
+        if isinstance(text, str):
+            return text
+        content = getattr(obj, "content", None)
+        if isinstance(content, (bytes, bytearray)):
+            return bytes(content).decode("utf-8")
+        read = getattr(obj, "read", None)
+        if callable(read):
+            data = read()
+            return data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else str(data)
+        return str(text or "")
+
+    def _save_batch_artifact(self, name: str, text: str) -> None:
+        if not self.batch_dir:
+            return
+        try:
+            self.batch_dir.mkdir(parents=True, exist_ok=True)
+            (self.batch_dir / name).write_text(text, encoding="utf-8")
+        except Exception:  # pragma: no cover - artifact logging must never break a run
+            pass
+
+    def _wait_batch(self, batch_id: str) -> Any:
+        t0 = time.time()
+        while True:
+            try:
+                batch = self.client.batches.retrieve(batch_id)
+            except Exception as exc:  # noqa: BLE001 - transport failure while polling
+                raise LLMTransportError(f"failed to poll batch {batch_id}: {exc}") from exc
+            status = getattr(batch, "status", None)
+            if status in ("completed", "failed", "expired", "cancelled", "cancelling"):
+                return batch
+            if time.time() - t0 > self.batch_timeout:
+                raise LLMTransportError(
+                    f"batch {batch_id} did not finish within {self.batch_timeout:.0f}s (last status {status!r})"
+                )
+            time.sleep(self.poll_interval)
+
+    def _submit_batch(self, pending: dict[str, dict[str, Any]], round_no: int) -> tuple[str, dict[str, Any]]:
+        import openai
+
+        lines = []
+        for rid in sorted(pending):
+            st = pending[rid]
+            req: JSONRequest = st["req"]
+            body = self._batch_body(req.system, st["user_current"], req.schema_name, req.schema, st["max_tokens"])
+            lines.append(json.dumps({"custom_id": rid, "method": "POST", "url": "/v1/chat/completions", "body": body},
+                                    ensure_ascii=False))
+        data = ("\n".join(lines) + "\n").encode("utf-8")
+        try:
+            uploaded = self.client.files.create(file=(f"synth-mqm-batch-input-{round_no}.jsonl", data, "application/jsonl"),
+                                                purpose="batch")
+            batch = self.client.batches.create(input_file_id=uploaded.id, endpoint="/v1/chat/completions",
+                                               completion_window="24h")
+        except openai.AuthenticationError as exc:
+            raise LLMAuthError(f"OpenAI authentication failed for model {self.model!r}: {exc}") from exc
+        except openai.PermissionDeniedError as exc:
+            raise LLMAuthError(f"OpenAI permission denied for model {self.model!r}: {exc}") from exc
+        except openai.NotFoundError as exc:
+            raise LLMConfigError(f"Model {self.model!r} not found or not accessible: {exc}") from exc
+        except (openai.APIConnectionError, openai.APITimeoutError) as exc:
+            raise LLMTransportError(f"OpenAI batch API connection error for model {self.model!r}: {exc}") from exc
+        except openai.APIStatusError as exc:
+            status = getattr(exc, "status_code", None)
+            if status in (408, 409, 429, 500, 502, 503, 504):
+                raise LLMTransportError(f"OpenAI batch API error ({status}) for model {self.model!r}: {exc}") from exc
+            raise LLMError(f"OpenAI batch API error ({status}) for model {self.model!r}: {exc}") from exc
+        self._save_batch_artifact(f"{uploaded.id}.input.jsonl", data.decode("utf-8"))
+        batch_id = str(batch.id)
+        final = self._wait_batch(batch_id)
+        status = getattr(final, "status", None)
+        rec: dict[str, Any] = {
+            "batch_id": batch_id,
+            "input_file_id": getattr(final, "input_file_id", uploaded.id),
+            "output_file_id": getattr(final, "output_file_id", None),
+            "error_file_id": getattr(final, "error_file_id", None),
+            "status": status,
+            "requests": len(pending),
+            "round": round_no,
+            "model": self.model,
+        }
+        self.batch_history.append(rec)
+        if status != "completed":
+            err_info = getattr(final, "errors", None)
+            raise LLMTransportError(f"batch {batch_id} ended with status {status!r}: {err_info}")
+        return batch_id, rec
+
+    def _collect_batch_outcomes(self, rec: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        outcomes: dict[str, dict[str, Any]] = {}
+        out_id = rec.get("output_file_id")
+        if out_id:
+            try:
+                text = self._read_content(self.client.files.content(out_id))
+            except Exception as exc:  # noqa: BLE001
+                raise LLMTransportError(f"failed to download batch output file {out_id}: {exc}") from exc
+            self._save_batch_artifact(f"{rec['batch_id']}.output.jsonl", text)
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                cid = obj.get("custom_id")
+                if not cid:
+                    continue
+                resp = obj.get("response") or {}
+                outcomes[str(cid)] = {"status_code": resp.get("status_code"), "body": resp.get("body"),
+                                      "error": obj.get("error")}
+        err_id = rec.get("error_file_id")
+        if err_id:
+            try:
+                text = self._read_content(self.client.files.content(err_id))
+            except Exception as exc:  # noqa: BLE001
+                raise LLMTransportError(f"failed to download batch error file {err_id}: {exc}") from exc
+            self._save_batch_artifact(f"{rec['batch_id']}.errors.jsonl", text)
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                cid = obj.get("custom_id")
+                if not cid:
+                    continue
+                existing = outcomes.get(str(cid))
+                if existing is not None and existing.get("status_code") == 200:
+                    continue
+                err = obj.get("error")
+                if err is None and isinstance(obj.get("response"), dict):
+                    err = {"code": "request_failed",
+                           "message": f"status {obj['response'].get('status_code')}: {_error_message(obj['response'].get('body'))}"}
+                if not isinstance(err, dict):
+                    err = {"code": "request_failed", "message": str(err)}
+                outcomes[str(cid)] = {"status_code": None, "body": None, "error": err}
+        return outcomes
+
+    @staticmethod
+    def _is_transient_error(code: str, msg: str) -> bool:
+        low = f"{code} {msg}".lower()
+        return any(t in low for t in ("rate_limit", "rate limit", "server_error", "timeout", "temporarily", "overloaded"))
+
+    # -- public batch API ------------------------------------------------------------------------
+    def complete_requests(self, requests: list[JSONRequest]) -> dict[str, ChatResponse | LLMValidationError]:
+        """Run all requests as Batch API jobs (with semantic/style retry rounds and caching).
+
+        Returns request_id -> ChatResponse or LLMValidationError (semantic validation failure /
+        refusal / truncation, carrying billed usage). Fatal API errors raise LLMError subclasses.
+        """
+        results: dict[str, ChatResponse | LLMValidationError] = {}
+        pending: dict[str, dict[str, Any]] = {}
+        seen: set[str] = set()
+        for req in requests:
+            if req.request_id in seen:
+                raise LLMConfigError(f"duplicate request_id {req.request_id!r} in batch")
+            seen.add(req.request_id)
+            max_tok = req.max_output_tokens or self.max_output_tokens
+            key = _cache_key(self.model, req.system, req.user, req.schema_name, req.schema,
+                             self.temperature, self.reasoning_effort, max_tok)
+            cached = self._read_cache(key)
+            if cached is not None and isinstance(cached.get("parsed"), dict):
+                parsed = cached["parsed"]
+                ok = True
+                if req.validator is not None:
+                    try:
+                        ok, _ = req.validator(parsed)
+                    except Exception:
+                        ok = False
+                if ok:
+                    results[req.request_id] = ChatResponse(
+                        request_id=req.request_id,
+                        text=cached.get("text") or json.dumps(parsed, ensure_ascii=False),
+                        parsed=parsed, model=self.model, usage=_zero_usage(), cost_usd=0.0, cached=True,
+                        attempts=0, latency_sec=0.0, provider=self.name,
+                    )
+                    continue
+            pending[req.request_id] = {
+                "req": req, "user_current": req.user, "usage": _zero_usage(), "attempts": 0,
+                "sem_failures": 0, "transport_failures": 0, "key": key, "max_tokens": max_tok,
+                "started": time.time(),
+            }
+
+        round_no = 0
+        while pending:
+            round_no += 1
+            batch_id, rec = self._submit_batch(pending, round_no)
+            outcomes = self._collect_batch_outcomes(rec)
+            next_pending: dict[str, dict[str, Any]] = {}
+            for rid, st in pending.items():
+                req: JSONRequest = st["req"]
+                outcome = outcomes.get(rid)
+                if outcome is None:
+                    st["transport_failures"] += 1
+                    if st["transport_failures"] > self.max_retries:
+                        raise LLMTransportError(f"batch request {rid!r} produced no output in batch {batch_id}")
+                    next_pending[rid] = st
+                    continue
+                status_code = outcome.get("status_code")
+                body = outcome.get("body")
+                err_obj = outcome.get("error")
+                if err_obj or status_code is None:
+                    err = err_obj if isinstance(err_obj, dict) else {"code": "error", "message": str(err_obj)}
+                    code, msg = str(err.get("code") or ""), str(err.get("message") or "")
+                    if self._is_transient_error(code, msg):
+                        st["transport_failures"] += 1
+                        if st["transport_failures"] > self.max_retries:
+                            raise LLMTransportError(f"batch request {rid!r} failed after retries: {msg}")
+                        next_pending[rid] = st
+                        continue
+                    raise LLMError(f"batch request {rid!r} failed: {code or 'error'}: {msg}")
+                if status_code == 400:
+                    emsg = _error_message(body)
+                    if self._maybe_adapt_style(emsg):
+                        next_pending[rid] = st  # parameter-style retry, not counted as an attempt
+                        continue
+                    raise LLMError(f"OpenAI bad request for model {self.model!r} (batch request {rid!r}): {emsg}")
+                if status_code in (401, 403):
+                    raise LLMAuthError(f"OpenAI authentication/permission failed for model {self.model!r}: {_error_message(body)}")
+                if status_code == 404:
+                    raise LLMConfigError(f"Model {self.model!r} not found or not accessible: {_error_message(body)}")
+                if status_code in (408, 409, 429) or (isinstance(status_code, int) and status_code >= 500):
+                    st["transport_failures"] += 1
+                    if st["transport_failures"] > self.max_retries:
+                        raise LLMTransportError(
+                            f"batch request {rid!r} failed after retries (status {status_code}): {_error_message(body)}")
+                    next_pending[rid] = st
+                    continue
+                if status_code != 200:
+                    raise LLMError(f"OpenAI API error ({status_code}) for model {self.model!r} (batch request {rid!r}): "
+                                   f"{_error_message(body)}")
+                body = body if isinstance(body, dict) else {}
+                choice = (body.get("choices") or [{}])[0]
+                message = choice.get("message") or {}
+                content = message.get("content") or ""
+                refusal = message.get("refusal")
+                finish_reason = choice.get("finish_reason")
+                usage = _normalize_usage(body.get("usage"))
+                st["attempts"] += 1
+                for k in st["usage"]:
+                    st["usage"][k] += int(usage.get(k, 0))
+                cost = estimate_cost_usd(self.model, st["usage"], batch=True)
+                if refusal and not content:
+                    results[rid] = LLMValidationError(
+                        f"model refused the request: {str(refusal)[:200]}", problems=f"refusal: {str(refusal)[:300]}",
+                        usage=dict(st["usage"]), cost_usd=cost, attempts=st["attempts"],
+                    )
+                    continue
+                if finish_reason == "length":
+                    results[rid] = LLMValidationError(
+                        "model output was truncated (finish_reason=length); increase max_output_tokens or shorten the request",
+                        problems="truncated (finish_reason=length)", usage=dict(st["usage"]), cost_usd=cost,
+                        attempts=st["attempts"],
+                    )
+                    continue
+                if finish_reason == "content_filter":
+                    results[rid] = LLMValidationError(
+                        "model output was blocked by the content filter (finish_reason=content_filter)",
+                        problems="content_filter", usage=dict(st["usage"]), cost_usd=cost, attempts=st["attempts"],
+                    )
+                    continue
+
+                parsed: dict[str, Any] | None = None
+                problems: Any = None
+                feedback = ""
+                try:
+                    parsed = _extract_json(content)
+                except Exception as exc:
+                    problems = f"invalid JSON: {exc}"
+                    feedback = (f"\n\nYour previous response could not be parsed as a JSON object ({exc}). "
+                                "Return ONLY one valid JSON object matching the required schema.")
+                if problems is None and req.validator is not None:
+                    try:
+                        ok, info = req.validator(parsed)  # type: ignore[arg-type]
+                    except Exception as exc:
+                        ok, info = False, f"validator raised {type(exc).__name__}: {exc}"
+                    if not ok:
+                        problems = info
+                        feedback = ("\n\nYour previous JSON response failed validation: " + _problems_text(info)
+                                    + ". Fix these issues and return a corrected JSON object only.")
+                if problems is not None:
+                    st["sem_failures"] += 1
+                    if st["sem_failures"] > self.max_semantic_retries:
+                        results[rid] = LLMValidationError(
+                            f"model output failed validation for request {rid!r} after {st['attempts']} attempt(s): "
+                            f"{_problems_text(problems)}",
+                            problems=problems, usage=dict(st["usage"]), cost_usd=cost, attempts=st["attempts"],
+                        )
+                    else:
+                        st["user_current"] = req.user + feedback
+                        next_pending[rid] = st
+                    continue
+                assert parsed is not None
+                text_final = json.dumps(parsed, ensure_ascii=False)
+                self._write_cache(st["key"], {"parsed": parsed, "text": text_final, "request_id": rid,
+                                              "model": self.model, "schema_name": req.schema_name, "batch": True})
+                results[rid] = ChatResponse(
+                    request_id=rid, text=text_final, parsed=parsed, model=self.model, usage=dict(st["usage"]),
+                    cost_usd=cost, cached=False, attempts=st["attempts"],
+                    latency_sec=round(time.time() - st["started"], 3), provider=self.name, batch=True, batch_id=batch_id,
+                )
+            pending = next_pending
+        return results
+
+
+def run_json_requests(backend: Any, requests: list[JSONRequest]) -> dict[str, ChatResponse | LLMValidationError]:
+    """Execute JSON requests on any backend (batch backends submit one Batch API job; others loop)."""
+    if hasattr(backend, "complete_requests"):
+        return backend.complete_requests(requests)
+    out: dict[str, ChatResponse | LLMValidationError] = {}
+    for req in requests:
+        try:
+            out[req.request_id] = backend.complete_json(
+                req.request_id, req.system, req.user, schema_name=req.schema_name, schema=req.schema,
+                validator=req.validator, max_output_tokens=req.max_output_tokens,
+            )
+        except LLMValidationError as exc:
+            out[req.request_id] = exc
+    return out
 
 
 class ReplayBackend:
