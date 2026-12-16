@@ -2,22 +2,54 @@
 
 Building a synthetic **MQM** (Multidimensional Quality Metrics) dataset of long-text translation triplets with MQM scores.
 
-> Status: research phase. No dataset or pipeline code yet — see `research/` for findings and open design questions.
+> Status: research + pilot done. Working pipeline extracts long, section-aligned Wikipedia Content Translation documents (source / raw MT / human post-edit) and generates MQM-typed perturbed candidates with exact gold spans and scores.
 
 ## Repo layout
 
 ```
 synth-mqm/
 ├─ README.md
-└─ research/
-   ├─ 01-mqm-research.md              # deep-dive: MQM framework, scoring, LLM judges, long-text issues, synthetic data prior art
-   └─ 02-wikipedia-parallel-sources.md # Wikipedia as a source of long truly-translated docs (Content Translation corpus, WikiMatrix, FLORES, …)
+├─ requirements.txt
+├─ research/
+│  ├─ 01-mqm-research.md               # MQM framework, scoring, LLM judges, long-text issues, synthetic data prior art
+│  ├─ 02-wikipedia-parallel-sources.md # Wikipedia CX corpus, WikiMatrix, FLORES, other parallel sources
+│  └─ 03-pilot-results.md              # pilot on en→is / en→cs / en→de: numbers, perturbation inventory, caveats, next steps
+├─ synth_mqm/
+│  ├─ cx.py        # fetch CX metadata + dumps, rebuild docs, doc stats, selection filters
+│  ├─ perturb.py   # research-inspired deterministic perturbations with exact MQM spans (DEMETR/SMAUG/xCOMET/MetricX)
+│  ├─ scoring.py   # WMT-style MQM weights + length-normalised doc scores
+│  └─ render.py    # draft "score at the end" rendering
+├─ scripts/
+│  └─ run_pilot.py # end-to-end pilot: docs + clean PE + raw MT + perturbed candidates + reports
+└─ data/           # gitignored: raw dumps, processed docs, pilot outputs
 ```
 
-## What we are aiming for (working definition, to be confirmed)
+## Quick start
 
-Long documents + candidate translations (a "triplet", e.g. `source`, `translation_A`, `translation_B`, or `source`, `reference`, `hypothesis`) annotated with MQM error spans and an MQM score, rendered in a format where the score/annotation comes at the end (for judge / reward-model / metric training).
+```powershell
+pip install -r requirements.txt
 
-## Key questions to settle before building
+# en→is: 21 long docs, 231 candidate rows (21 PE + 21 raw MT + 189 perturbed)
+python scripts/run_pilot.py --src en --tgt is
 
-See the "Open questions" section at the end of `research/01-mqm-research.md`.
+# en→cs: 12 docs spread over the length range (710 docs pass filters)
+python scripts/run_pilot.py --src en --tgt cs --max-docs 12 --min-source-words 800
+```
+
+Outputs land in `data/pilot/<src>2<tgt>/`: `pilot_docs.jsonl`, `pilot_candidates.jsonl`, `summary.json`, `report.md`, `preview.md`.
+
+## Pilot snapshot (CX dump 2026-12-11)
+
+| | en→is | en→cs |
+|---|---:|---:|
+| Docs passing filters → in pilot | 21 → 21 | 710 → 12 |
+| Candidate rows | 231 | 132 |
+| — clean human PE / raw MT / perturbed (gold) | 21 / 21 / 189 | 12 / 12 / 108 |
+| Source words median / max | 1,381 / 6,537 | 1,184 / 9,110 |
+| MT engines | Google, Flores (NLLB), MinT | Google |
+
+See `research/03-pilot-results.md` for details (including why en→de currently yields no raw-MT docs).
+
+## Open questions
+
+See the "Open questions" section at the end of `research/01-mqm-research.md` and "Next decisions for scaling" in `research/03-pilot-results.md`.
