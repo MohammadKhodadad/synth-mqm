@@ -6,6 +6,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
+
 from synth_mqm import cli, topics
 from synth_mqm.llm_perturb import select_op_sentences
 
@@ -27,8 +29,9 @@ def _make_doc(doc_id, title, target_text, source_text):
         "source_text": source_text, "mt_text": target_text.replace("was", "were", 1), "target_text": target_text,
         "meta": {
             "translationId": doc_id, "sourceTitle": title, "targetTitle": title,
-            "sourceURL": f"https://en.wikipedia.org/wiki/{title.replace(' ', '_')}",
-            "targetURL": f"https://is.wikipedia.org/wiki/{title.replace(' ', '_')}",
+            # CX dumps sometimes contain a doubled scheme and spaces instead of underscores
+            "sourceURL": f"https:https://en.wikipedia.org/wiki/{title}",
+            "targetURL": f"https:https://is.wikipedia.org/wiki/{title}",
             "publishedDate": "20200101000000", "sourceRevisionId": "1", "targetRevisionId": "2",
         },
         "sections": [{"seq": 0, "section_id": "s0", "source": source_text, "mt": target_text.replace("was", "were", 1),
@@ -113,6 +116,9 @@ def test_e2e_replay_build_is_deterministic(tmp_path, monkeypatch):
     docs = [json.loads(line) for line in (out1 / "documents.jsonl").open(encoding="utf-8")]
     assert [d["doc_id"] for d in docs] == ["m1", "e1"]
     assert [d["topic"] for d in docs] == ["Medicine & Health", "Business & economics"]
+    # malformed 'https:https://…' URLs from the dump are normalised (scheme stripped, spaces -> _)
+    assert docs[0]["meta"]["sourceURL"] == "https://en.wikipedia.org/wiki/Test_Medicine"
+    assert docs[0]["meta"]["targetURL"] == "https://is.wikipedia.org/wiki/Test_Medicine"
 
     rows = [json.loads(line) for line in (out1 / "candidates.jsonl").open(encoding="utf-8")]
     kinds = {}
@@ -131,6 +137,7 @@ def test_e2e_replay_build_is_deterministic(tmp_path, monkeypatch):
 
     llm = [r for r in rows if r["candidate_kind"] == "llm_perturbed"]
     assert len(llm) == 1 and llm[0]["doc_id"] == "m1" and llm[0]["op"] == "negation"
+    sent1 = select_op_sentences(docs[0]["target_text"], ["negation"], 13, "m1")["negation"]
     e = llm[0]["annotations"]["errors"][0]
     assert llm[0]["candidate_text"][e["span_start"]:e["span_end"]] == e["span_text"]
     assert "not" in e["span_text"]
@@ -169,9 +176,31 @@ def test_e2e_replay_build_is_deterministic(tmp_path, monkeypatch):
     audit_lines = (out1 / "audit_sheet.csv").read_text(encoding="utf-8").strip().splitlines()
     assert len(audit_lines) == 4
 
-    # deterministic: second run produces byte-identical documents & candidates
+    # deterministic: second run produces byte-identical documents & candidates; no wall-clock
+    # timestamps are embedded in candidate rows (manifest created_utc is the only timestamp)
+    assert "created_utc" not in (out1 / "candidates.jsonl").read_text(encoding="utf-8")
+    assert "created_utc" not in (out1 / "documents.jsonl").read_text(encoding="utf-8")
     assert (out1 / "documents.jsonl").read_bytes() == (out2 / "documents.jsonl").read_bytes()
     assert (out1 / "candidates.jsonl").read_bytes() == (out2 / "candidates.jsonl").read_bytes()
+
+    # BETTER rows have provenance provider/model/request_id; LLM rows carry original + edited sentence
+    better = next(r for r in rows if r["candidate_kind"] == "agent_improved" and r["doc_id"] == "e1")
+    assert better["provenance"]["improver"] == "replay" and better["provenance"]["request_id"] == "improve:en2is:e1:improve-v1"
+    assert llm[0]["annotations"]["llm"]["original_sentence"] == sent1
+    # reader shows backend provenance (replay is explicit)
+    html = (out1 / "reader.html").read_text(encoding="utf-8")
+    assert "REPLAY" in html and "model label replay" in html and "subagent" not in html.lower()
+
+    # audit sheet has one line per claimed edit (0-edit doc -> 1 row, e1 -> 1 row) + 1 LLM row + header
+    import csv as _csv
+    with (out1 / "audit_sheet.csv").open(encoding="utf-8", newline="") as fh:
+        audit_rows = list(_csv.DictReader(fh))
+    assert len(audit_rows) == 3
+    llm_audit = next(a for a in audit_rows if a["candidate_kind"] == "llm_perturbed")
+    assert "[[" in llm_audit["context_marked"] and "not" in llm_audit["context_marked"]
+    assert llm_audit["mqm_type"] and llm_audit["mqm_severity"]
+    zero_edit = next(a for a in audit_rows if a["record_id"].endswith("m1-better"))
+    assert "0 edits claimed" in zero_edit["note"]
 
 
 def _load_validator():
@@ -211,16 +240,127 @@ def test_dataset_validator_accepts_and_flags_tampering(tmp_path, monkeypatch):
     rows = [json.loads(line) for line in (bad / "candidates.jsonl").open(encoding="utf-8")]
     target = next(r for r in rows if r["candidate_kind"] == "perturbed")
     target["annotations"]["errors"][0]["span_end"] += 1
+    rows[0]["source_url"] = "https:https://en.wikipedia.org/wiki/Broken URL"
     with (bad / "candidates.jsonl").open("w", encoding="utf-8") as fh:
         for r in rows:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
     errs = validator.validate(bad)
     assert any("sha256 mismatch" in e for e in errs)
     assert any("span text mismatch" in e for e in errs)
+    assert any("malformed source_url" in e for e in errs)
 
     # deleting a required output file is detected
     (bad / "REPORT.md").unlink()
     assert any("missing output file: REPORT.md" in e for e in validator.validate(bad))
+
+
+def test_non_default_seed_and_flags_in_reproduce_args(tmp_path, monkeypatch):
+    data_dir, docs_path, fixture = _prepare_workspace(tmp_path)
+    monkeypatch.setattr(topics, "fetch_wikipedia_metadata", lambda title, **kw: dict(WIKI_FIXTURE[title.replace("_", " ")], lang="en"))
+    monkeypatch.setattr(topics.time, "sleep", lambda *_: None)
+    out = tmp_path / "out"
+    rc = cli.main([
+        "build-dataset", "--lp", "en2is", "--name", "toy", "--docs-jsonl", str(docs_path), "--data-dir", str(data_dir),
+        "--out-dir", str(out), "--topics", "Medicine & Health,Business & economics", "--num-docs", "2", "--seed", "42",
+        "--max-semantic-retries", "0", "--perturb-max-output-tokens", "256",
+        "--backend", "replay", "--replay-file", str(fixture), "--llm-ops", "negation",
+    ])
+    assert rc == 0
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    for flag in ("--seed 42", "--out-dir", "--max-semantic-retries 0", "--perturb-max-output-tokens 256", "--llm-ops \"negation\""):
+        assert flag in manifest["reproduce_args_replay"], (flag, manifest["reproduce_args_replay"])
+    assert manifest["config"]["out_dir"] == str(out)
+    assert manifest["config"]["seed"] == 42
+    # default-valued flags are omitted
+    assert "--seed 13" not in manifest["reproduce_args_replay"]
+
+
+def test_reader_failure_and_failed_rebuild_leave_existing_output_intact(tmp_path, monkeypatch):
+    import shutil
+
+    data_dir, docs_path, fixture = _prepare_workspace(tmp_path)
+    monkeypatch.setattr(topics, "fetch_wikipedia_metadata", lambda title, **kw: dict(WIKI_FIXTURE[title.replace("_", " ")], lang="en"))
+    monkeypatch.setattr(topics.time, "sleep", lambda *_: None)
+    base_args = [
+        "build-dataset", "--lp", "en2is", "--name", "toy", "--docs-jsonl", str(docs_path), "--data-dir", str(data_dir),
+        "--topics", "Medicine & Health,Business & economics", "--num-docs", "2", "--seed", "13",
+        "--llm-ops", "negation",
+    ]
+    # 1) reader failure aborts the build: exit 1, no output folder, no staging leftovers
+    import synth_mqm.reader as reader_mod
+
+    out_fail = tmp_path / "out_fail"
+    orig_render = reader_mod.render_reader
+
+    def boom(lp, out_dir):
+        raise RuntimeError("reader exploded")
+
+    monkeypatch.setattr(reader_mod, "render_reader", boom)
+    rc = cli.main(base_args + ["--out-dir", str(out_fail), "--backend", "replay", "--replay-file", str(fixture)])
+    assert rc == 1
+    assert not out_fail.exists()
+    assert not [p for p in tmp_path.iterdir() if ".staging-" in p.name or ".old-" in p.name]
+    monkeypatch.setattr(reader_mod, "render_reader", orig_render)
+
+    # 2) successful build to out_ok, then a failing rebuild into the same dir keeps old files intact
+    out_ok = tmp_path / "out_ok"
+    ok_args = base_args + ["--out-dir", str(out_ok), "--backend", "replay"]
+    assert cli.main(ok_args + ["--replay-file", str(fixture)]) == 0
+    before = {p.name: p.read_bytes() for p in out_ok.iterdir()}
+    bad_fixture = tmp_path / "bad_replay.jsonl"
+    shutil.copy(fixture, bad_fixture)
+    lines = bad_fixture.read_text(encoding="utf-8").splitlines()
+    bad_fixture.write_text("\n".join(x for x in lines if "improve:en2is:e1" not in x) + "\n", encoding="utf-8")
+    assert cli.main(ok_args + ["--replay-file", str(bad_fixture)]) == 1
+    after = {p.name: p.read_bytes() for p in out_ok.iterdir()}
+    assert before == after
+    assert not [p for p in tmp_path.iterdir() if ".staging-" in p.name or ".old-" in p.name]
+
+
+def test_rejected_llm_call_keeps_usage_and_cost(tmp_path, monkeypatch):
+    """A rejected (e.g. refused/truncated) call still logs its billed tokens and cost."""
+    from synth_mqm import pipeline
+    from synth_mqm.llm import LLMValidationError
+
+    data_dir, docs_path, _ = _prepare_workspace(tmp_path)
+    monkeypatch.setattr(topics, "fetch_wikipedia_metadata", lambda title, **kw: dict(WIKI_FIXTURE[title.replace("_", " ")], lang="en"))
+    monkeypatch.setattr(topics.time, "sleep", lambda *_: None)
+    usage_payload = {"input_tokens": 1000, "output_tokens": 200, "total_tokens": 1200,
+                     "cached_input_tokens": 0, "reasoning_tokens": 30}
+
+    class _RejectingBackend:
+        name = "openai"
+        model = "gpt-6-luna"
+        source = None
+
+        def complete_json(self, request_id, system, user, **kwargs):
+            raise LLMValidationError("model refused the request", problems=["refusal: nope"], usage=dict(usage_payload),
+                                     cost_usd=0.0002, attempts=1)
+
+    monkeypatch.setattr(pipeline, "make_backend", lambda *a, **k: _RejectingBackend())
+    out = tmp_path / "out_rej"
+    rc = cli.main([
+        "build-dataset", "--lp", "en2is", "--name", "toy", "--docs-jsonl", str(docs_path), "--data-dir", str(data_dir),
+        "--out-dir", str(out), "--topics", "Medicine & Health,Business & economics", "--num-docs", "2", "--seed", "13",
+        "--backend", "openai", "--model", "gpt-6-luna", "--llm-ops", "negation",
+    ])
+    assert rc == 0
+    usage = json.loads((out / "usage.json").read_text(encoding="utf-8"))
+    summ = usage["summary"]
+    assert summ["requests"] == 4 and summ["rejected"] == 4 and summ["accepted"] == 0
+    assert summ["input_tokens"] == 4000 and summ["output_tokens"] == 800 and summ["reasoning_tokens"] == 120
+    assert summ["cost_usd"] == pytest.approx(0.0008)
+    assert summ["cost_complete"] is True and summ["unpriced_calls"] == 0
+    rejected = [c for c in usage["calls"] if c["status"] == "rejected"]
+    assert len(rejected) == 4 and all(c["usage"]["input_tokens"] == 1000 and c["cost_usd"] == pytest.approx(0.0002) for c in rejected)
+    rows = [json.loads(line) for line in (out / "candidates.jsonl").open(encoding="utf-8")]
+    assert not [r for r in rows if r["candidate_kind"] in ("agent_improved", "llm_perturbed")]
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["llm"]["provider"] == "openai" and manifest["llm"]["cost_usd"] == pytest.approx(0.0008)
+    failures = [json.loads(line) for line in (out / "failures.jsonl").open(encoding="utf-8")]
+    assert len(failures) == 4 and all(f["status"] == "rejected" for f in failures)
+    report = (out / "REPORT.md").read_text(encoding="utf-8")
+    assert "Model price table" in report and "cost USD: 0.0008" in report
 
 
 def test_missing_replay_entry_fails_cleanly(tmp_path, monkeypatch):

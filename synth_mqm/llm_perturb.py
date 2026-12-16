@@ -208,7 +208,20 @@ def single_edit_region(original: str, edited: str) -> tuple[int, int, int, int]:
     o_s, o_e = prefix, n - suffix
     e_s, e_e = prefix, m - suffix
     orig_mid, edit_mid = original[o_s:o_e], edited[e_s:e_e]
-    if orig_mid.strip() and edit_mid.strip():
+    if orig_mid and edit_mid:
+        # Substitution: expand to whole-word boundaries only when the changed fragment touches word
+        # characters. Pure punctuation substitutions (e.g. "," -> ";") keep their minimal span.
+        expand = any(_is_word_char(c) for c in orig_mid) or any(_is_word_char(c) for c in edit_mid)
+    elif edit_mid:
+        # Pure insertion: expand only when it happens INSIDE a word (e.g. "ger|ist" -> "gerðist").
+        # Inserting a word between words ("eru |ekki ") stays minimal.
+        expand = 0 < o_s < n and _is_word_char(original[o_s - 1]) and _is_word_char(original[o_s])
+    else:
+        # Pure deletion: expand to the whole word when the deleted text touches word characters
+        # (e.g. "Fyrst|i" -> "Fyrst" or a deleted word), so a span is never a bare sub-word letter.
+        wordy = any(_is_word_char(c) for c in orig_mid)
+        expand = wordy and ((o_s > 0 and _is_word_char(original[o_s - 1])) or (o_e < n and _is_word_char(original[o_e])))
+    if expand:
         while o_s > 0 and _is_word_char(original[o_s - 1]):
             o_s -= 1
         while o_e < n and _is_word_char(original[o_e]):
@@ -320,7 +333,12 @@ def validate_llm_perturb_payload(op: str, orig_sentence: str, payload: dict[str,
     if not isinstance(payload, dict):
         return False, ["payload is not a JSON object"], {}
     if payload.get("skip") is True:
-        return True, [], {"skip": True, "reason": str(payload.get("reason") or "")[:300]}
+        reason = str(payload.get("reason") or "").strip()
+        if not reason:
+            return False, ["skip=true requires a non-empty reason"], {"skip": True}
+        if payload.get("edited_sentence"):
+            return False, ["skip=true must not include an edited_sentence"], {"skip": True}
+        return True, [], {"skip": True, "reason": reason[:300]}
     ok, problems, info = validate_edited_sentence(orig_sentence, payload.get("edited_sentence"))
     if not ok:
         return False, problems, {"skip": False}
@@ -393,6 +411,7 @@ def build_llm_perturb_row(
             "scores": scores,
             "llm": {
                 "op": op,
+                "original_sentence": orig_sentence,
                 "edited_sentence": edited_sent,
                 "note": payload.get("note"),
                 "similarity": sim,

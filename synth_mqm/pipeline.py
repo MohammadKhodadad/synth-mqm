@@ -23,8 +23,11 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import random
+import shutil
 import statistics as st
+import tempfile
 import time
 from collections import Counter
 from datetime import UTC, datetime
@@ -82,6 +85,30 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def clean_doc_url(url: Any) -> Any:
+    """Normalise a source/target article URL (CX dumps occasionally contain 'https:https://…')."""
+    if not isinstance(url, str):
+        return url
+    s = url.strip()
+    for scheme in ("https://", "http://"):
+        i = s.find(scheme)
+        if i > 0:
+            s = s[i:]
+            break
+    if s.startswith(("http://", "https://")):
+        s = s.replace(" ", "_")
+    return s
+
+
+def clean_doc_urls(doc: dict[str, Any]) -> dict[str, Any]:
+    meta = doc.get("meta")
+    if isinstance(meta, dict):
+        for key in ("sourceURL", "targetURL"):
+            if key in meta:
+                meta[key] = clean_doc_url(meta[key])
+    return doc
 
 
 # --------------------------------------------------------------------------------------------
@@ -230,6 +257,11 @@ class _NoLLMBackend:
     source = None
 
 
+def resolve_configured_model(model: str | None) -> str:
+    """Resolve the model id from CLI arg > OPENAI_MODEL env > default (`gpt-6-luna`)."""
+    return resolve_model_name(model or os.environ.get("OPENAI_MODEL") or DEFAULT_MODEL)
+
+
 def make_backend(args: argparse.Namespace, cache_dir: Path, repo_root: Path):
     kind = (getattr(args, "backend", None) or "openai").lower()
     if kind == "replay":
@@ -245,24 +277,34 @@ def make_backend(args: argparse.Namespace, cache_dir: Path, repo_root: Path):
             default_provider=getattr(args, "replay_provider", None) or "replay",
         )
     if kind == "openai":
+        perturb_max = getattr(args, "perturb_max_output_tokens", None)
+        sem_retries = getattr(args, "max_semantic_retries", None)
         return OpenAIJSONBackend(
-            model=resolve_model_name(getattr(args, "model", None) or DEFAULT_MODEL),
+            model=resolve_configured_model(getattr(args, "model", None)),
             cache_dir=cache_dir,
             repo_root=repo_root,
-            reasoning_effort=getattr(args, "reasoning_effort", "low"),
-            max_output_tokens=getattr(args, "perturb_max_output_tokens", 1024) or 1024,
-            max_semantic_retries=getattr(args, "max_semantic_retries", 2) or 2,
+            reasoning_effort=getattr(args, "reasoning_effort", None) or "low",
+            max_output_tokens=1024 if perturb_max is None else int(perturb_max),
+            max_semantic_retries=2 if sem_retries is None else int(sem_retries),
         )
     raise LLMConfigError(f"Unknown backend {kind!r} (expected 'openai' or 'replay')")
 
 
 def _log_call(calls: list[dict[str, Any]], *, request_id: str, kind: str, doc_id: str, op: str | None,
-              status: str, resp: ChatResponse | None = None, problems: Any = None, error: str | None = None) -> None:
+              status: str, resp: ChatResponse | None = None, problems: Any = None, error: str | None = None,
+              usage: dict[str, Any] | None = None, cost_usd: float | None = None, attempts: int | None = None,
+              provider: str | None = None, model: str | None = None) -> None:
     entry: dict[str, Any] = {"request_id": request_id, "kind": kind, "doc_id": doc_id, "op": op, "status": status}
     if resp is not None:
         entry.update({
             "provider": resp.provider, "model": resp.model, "cached": resp.cached, "attempts": resp.attempts,
             "usage": resp.usage, "cost_usd": resp.cost_usd, "latency_sec": resp.latency_sec,
+        })
+    elif usage is not None or cost_usd is not None:
+        # Usage from a rejected/refused/truncated call (no ChatResponse) — keep the billed tokens.
+        entry.update({
+            "provider": provider, "model": model, "cached": False, "attempts": attempts or 0,
+            "usage": usage or {}, "cost_usd": cost_usd,
         })
     if problems is not None:
         entry["problems"] = problems
@@ -291,7 +333,9 @@ def run_llm_improvements(backend, selected: list[dict[str, Any]], lp: str, src: 
                 validator=validator, max_output_tokens=max_output_tokens,
             )
         except LLMValidationError as exc:
-            _log_call(calls, request_id=request_id, kind="improve", doc_id=did, op=None, status="rejected", problems=exc.problems, error=str(exc))
+            _log_call(calls, request_id=request_id, kind="improve", doc_id=did, op=None, status="rejected",
+                      problems=exc.problems, error=str(exc), usage=exc.usage, cost_usd=exc.cost_usd,
+                      attempts=exc.attempts, provider=getattr(backend, "name", None), model=getattr(backend, "model", None))
             failures.append({"request_id": request_id, "kind": "improve", "doc_id": did, "status": "rejected", "error": str(exc)[:600]})
             continue
         # re-validate successful payload to obtain the full info dict
@@ -343,7 +387,9 @@ def run_llm_perturbations(backend, selected: list[dict[str, Any]], lp: str, src:
                     validator=validator, max_output_tokens=max_output_tokens,
                 )
             except LLMValidationError as exc:
-                _log_call(calls, request_id=request_id, kind="llm_perturb", doc_id=did, op=op, status="rejected", problems=exc.problems, error=str(exc))
+                _log_call(calls, request_id=request_id, kind="llm_perturb", doc_id=did, op=op, status="rejected",
+                          problems=exc.problems, error=str(exc), usage=exc.usage, cost_usd=exc.cost_usd,
+                          attempts=exc.attempts, provider=getattr(backend, "name", None), model=getattr(backend, "model", None))
                 failures.append({"request_id": request_id, "kind": "llm_perturb", "doc_id": did, "op": op, "status": "rejected",
                                  "error": str(exc)[:600]})
                 continue
@@ -402,12 +448,22 @@ def write_report(out_dir: Path, manifest: dict[str, Any], selected: list[dict[st
     lines.append("## LLM backend (read this first)")
     lines.append("")
     lines.append(f"- Backend: **{backend_label}** · model label: **{llm.get('model')}** · provider label: **{provider_label}**")
-    if llm.get("replay_source"):
+    if backend_label == "openai":
+        lines.append(f"- Model price table: {llm.get('price_table_date')} (`gpt-6-luna`: $0.10 in / $0.50 out / $1M, cached input $0.01; reasoning tokens billed as output).")
+    elif llm.get("replay_source"):
         lines.append(f"- Replay source: `{llm.get('replay_source')}` — these are **recorded/offline responses**, not live API calls (cost $0).")
     else:
-        lines.append(f"- Model price table: {llm.get('price_table_date')} (`gpt-6-luna`: $0.10 in / $0.50 out / $1M, cached input $0.01; reasoning tokens billed as output).")
+        lines.append("- No LLM backend used (`--no-llm`): deterministic candidates only.")
     lines.append(f"- Prompt/schema versions: improve `{manifest['prompt_versions']['improve']}`, perturb `{manifest['prompt_versions']['perturb']}`")
-    lines.append(f"- Requests logged: {usage['summary'].get('requests', 0)} · cached hits: {usage['summary'].get('cached_hits', 0)} · input tokens: {usage['summary'].get('input_tokens', 0)} (cached {usage['summary'].get('cached_input_tokens', 0)}) · output tokens: {usage['summary'].get('output_tokens', 0)} (reasoning {usage['summary'].get('reasoning_tokens', 0)}) · cost USD: {usage['summary'].get('cost_usd', 0.0)}")
+    usage_line = (
+        f"- Requests logged: {usage['summary'].get('requests', 0)} · cached hits: {usage['summary'].get('cached_hits', 0)} · "
+        f"input tokens: {usage['summary'].get('input_tokens', 0)} (cached {usage['summary'].get('cached_input_tokens', 0)}) · "
+        f"output tokens: {usage['summary'].get('output_tokens', 0)} (reasoning {usage['summary'].get('reasoning_tokens', 0)}) · "
+        f"cost USD: {usage['summary'].get('cost_usd', 0.0)}"
+    )
+    if usage["summary"].get("cost_complete") is False:
+        usage_line += f" (unpriced calls: {usage['summary'].get('unpriced_calls', 0)} — cost is a lower bound)"
+    lines.append(usage_line)
     lines.append("")
     lines.append("## Documents")
     lines.append("")
@@ -444,16 +500,19 @@ def write_report(out_dir: Path, manifest: dict[str, Any], selected: list[dict[st
     stress_counts = Counter(r.get("perturbation") for r in stress_rows)
     op_rows = []
     for k, spec in PERTURBATIONS.items():
-        op_rows.append([f"`{k}`", "deterministic (batch 1-2)", spec.get("mqm"), spec.get("severity"), det_counts.get(k, 0), f"{len(selected)} docs"])
+        n_app = det_counts.get(k, 0)
+        op_rows.append([f"`{k}`", "deterministic (batch 1-2)", spec.get("mqm"), spec.get("severity"), n_app,
+                        f"{n_app}/{len(selected)} docs applied"])
     for k, spec in LLM_OPS.items():
         if not manifest["config"].get("llm_ops") or k not in manifest["config"]["llm_ops"]:
             continue
         acc = llm_counts.get(k, 0)
         skipped = sum(1 for f in failures if f.get("kind") == "llm_perturb" and f.get("op") == k and f.get("status") in ("skipped", "skipped_no_sentence"))
         rej = sum(1 for f in failures if f.get("kind") == "llm_perturb" and f.get("op") == k and f.get("status") == "rejected")
-        op_rows.append([f"`llm_{k}`", "LLM perturber (batch 3, pending audit)", f"{spec['category']}/{spec['subcategory']}", spec["severity"], acc, f"skipped {skipped}, rejected {rej}"])
+        op_rows.append([f"`llm_{k}`", "LLM perturber (batch 3, pending audit)", f"{spec['category']}/{spec['subcategory']}", spec["severity"], acc, f"{acc}/{len(selected)} docs accepted; skipped {skipped}, rejected {rej}"])
     for k in DOC_STRESS_OPS:
-        op_rows.append([f"`{k}`", "doc-level stress", "varies", "varies", stress_counts.get(k, 0), f"{len(selected)} docs"])
+        n_st = stress_counts.get(k, 0)
+        op_rows.append([f"`{k}`", "doc-level stress", "varies", "varies", n_st, f"{n_st}/{len(selected)} docs"])
     lines.append(_md_table(["op", "kind", "MQM type", "severity", "applied rows", "notes"], op_rows))
     lines.append("")
     lines.append("## Usage (per kind)")
@@ -494,32 +553,72 @@ def write_report(out_dir: Path, manifest: dict[str, Any], selected: list[dict[st
     (out_dir / "REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _clip(text: str, limit: int = 500) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 def write_audit_sheet(out_dir: Path, rows: list[dict[str, Any]]) -> None:
+    """Export the pending-audit items (BETTER rows + LLM-perturbed rows) with usable context.
+
+    BETTER rows get one line per claimed edit (all edits); LLM-perturbed rows get the edited
+    sentence with the error span marked as [[...]] plus the original sentence with the changed
+    region marked.
+    """
     path = out_dir / "audit_sheet.csv"
     with path.open("w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh)
-        w.writerow(["record_id", "doc_id", "topic", "candidate_kind", "op", "label_status", "label_claim", "original_excerpt", "changed_excerpt", "note", "audit_verdict", "audit_notes"])
+        w.writerow(["record_id", "doc_id", "topic", "candidate_kind", "op", "edit_index", "label_status",
+                    "mqm_type", "mqm_severity", "original_excerpt", "changed_excerpt",
+                    "original_context_marked", "context_marked", "note", "audit_verdict", "audit_notes"])
         for r in rows:
             kind = r.get("candidate_kind")
             ann = r.get("annotations") or {}
+            status = ann.get("label_status")
+            rid, did, topic = r.get("record_id"), r.get("doc_id"), r.get("topic")
             if kind == "agent_improved":
                 edits = r.get("edits") or []
-                orig = " || ".join(str(e.get("original")) for e in edits[:5])
-                chg = " || ".join(str(e.get("improved")) for e in edits[:5])
-                claim = "claimed improvement edits: " + ", ".join(f"{e.get('category')}/{e.get('severity')}" for e in edits[:5])
-                status = ann.get("label_status")
-                note = f"{len(edits)} edits; reconstructs={r.get('validation', {}).get('reconstructs_improved_text')}"
+                if not edits:
+                    w.writerow([rid, did, topic, kind, "", "", status, "", "", "", "", "", "",
+                                "0 edits claimed (target accepted as-is)", "", ""])
+                    continue
+                work = r.get("default_text") or ""
+                for j, e in enumerate(edits, 1):
+                    orig, new = str(e.get("original") or ""), str(e.get("improved") or "")
+                    pos = work.find(orig)
+                    if pos >= 0:
+                        ctxt = (work[max(0, pos - 80):pos] + "[[" + orig + "]]"
+                                + work[pos + len(orig):pos + len(orig) + 80])
+                        work = work.replace(orig, new, 1)
+                    else:
+                        ctxt = "[[" + orig + "]]"
+                    w.writerow([rid, did, topic, kind, "", j, status, str(e.get("category") or ""),
+                                str(e.get("severity") or ""), _clip(orig), _clip(new), "", _clip(ctxt, 600),
+                                _clip(str(e.get("reason") or ""), 400), "", ""])
             elif kind == "llm_perturbed":
                 e = (ann.get("errors") or [{}])[0]
-                orig = str(e.get("original_span_text") or "")
-                chg = str(e.get("span_text") or "")
-                claim = f"{e.get('type')}/{e.get('severity')}"
-                status = ann.get("label_status")
-                note = str(e.get("note") or "")[:160]
-            else:
-                continue
-            w.writerow([r.get("record_id"), r.get("doc_id"), r.get("topic"), kind, r.get("op") or r.get("perturbation"), status, claim,
-                        orig[:300], chg[:300], note, "", ""])
+                llm = ann.get("llm") or {}
+                edited_sent = str(llm.get("edited_sentence") or "")
+                orig_sent = str(llm.get("original_sentence") or "")
+                ctext = str(r.get("candidate_text") or "")
+                ctx_edited = edited_sent
+                pos = ctext.find(edited_sent) if edited_sent else -1
+                if pos >= 0:
+                    s_rel, e_rel = int(e.get("span_start", 0)) - pos, int(e.get("span_end", 0)) - pos
+                    if 0 <= s_rel <= e_rel <= len(edited_sent):
+                        ctx_edited = edited_sent[:s_rel] + "[[" + edited_sent[s_rel:e_rel] + "]]" + edited_sent[e_rel:]
+                ctx_orig = orig_sent
+                if orig_sent and edited_sent:
+                    try:
+                        from .llm_perturb import single_edit_region
+                        o_s, o_e, _, _ = single_edit_region(orig_sent, edited_sent)
+                        ctx_orig = orig_sent[:o_s] + "[[" + orig_sent[o_s:o_e] + "]]" + orig_sent[o_e:]
+                    except Exception:
+                        pass
+                w.writerow([rid, did, topic, kind, r.get("op") or r.get("perturbation"), "", status,
+                            str(e.get("type") or ""), str(e.get("severity") or ""),
+                            _clip(str(e.get("original_span_text") or e.get("removed_text") or "")),
+                            _clip(str(e.get("span_text") or "")), _clip(ctx_orig, 600), _clip(ctx_edited, 600),
+                            _clip(str(e.get("note") or ""), 300), "", ""])
 
 
 # --------------------------------------------------------------------------------------------
@@ -540,7 +639,7 @@ def build_dataset(args: argparse.Namespace) -> Path:
     docs_path = Path(args.docs_jsonl) if args.docs_jsonl else data_dir / "pilot" / lp / "pilot_docs.jsonl"
     if not docs_path.exists():
         raise SystemExit(f"documents file not found: {docs_path}. Run scripts/run_pilot.py for the language pair first.")
-    all_docs = [json.loads(line) for line in docs_path.open(encoding="utf-8")]
+    all_docs = [clean_doc_urls(json.loads(line)) for line in docs_path.open(encoding="utf-8")]
     pilot_summary: dict[str, Any] = {}
     ps_path = docs_path.parent / "summary.json"
     if ps_path.exists():
@@ -552,12 +651,19 @@ def build_dataset(args: argparse.Namespace) -> Path:
     # -- 1. topic selection -------------------------------------------------------------------
     topics_raw = args.topics
     topics: list[str] | None = None
+    auto_topics = False
     if topics_raw is not None:
         tr = topics_raw.strip()
-        if tr and tr.lower() not in ("auto", "none", "null"):
-            topics = [t.strip() for t in tr.split(",") if t.strip()]
-    doc_ids = [x.strip() for x in args.doc_ids.split(",") if x.strip()] if args.doc_ids else None
-    if topics is None and doc_ids is None:
+        low = tr.lower()
+        if low == "auto":
+            auto_topics = True
+        elif low in ("none", "null"):
+            if not args.doc_ids:
+                raise SystemExit("--topics none/null requires --doc-ids (use 'auto' for automatic distinct-topic selection)")
+        elif tr:
+            topics = list(dict.fromkeys(t.strip() for t in tr.split(",") if t.strip()))
+    doc_ids = list(dict.fromkeys(x.strip() for x in args.doc_ids.split(",") if x.strip())) if args.doc_ids else None
+    if topics is None and doc_ids is None and not auto_topics:
         topics = list(DEFAULT_TOPICS)
     cache_dir = data_dir / "cache"
     wiki_cache = cache_dir / "wiki_meta"
@@ -600,7 +706,7 @@ def build_dataset(args: argparse.Namespace) -> Path:
         if ops_raw.lower() == "all":
             llm_ops = list(LLM_OPS)
         else:
-            llm_ops = [x.strip() for x in ops_raw.split(",") if x.strip()]
+            llm_ops = list(dict.fromkeys(x.strip() for x in ops_raw.split(",") if x.strip()))
             bad = [x for x in llm_ops if x not in LLM_OPS]
             if bad:
                 raise SystemExit(f"Unknown --llm-ops: {bad}. Valid: {list(LLM_OPS)}")
@@ -637,8 +743,54 @@ def build_dataset(args: argparse.Namespace) -> Path:
     rows.sort(key=lambda r: (doc_order.get(r.get("doc_id"), 999), KIND_ORDER.get(r.get("candidate_kind"), 99),
                              str(r.get("perturbation") or r.get("op") or ""), str(r.get("record_id") or "")))
 
-    # -- 6. write outputs ---------------------------------------------------------------------
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # -- 6. write outputs (staged; final dir replaced only when the build is complete) --------
+    final_out_dir = out_dir
+    final_out_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{final_out_dir.name}.staging-", dir=str(final_out_dir.parent)))
+    try:
+        usage, manifest = _write_outputs(
+            stage, final_out_dir, args=args, backend=backend, selected=selected, all_docs=all_docs,
+            pilot_summary=pilot_summary, sel_info=sel_info, lp=lp, docs_path=docs_path, data_dir=data_dir,
+            topics=topics, doc_ids=doc_ids, llm_ops=llm_ops, rows=rows, calls=calls, failures=failures,
+            t_start=t_start,
+        )
+        # Render the HTML reader inside staging: a reader failure aborts the build (no half dataset).
+        from .reader import render_reader
+        render_reader(lp, stage)
+        _finalize_staging(stage, final_out_dir)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+
+    print(f"[done] {final_out_dir} | rows={len(rows)} | backend={backend.name} | cost_usd={usage['summary']['cost_usd']} | elapsed={time.time() - t_start:.1f}s", flush=True)
+    return final_out_dir
+
+
+def _finalize_staging(stage: Path, out_dir: Path) -> None:
+    """Move a fully written staging dir into place; keep the old dir until the swap succeeds."""
+    backup: Path | None = None
+    if out_dir.exists():
+        backup = out_dir.with_name(f"{out_dir.name}.old-{os.getpid()}")
+        if backup.exists():
+            shutil.rmtree(backup)
+        os.replace(out_dir, backup)
+    try:
+        os.replace(stage, out_dir)
+    except Exception:
+        if backup is not None and backup.exists() and not out_dir.exists():
+            os.replace(backup, out_dir)
+        raise
+    if backup is not None:
+        shutil.rmtree(backup, ignore_errors=True)
+
+
+def _write_outputs(
+    out_dir: Path, final_out_dir: Path, *, args: argparse.Namespace, backend, selected: list[dict[str, Any]],
+    all_docs: list[dict[str, Any]], pilot_summary: dict[str, Any], sel_info: dict[str, Any], lp: str,
+    docs_path: Path, data_dir: Path, topics: list[str] | None, doc_ids: list[str] | None, llm_ops: list[str],
+    rows: list[dict[str, Any]], calls: list[dict[str, Any]], failures: list[dict[str, Any]], t_start: float,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Write all dataset files into `out_dir` (a staging directory). Returns (usage, manifest)."""
     docs_out = out_dir / "documents.jsonl"
     with docs_out.open("w", encoding="utf-8") as fh:
         for d in selected:
@@ -658,6 +810,7 @@ def build_dataset(args: argparse.Namespace) -> Path:
                                          "cached_input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
                                          "total_tokens": 0, "cost_usd": 0.0})
 
+    unpriced_calls = 0
     for c in calls:
         kd = _kd(c.get("kind") or "?")
         kd["requests"] += 1
@@ -671,6 +824,8 @@ def build_dataset(args: argparse.Namespace) -> Path:
         u = c.get("usage") or {}
         for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens", "total_tokens"):
             kd[key] += int(u.get(key, 0) or 0)
+        if c.get("cost_usd") is None and any(int(u.get(k, 0) or 0) for k in ("input_tokens", "output_tokens", "total_tokens")):
+            unpriced_calls += 1  # model not in the price table -> cost unknown, never silently $0
         kd["cost_usd"] = round(kd["cost_usd"] + float(c.get("cost_usd") or 0.0), 8)
     for f in failures:
         if f.get("request_id") is None:  # e.g. skipped_no_sentence (no API call)
@@ -689,6 +844,8 @@ def build_dataset(args: argparse.Namespace) -> Path:
         "reasoning_tokens": sum(int((c.get("usage") or {}).get("reasoning_tokens", 0) or 0) for c in calls),
         "total_tokens": sum(int((c.get("usage") or {}).get("total_tokens", 0) or 0) for c in calls),
         "cost_usd": round(sum(float(c.get("cost_usd") or 0.0) for c in calls), 8),
+        "cost_complete": unpriced_calls == 0,
+        "unpriced_calls": unpriced_calls,
         "by_kind": by_kind,
     }
     usage = {"summary": summary_usage, "calls": calls, "failures": failures}
@@ -700,10 +857,12 @@ def build_dataset(args: argparse.Namespace) -> Path:
 
     # manifest (also embeds the summary block the HTML reader expects)
     snapshot = pilot_summary.get("snapshot")
+    pilot_funnel = pilot_summary.get("funnel") or {}
     funnel = {
-        "docs_in_pilot": len(selected),
-        "docs_passing_filters": pilot_summary.get("funnel", {}).get("docs_passing_filters", len(all_docs)),
-        "docs_reconstructed": pilot_summary.get("funnel", {}).get("docs_reconstructed", len(all_docs)),
+        "docs_in_pilot": pilot_funnel.get("docs_in_pilot", len(all_docs)),
+        "docs_passing_filters": pilot_funnel.get("docs_passing_filters", len(all_docs)),
+        "docs_reconstructed": pilot_funnel.get("docs_reconstructed", len(all_docs)),
+        "docs_selected": len(selected),
     }
     selected_stats = compute_selected_stats(selected)
     by_kind = dict(Counter(r.get("candidate_kind") for r in rows))
@@ -745,14 +904,14 @@ def build_dataset(args: argparse.Namespace) -> Path:
             "llm_ops": llm_ops if not args.no_llm else [], "no_llm": bool(args.no_llm),
             "improve_max_output_tokens": args.improve_max_output_tokens, "perturb_max_output_tokens": args.perturb_max_output_tokens,
             "topics": topics, "doc_ids": doc_ids, "num_docs": args.num_docs, "docs_jsonl": str(docs_path),
-            "data_dir": str(data_dir), "out_dir": str(out_dir), "seed": args.seed,
+            "data_dir": str(data_dir), "out_dir": str(final_out_dir), "seed": args.seed,
             "replay_file": str(args.replay_file) if getattr(args, "replay_file", None) else None,
             "replay_provider": getattr(args, "replay_provider", None), "replay_model": getattr(args, "replay_model", None),
         },
         "prompt_versions": {"improve": IMPROVE_PROMPT_VERSION, "perturb": PERTURB_PROMPT_VERSION},
         "llm": {
             "backend": backend.name, "model": backend.model,
-            "provider": provider_labels[0] if len(provider_labels) == 1 else provider_labels,
+            "provider": provider_labels[0] if len(provider_labels) == 1 else (provider_labels or None),
             "models_in_rows": model_labels,
             "replay_source": replay_source,
             "price_table_date": PRICE_TABLE_DATE,
@@ -760,12 +919,13 @@ def build_dataset(args: argparse.Namespace) -> Path:
             "rejected": summary_usage["rejected"], "cached_hits": summary_usage["cached_hits"],
             "input_tokens": summary_usage["input_tokens"], "cached_input_tokens": summary_usage["cached_input_tokens"],
             "output_tokens": summary_usage["output_tokens"], "reasoning_tokens": summary_usage["reasoning_tokens"],
-            "cost_usd": summary_usage["cost_usd"],
+            "cost_usd": summary_usage["cost_usd"], "cost_complete": summary_usage["cost_complete"],
+            "unpriced_calls": summary_usage["unpriced_calls"],
         },
         "counts": {"total_candidates": len(rows), "by_kind": by_kind, "by_label_status": by_status, "by_topic": by_topic},
     }
-    manifest["reproduce_args"] = _reproduce_args(args, lp, docs_path, replay=False)
-    manifest["reproduce_args_replay"] = _reproduce_args(args, lp, docs_path, replay=True)
+    manifest["reproduce_args"] = _reproduce_args(args, lp, docs_path, replay=False, out_dir=final_out_dir, data_dir=data_dir)
+    manifest["reproduce_args_replay"] = _reproduce_args(args, lp, docs_path, replay=True, out_dir=final_out_dir, data_dir=data_dir)
     # files: hashes (computed for docs/candidates after first manifest write; manifest can't hash itself)
     files_info = {}
     for fname in ("documents.jsonl", "candidates.jsonl"):
@@ -788,16 +948,7 @@ def build_dataset(args: argparse.Namespace) -> Path:
     )
 
     write_report(out_dir, manifest, selected, rows, usage, failures)
-
-    # HTML reader (dataset mode auto-detected by documents.jsonl + candidates.jsonl)
-    try:
-        from .reader import render_reader
-        render_reader(lp, out_dir)
-    except Exception as exc:  # pragma: no cover
-        print(f"[warn] reader rendering failed: {type(exc).__name__}: {exc}", flush=True)
-
-    print(f"[done] {out_dir} | rows={len(rows)} | backend={backend.name} | cost_usd={summary_usage['cost_usd']} | elapsed={time.time() - t_start:.1f}s", flush=True)
-    return out_dir
+    return usage, manifest
 
 
 def _prose(d: dict[str, Any]) -> float:
@@ -808,15 +959,31 @@ def _prose(d: dict[str, Any]) -> float:
         return 0.0
 
 
-def _reproduce_args(args: argparse.Namespace, lp: str, docs_path: Path, *, replay: bool) -> str:
+def _reproduce_args(args: argparse.Namespace, lp: str, docs_path: Path, *, replay: bool,
+                    out_dir: Path | None = None, data_dir: Path | None = None) -> str:
     parts = [f"--lp {lp}", f"--name {args.name}"]
-    if args.topics:
+    if args.topics is not None:
         parts.append(f'--topics "{args.topics}"')
     if args.doc_ids:
-        parts.append(f'--doc-ids {args.doc_ids}')
+        parts.append(f'--doc-ids "{args.doc_ids}"')
     if args.docs_jsonl:
         parts.append(f'--docs-jsonl "{args.docs_jsonl}"')
-    if getattr(args, "llm_ops", None):
+    if out_dir is not None and getattr(args, "out_dir", None):
+        parts.append(f'--out-dir "{out_dir}"')
+    if data_dir is not None and getattr(args, "data_dir", None) and \
+            Path(data_dir).resolve() != (REPO_ROOT / "data").resolve():
+        parts.append(f'--data-dir "{data_dir}"')
+    if getattr(args, "seed", 13) != 13:
+        parts.append(f"--seed {args.seed}")
+    if getattr(args, "num_docs", 5) != 5:
+        parts.append(f"--num-docs {args.num_docs}")
+    if getattr(args, "improve_max_output_tokens", 8000) != 8000:
+        parts.append(f"--improve-max-output-tokens {args.improve_max_output_tokens}")
+    if getattr(args, "perturb_max_output_tokens", 1024) != 1024:
+        parts.append(f"--perturb-max-output-tokens {args.perturb_max_output_tokens}")
+    if getattr(args, "max_semantic_retries", 2) != 2:
+        parts.append(f"--max-semantic-retries {args.max_semantic_retries}")
+    if getattr(args, "llm_ops", None) and args.llm_ops != "all":
         parts.append(f'--llm-ops "{args.llm_ops}"')
     if getattr(args, "no_llm", False):
         parts.append("--no-llm")
@@ -831,7 +998,7 @@ def _reproduce_args(args: argparse.Namespace, lp: str, docs_path: Path, *, repla
             parts.append("--backend replay --replay-file <fixture.jsonl>")
     else:
         parts.append(
-            f"--backend openai --model {resolve_model_name(args.model or DEFAULT_MODEL)} "
-            f"--reasoning-effort {getattr(args, 'reasoning_effort', 'low')}"
+            f"--backend openai --model {resolve_configured_model(getattr(args, 'model', None))} "
+            f"--reasoning-effort {getattr(args, 'reasoning_effort', None) or 'low'}"
         )
     return " ".join(parts)

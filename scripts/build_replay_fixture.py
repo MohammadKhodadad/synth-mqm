@@ -48,42 +48,50 @@ def main() -> None:
     ap.add_argument("--improve-doc-ids", default="")
     ap.add_argument("--perturb-task-file", action="append", default=[])
     ap.add_argument("--perturb-result-file", action="append", default=[])
+    ap.add_argument("--allow-missing", action="store_true",
+                    help="write a partial fixture even if some improve outputs / task results are missing (default: fail)")
     args = ap.parse_args()
 
     if len(args.perturb_task_file) != len(args.perturb_result_file):
         raise SystemExit("--perturb-task-file and --perturb-result-file must be given in matching pairs")
 
-    entries = {}
+    entries: dict[str, dict] = {}
+
+    def _add(rid: str, entry: dict) -> None:
+        if rid in entries:
+            raise SystemExit(f"duplicate replay entry for request_id {rid!r} (overlapping inputs)")
+        entries[rid] = entry
+
+    missing: list[str] = []
     # -- improve outputs ----------------------------------------------------------------------
     if args.improve_output_dir:
         out_dir = Path(args.improve_output_dir)
-        for did in [x.strip() for x in args.improve_doc_ids.split(",") if x.strip()]:
+        for did in list(dict.fromkeys(x.strip() for x in args.improve_doc_ids.split(",") if x.strip())):
             f = out_dir / f"{did}.json"
             if not f.exists():
-                print(f"[warn] missing improve output: {f}")
+                missing.append(f"improve output {f}")
                 continue
             obj = json.loads(f.read_text(encoding="utf-8"))
             payload = {k: obj[k] for k in ("doc_id", "improved_text", "edits") if k in obj}
             payload["_provider"] = args.provider
             payload["_model"] = args.model
             rid = f"improve:{args.lp}:{did}:{IMPROVE_PROMPT_VERSION}"
-            entries[rid] = {"request_id": rid, "response": payload}
+            _add(rid, {"request_id": rid, "response": payload})
 
     # -- perturb results ----------------------------------------------------------------------
-    missing_tasks = 0
     for task_file, res_file in zip(args.perturb_task_file, args.perturb_result_file, strict=True):
         tasks = {str(t["task_id"]): t for t in _read_jsonl(Path(task_file))}
-        results = {}
+        results: dict[str, dict] = {}
         for r in _read_jsonl(Path(res_file)):
             tid = str(r.get("task_id") or r.get("request_id") or "")
             if not tid:
-                print(f"[warn] result without task_id in {res_file}")
-                continue
+                raise SystemExit(f"result without task_id in {res_file}")
+            if tid in results:
+                raise SystemExit(f"duplicate result for task_id {tid!r} in {res_file}")
             results[tid] = r
         for tid, t in tasks.items():
             if tid not in results:
-                missing_tasks += 1
-                print(f"[warn] no result for task {tid} (file {res_file})")
+                missing.append(f"task result {tid} (file {res_file})")
                 continue
             r = results[tid]
             doc_id = str(t["doc_id"])
@@ -92,10 +100,17 @@ def main() -> None:
             payload["_provider"] = args.provider
             payload["_model"] = args.model
             rid = f"perturb:{args.lp}:{doc_id}:{op}:{PERTURB_PROMPT_VERSION}"
-            entries[rid] = {"request_id": rid, "response": payload}
+            _add(rid, {"request_id": rid, "response": payload})
         unknown = set(results) - set(tasks)
         if unknown:
-            print(f"[warn] {len(unknown)} results have unknown task_ids for {task_file}: {sorted(unknown)[:5]}")
+            raise SystemExit(f"{len(unknown)} results have unknown task_ids for {task_file}: {sorted(unknown)[:5]}")
+
+    if missing:
+        for m in missing[:20]:
+            print(f"[missing] {m}", file=sys.stderr)
+        if not args.allow_missing:
+            raise SystemExit(f"incomplete replay inputs: {len(missing)} missing improve output(s)/task result(s); "
+                             "fix the inputs or pass --allow-missing")
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -104,7 +119,9 @@ def main() -> None:
             fh.write(json.dumps(entries[rid], ensure_ascii=False) + "\n")
     n_imp = sum(1 for k in entries if k.startswith("improve:"))
     n_per = sum(1 for k in entries if k.startswith("perturb:"))
-    print(f"wrote {out}: {len(entries)} entries (improve={n_imp}, perturb={n_per}, missing_tasks={missing_tasks}) provider={args.provider} model={args.model}")
+    print(f"wrote {out}: {len(entries)} entries (improve={n_imp}, perturb={n_per}, missing={len(missing)}) provider={args.provider} model={args.model}")
+    if missing:
+        print(f"[warn] partial fixture written with {len(missing)} missing item(s) (--allow-missing)", file=sys.stderr)
 
 
 if __name__ == "__main__":

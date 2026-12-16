@@ -25,7 +25,8 @@ uv run ruff check synth_mqm tests scripts/build_replay_fixture.py scripts/make_r
 # 4. build a dataset (live OpenAI gpt-6-luna)
 uv run synth-mqm build-dataset --lp en2is --name wiki-5docs-en2is-v1 `
   --topics "Medicine & Health,Business & economics,Geography & environment,History,Literature & writing" `
-  --backend openai --model gpt-6-luna --reasoning-effort low --llm-ops all
+  --backend openai --model gpt-6-luna --reasoning-effort low `
+  --llm-ops "negation,antonym,tense,aspect,hypernym,gender_pronoun,preposition_article,pos_shift,mask_infill,interrogative"
 
 # offline/deterministic rebuild from recorded responses (no API key needed)
 uv run synth-mqm build-dataset --lp en2is --name wiki-5docs-en2is-v1 `

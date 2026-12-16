@@ -96,6 +96,10 @@ class WikiAPIError(RuntimeError):
     pass
 
 
+class WikiPermanentError(WikiAPIError):
+    """Non-retryable API failure (page missing, 4xx other than 408/429)."""
+
+
 def _cache_file(cache_dir: Path, lang: str, title: str) -> Path:
     key = hashlib.sha1(f"{lang}:{title}".encode()).hexdigest()[:16]
     return cache_dir / f"{lang}_{key}.json"
@@ -144,11 +148,14 @@ def fetch_wikipedia_metadata(
                 continue
             if r.status_code >= 500:
                 raise WikiAPIError(f"HTTP {r.status_code}")
+            if 400 <= r.status_code < 500 and r.status_code != 408:
+                # Permanent client error (bad title, blocked, etc.) — do not retry with backoff.
+                raise WikiPermanentError(f"HTTP {r.status_code} for {title!r}")
             r.raise_for_status()
             data = r.json()
             pages = data.get("query", {}).get("pages", [])
             if not pages or "missing" in pages[0]:
-                raise WikiAPIError(f"page not found: {title!r}")
+                raise WikiPermanentError(f"page not found: {title!r}")
             p = pages[0]
             raw_cats = p.get("categories", []) or []
             cats = sorted({
@@ -166,6 +173,8 @@ def fetch_wikipedia_metadata(
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
                 cache_path.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
             return meta
+        except WikiPermanentError:
+            raise
         except Exception as exc:  # noqa: BLE001
             last_err = exc
             if attempt < max_retries - 1:
@@ -201,7 +210,12 @@ def classify_topics(title: str, description: str | None, categories: Iterable[st
 
 
 def attach_wiki_topics(docs: list[dict[str, Any]], *, cache_dir: Path | None = None, wiki_lang: str = "en") -> None:
-    """Populate doc['wiki'] (metadata + topic scores) and doc['primary_topic'] in place."""
+    """Populate doc['wiki'] (metadata + topic scores) and doc['primary_topic'] in place.
+
+    If metadata cannot be fetched for an article (missing page or network/API failure), the document
+    is kept with topic `Other` and the error is recorded in `doc['wiki']['error']` instead of
+    aborting the whole run.
+    """
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT})
     for doc in docs:
@@ -209,7 +223,12 @@ def attach_wiki_topics(docs: list[dict[str, Any]], *, cache_dir: Path | None = N
         title = meta.get("sourceTitle") or doc.get("doc_id")
         t_norm = (title or "").replace("_", " ").strip()
         had_cache = bool(cache_dir and _cache_file(Path(cache_dir), wiki_lang, t_norm).exists())
-        wm = fetch_wikipedia_metadata(title, lang=wiki_lang, cache_dir=cache_dir, session=session)
+        fetch_error: str | None = None
+        try:
+            wm = fetch_wikipedia_metadata(title, lang=wiki_lang, cache_dir=cache_dir, session=session)
+        except WikiAPIError as exc:
+            wm = {"title": title, "description": None, "categories": []}
+            fetch_error = str(exc)[:300]
         cls = classify_topics(wm.get("title") or title, wm.get("description"), wm.get("categories", []))
         doc["wiki"] = {
             "title": wm.get("title"),
@@ -218,9 +237,10 @@ def attach_wiki_topics(docs: list[dict[str, Any]], *, cache_dir: Path | None = N
             "primary_topic": cls["primary_topic"],
             "topics": cls["topics"],
             "scores": cls["scores"],
+            "error": fetch_error,
         }
         doc["primary_topic"] = cls["primary_topic"]
-        if not had_cache:
+        if not had_cache and fetch_error is None:
             time.sleep(1.2)  # be polite to the Wikipedia API on cold cache (avoids 429s)
 
 
@@ -248,19 +268,19 @@ def select_diverse_docs(
     `doc_ids`: if given, bypass topic selection and return exactly those docs (topics still attached).
     """
     pool = [dict(d) for d in docs]  # shallow copies; nested objects are not mutated
-    attach_wiki_topics(pool, cache_dir=cache_dir, wiki_lang=wiki_lang)
     by_id = {str(d["doc_id"]): d for d in pool}
 
     if doc_ids:
-        wanted = [str(x).strip() for x in doc_ids if str(x).strip()]
+        # Bypass topic selection: validate ids first and only fetch metadata for the chosen docs,
+        # so an unselected article with missing metadata/network issues cannot abort the build.
+        wanted = list(dict.fromkeys(str(x).strip() for x in doc_ids if str(x).strip()))
         missing = [x for x in wanted if x not in by_id]
         if missing:
             raise ValueError(f"Unknown doc_ids: {missing}")
-        selected: list[dict[str, Any]] = []
-        for did in wanted:
-            d = dict(by_id[did])
+        selected = [dict(by_id[did]) for did in wanted]
+        attach_wiki_topics(selected, cache_dir=cache_dir, wiki_lang=wiki_lang)
+        for d in selected:
             d["topic"] = d.get("primary_topic") or "Other"
-            selected.append(d)
         info = {
             "mode": "doc_ids",
             "requested_topics": [d["topic"] for d in selected],
@@ -271,6 +291,7 @@ def select_diverse_docs(
         }
         return selected, info
 
+    attach_wiki_topics(pool, cache_dir=cache_dir, wiki_lang=wiki_lang)
     selected = []
     used_ids: set[str] = set()
     unfilled: list[str] = []
@@ -279,9 +300,9 @@ def select_diverse_docs(
         return [x["topic"] for x in (d.get("wiki") or {}).get("topics", [])]
 
     if topics:
-        requested = [_canonical_topic(t) for t in topics]
+        requested = list(dict.fromkeys(_canonical_topic(t) for t in topics))[:max(0, n_docs)]
         for topic in requested:
-            cands = [d for d in pool if d["doc_id"] not in used_ids and topic in matched_topics(d)]
+            cands = [d for d in pool if str(d["doc_id"]) not in used_ids and topic in matched_topics(d)]
             cands.sort(key=lambda d: (0 if (d.get("primary_topic") == topic) else 1,
                                       int(d.get("stats", {}).get("source_words", 0)), str(d["doc_id"])))
             if not cands:
@@ -309,7 +330,7 @@ def select_diverse_docs(
 
     # If requested topics could not be filled, top up with unused docs (distinct topics first).
     if len(selected) < n_docs:
-        remaining = [d for d in pool if d["doc_id"] not in used_ids]
+        remaining = [d for d in pool if str(d["doc_id"]) not in used_ids]
         remaining.sort(key=lambda d: (0 if (d.get("primary_topic") not in {x["topic"] for x in selected}) else 1,
                                       int(d.get("stats", {}).get("source_words", 0)), str(d["doc_id"])))
         for d in remaining:

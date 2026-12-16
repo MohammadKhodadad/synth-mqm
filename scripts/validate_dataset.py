@@ -22,12 +22,17 @@ import os
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from synth_mqm.llm import load_env  # noqa: E402
 from synth_mqm.scoring import error_weight  # noqa: E402
+
+# Load .env (if present) so the secret-leak scan below can actually see OPENAI_API_KEY.
+load_env(REPO_ROOT)
 
 KNOWN_KINDS = {"cx_pe", "cx_mt", "agent_improved", "perturbed", "llm_perturbed", "doc_stress"}
 KNOWN_STATUS = {"gold_by_construction", "clean_seed_assumed", "agent_claimed_improvement",
@@ -44,6 +49,15 @@ def validate(dataset_dir: Path) -> list[str]:
     doc_by_id = {d["doc_id"]: d for d in docs}
     if len(doc_by_id) != len(docs):
         errors.append("duplicate doc_id in documents.jsonl")
+
+    def _bad_url(u: Any) -> bool:
+        return not isinstance(u, str) or not u.startswith(("http://", "https://")) or any(ch.isspace() for ch in u)
+
+    for d in docs:
+        meta = d.get("meta") or {}
+        for key in ("sourceURL", "targetURL"):
+            if _bad_url(meta.get(key)):
+                errors.append(f"doc {d.get('doc_id')}: malformed {key} {meta.get(key)!r}")
 
     # manifest file hashes
     for fname in ("documents.jsonl", "candidates.jsonl"):
@@ -97,6 +111,9 @@ def validate(dataset_dir: Path) -> list[str]:
         if not isinstance(text, str):
             errors.append(f"{rid}: candidate_text missing")
             continue
+        for key in ("source_url", "target_url"):
+            if key in r and _bad_url(r.get(key)):
+                errors.append(f"{rid}: malformed {key} {r.get(key)!r}")
 
         if kind in ("perturbed", "llm_perturbed", "doc_stress"):
             if len(errs) != 1:
@@ -121,9 +138,27 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append(f"{rid}: LLM provenance missing")
                 if e.get("perturbation") != r.get("perturbation"):
                     errors.append(f"{rid}: perturbation mismatch")
-                orig_sent = llm.get("edited_sentence")
-                if not orig_sent:
-                    errors.append(f"{rid}: edited_sentence missing")
+                edited_sent = llm.get("edited_sentence")
+                orig_sent = llm.get("original_sentence")
+                if not edited_sent or not orig_sent:
+                    errors.append(f"{rid}: original/edited sentence missing")
+                else:
+                    if doc.get("target_text", "").count(orig_sent) != 1:
+                        errors.append(f"{rid}: original_sentence not found exactly once in target_text")
+                    if edited_sent == orig_sent:
+                        errors.append(f"{rid}: edited_sentence equals original_sentence")
+                    if text.count(edited_sent) != 1:
+                        errors.append(f"{rid}: edited_sentence not found exactly once in candidate_text")
+                if not e.get("span_text") and not (e.get("removed_text") or ""):
+                    errors.append(f"{rid}: empty span without removed_text")
+                if not e.get("span_text") and not (e.get("original_span_text") or ""):
+                    errors.append(f"{rid}: deletion span without original_span_text")
+                # spans of changed words must cover a real token, not a sub-word letter
+                st = e.get("span_text") or ""
+                if st and not any(ch.isalnum() for ch in st) and (e.get("original_span_text") or ""):
+                    ot = e.get("original_span_text") or ""
+                    if any(ch.isalnum() for ch in ot) and len(st) == 1 and len(ot) == 1:
+                        errors.append(f"{rid}: single-character intra-word span {ot!r}->{st!r}")
             sc = ann.get("scores") or {}
             if abs(float(sc.get("penalty_total", -1)) - float(w)) > 1e-6:
                 errors.append(f"{rid}: scores.penalty_total mismatch")

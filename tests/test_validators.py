@@ -157,6 +157,42 @@ def test_perturb_payload_and_row():
     assert row_bad is None and err_bad
 
 
+def test_sentence_splitter_abbreviations_citations_and_entities():
+    from synth_mqm.perturb import extract_entities, split_sentences
+
+    text = (
+        "Vísindamenn settu fram þá skýringu að þetta hafi átt sér stað (s.s. vélum og tækjum) til að henta. "
+        "Hann lauk D.Phil. prófi hjá Thomas W. Simons Jr árið 1995.[1][2] Hann varð seinna sendiherra. "
+        "Þann 25. september 2020 var hann tilnefndur.[2] Næsta setning hefst hér."
+    )
+    sents = [s.text for s in split_sentences(text)]
+    assert len(sents) == 5, sents
+    assert sents[0].endswith("til að henta.") and "(s.s. vélum og tækjum)" in sents[0]
+    assert sents[1].endswith("árið 1995.[1][2]") and "Thomas W. Simons Jr" in sents[1] and "D.Phil. prófi" in sents[1]
+    assert sents[2] == "Hann varð seinna sendiherra."
+    assert sents[3].startswith("Þann 25. september 2020") and sents[3].endswith("tilnefndur.[2]")
+    assert sents[4] == "Næsta setning hefst hér."
+    # "Phil" inside "D.Phil." is not a named entity
+    ents = extract_entities("Hann lauk D.Phil. prófi hjá Oxford. Snyder kenndi við Yale.")
+    assert "Phil" not in ents and "D.Phil" not in ents
+    assert "Oxford" in ents
+
+
+def test_edit_region_punctuation_and_intra_word_spans():
+    # pure punctuation substitution keeps a minimal span (no swallowed preceding word)
+    o_s, o_e, e_s, e_e = single_edit_region("foo, bar", "foo; bar")
+    assert (o_s, o_e) == (3, 4) and (e_s, e_e) == (3, 4)
+    # insertion inside a word expands to the whole changed word
+    o_s, o_e, e_s, e_e = single_edit_region("Hann gerist frægur.", "Hann gerðist frægur.")
+    assert "gerist" in "Hann gerist frægur."[o_s:o_e] and "gerðist" in "Hann gerðist frægur."[e_s:e_e]
+    # trailing-letter deletion expands to the whole word instead of an empty sub-word span
+    o_s, o_e, e_s, e_e = single_edit_region("Fyrsti hluti er hér.", "Fyrst hluti er hér.")
+    assert "Fyrsti hluti er hér."[o_s:o_e] == "Fyrsti" and "Fyrst hluti er hér."[e_s:e_e] == "Fyrst"
+    # skip without reason is rejected
+    ok, problems, _ = validate_llm_perturb_payload("gender_pronoun", "Hann fór.", {"skip": True, "reason": ""})
+    assert not ok and any("reason" in p for p in problems)
+
+
 def test_select_op_sentences_deterministic_and_unique():
     text = "Fyrsta setningin er hér og hún er löng. " * 2 + "Önnur setning kemur síðan og hún er einstök í textanum. Þriðja setningin fylgir líka og hún er nógu löng til að vera með."
     a = select_op_sentences(text, ["negation", "antonym", "tense"], 13, "d1")

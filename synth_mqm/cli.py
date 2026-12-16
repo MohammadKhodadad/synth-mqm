@@ -7,8 +7,31 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .llm import DEFAULT_MODEL
 from .topics import DEFAULT_TOPICS
+
+
+def _nonneg_int(name: str):
+    def parse(value: str) -> int:
+        try:
+            n = int(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"{name} must be an integer") from exc
+        if n < 0:
+            raise argparse.ArgumentTypeError(f"{name} must be >= 0")
+        return n
+    return parse
+
+
+def _pos_int(name: str):
+    def parse(value: str) -> int:
+        try:
+            n = int(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"{name} must be an integer") from exc
+        if n < 1:
+            raise argparse.ArgumentTypeError(f"{name} must be >= 1")
+        return n
+    return parse
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -36,7 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--num-docs", type=int, default=5, help="number of documents to select (default 5)")
     b.add_argument("--seed", type=int, default=13, help="random seed for deterministic ops / sentence selection")
     b.add_argument("--backend", choices=["openai", "replay"], default="openai", help="LLM backend (default openai; replay for offline runs/tests)")
-    b.add_argument("--model", default=DEFAULT_MODEL, help="OpenAI model id (default gpt-6-luna; alias 'luna' accepted)")
+    b.add_argument("--model", default=None, help="OpenAI model id (default: OPENAI_MODEL env or gpt-6-luna; alias 'luna' accepted)")
     b.add_argument("--reasoning-effort", default="low", choices=["none", "low", "medium", "high", "xhigh", "max"],
                    help="reasoning effort for the OpenAI model (default low; temperature is only sent when effort is none)")
     b.add_argument("--replay-file", default=None, help="JSON/JSONL replay responses keyed by request_id (required with --backend replay)")
@@ -44,9 +67,9 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--replay-model", default="replay", help="provenance model label for replay responses (default replay)")
     b.add_argument("--llm-ops", default="all", help="'all', 'none', or comma-separated LLM perturbation ops (default all)")
     b.add_argument("--no-llm", action="store_true", help="skip BETTER and LLM-perturbed tiers (deterministic + base only)")
-    b.add_argument("--improve-max-output-tokens", type=int, default=8000, help="max output tokens for BETTER improvement calls")
-    b.add_argument("--perturb-max-output-tokens", type=int, default=1024, help="max output tokens for single-sentence perturbation calls")
-    b.add_argument("--max-semantic-retries", type=int, default=2, help="semantic-validation retries for OpenAI calls")
+    b.add_argument("--improve-max-output-tokens", type=_pos_int("--improve-max-output-tokens"), default=8000, help="max output tokens for BETTER improvement calls")
+    b.add_argument("--perturb-max-output-tokens", type=_pos_int("--perturb-max-output-tokens"), default=1024, help="max output tokens for single-sentence perturbation calls")
+    b.add_argument("--max-semantic-retries", type=_nonneg_int("--max-semantic-retries"), default=2, help="semantic-validation retries for OpenAI calls (>= 0)")
 
     r = sub.add_parser("render", help="Render reader.html for a dataset folder or pilot folder")
     r.add_argument("path", help="dataset folder (documents.jsonl + candidates.jsonl + manifest.json) or pilot folder")

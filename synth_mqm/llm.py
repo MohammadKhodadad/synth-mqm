@@ -54,11 +54,19 @@ class LLMTransportError(LLMError):
 
 
 class LLMValidationError(LLMError):
-    """Model output failed JSON parsing or semantic validation after retries."""
+    """Model output failed JSON parsing or semantic validation after retries.
 
-    def __init__(self, message: str, problems: Any = None):
+    Carries the token usage / cost / attempt count of the failed call(s) so billed tokens are
+    still accounted for in `usage.json` even when a response is rejected, refused or truncated.
+    """
+
+    def __init__(self, message: str, problems: Any = None, *, usage: dict[str, int] | None = None,
+                 cost_usd: float | None = None, attempts: int = 0):
         super().__init__(message)
         self.problems = problems
+        self.usage = usage
+        self.cost_usd = cost_usd
+        self.attempts = attempts
 
 
 @dataclass
@@ -177,10 +185,11 @@ def estimate_cost_usd(model: str, usage: dict[str, int]) -> float | None:
 
 
 def _cache_key(model: str, system: str, user: str, schema_name: str, schema: dict[str, Any],
-               temperature: float, reasoning_effort: str | None) -> str:
+               temperature: float, reasoning_effort: str | None, max_output_tokens: int | None = None) -> str:
     payload = json.dumps(
-        {"v": 1, "model": model, "system": system, "user": user, "schema_name": schema_name,
-         "schema": schema, "temperature": temperature, "reasoning_effort": reasoning_effort},
+        {"v": 2, "model": model, "system": system, "user": user, "schema_name": schema_name,
+         "schema": schema, "temperature": temperature, "reasoning_effort": reasoning_effort,
+         "max_output_tokens": max_output_tokens},
         sort_keys=True, ensure_ascii=False,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -252,9 +261,14 @@ class OpenAIJSONBackend:
         if not self.cache_dir:
             return
         p = self.cache_dir / f"{key}.json"
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(p)
+        # Unique temp file per write so concurrent processes cannot clobber each other's .tmp
+        tmp = p.with_name(f"{key}.{os.getpid()}.{random.randrange(1 << 48):012x}.tmp")
+        try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(p)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
 
     # -- one API call ---------------------------------------------------------------------------
     def _chat_once(self, system: str, user: str, schema_name: str, schema: dict[str, Any],
@@ -270,10 +284,15 @@ class OpenAIJSONBackend:
         attempts = 0
         last_err: Exception | None = None
         style_error: Exception | None = None
-        system_effective = system
         while attempts < self.max_retries:
             attempts += 1
-            messages = [{"role": "system", "content": system_effective}, {"role": "user", "content": user}]
+            # NOTE: in json_object fallback mode the schema has to be embedded in the system prompt
+            # sent on THIS request (Structured Outputs json_schema enforces it server-side instead).
+            schema_text = ""
+            if self._style["schema_mode"] != "json_schema":
+                schema_text = ("\n\nReturn ONLY a JSON object matching this JSON Schema (no markdown):\n"
+                               + json.dumps(schema, ensure_ascii=False))
+            messages = [{"role": "system", "content": system + schema_text}, {"role": "user", "content": user}]
             kwargs: dict[str, Any] = {
                 "model": self.model,
                 "messages": messages,
@@ -290,10 +309,6 @@ class OpenAIJSONBackend:
                 }
             else:
                 kwargs["response_format"] = {"type": "json_object"}
-                system_effective = (
-                    system + "\n\nReturn ONLY a JSON object matching this JSON Schema (no markdown):\n"
-                    + json.dumps(schema, ensure_ascii=False)
-                )
             try:
                 resp = self.client.chat.completions.create(**kwargs)
                 choice = resp.choices[0]
@@ -302,10 +317,15 @@ class OpenAIJSONBackend:
                 finish_reason = getattr(choice, "finish_reason", None)
                 usage = _normalize_usage(getattr(resp, "usage", None))
                 if refusal and not content:
-                    raise LLMValidationError(f"model refused the request: {str(refusal)[:200]}")
+                    raise LLMValidationError(
+                        f"model refused the request: {str(refusal)[:200]}", problems=f"refusal: {str(refusal)[:300]}",
+                        usage=usage, cost_usd=estimate_cost_usd(self.model, usage), attempts=attempts,
+                    )
                 if finish_reason == "length":
                     raise LLMValidationError(
-                        "model output was truncated (finish_reason=length); increase max_output_tokens or shorten the request"
+                        "model output was truncated (finish_reason=length); increase max_output_tokens or shorten the request",
+                        problems="truncated (finish_reason=length)",
+                        usage=usage, cost_usd=estimate_cost_usd(self.model, usage), attempts=attempts,
                     )
                 return content, usage, attempts
             except LLMError:
@@ -326,7 +346,6 @@ class OpenAIJSONBackend:
                     continue
                 if ("response_format" in low or "json_schema" in low or "schema" in low) and self._style["schema_mode"] == "json_schema":
                     self._style["schema_mode"] = "json_object"
-                    system_effective = system
                     style_error = exc
                     attempts = max(0, attempts - 1)
                     continue
@@ -375,7 +394,9 @@ class OpenAIJSONBackend:
         """Request a JSON object; verify with `validator(parsed) -> (ok, problems)` and retry with
         feedback on semantic failures. Successful results are cached by request content."""
         sem_retries = self.max_semantic_retries if max_semantic_retries is None else max_semantic_retries
-        key = _cache_key(self.model, system, user, schema_name, schema, self.temperature, self.reasoning_effort)
+        effective_max_output = max_output_tokens or self.max_output_tokens
+        key = _cache_key(self.model, system, user, schema_name, schema, self.temperature, self.reasoning_effort,
+                         effective_max_output)
         cached_entry = self._read_cache(key)
         if cached_entry is not None:
             parsed = cached_entry.get("parsed")
@@ -407,7 +428,18 @@ class OpenAIJSONBackend:
         problems: Any = None
         user_current = user
         for _ in range(sem_retries + 1):
-            content, usage, attempts = self._chat_once(system, user_current, schema_name, schema, max_output_tokens=max_output_tokens)
+            try:
+                content, usage, attempts = self._chat_once(system, user_current, schema_name, schema, max_output_tokens=max_output_tokens)
+            except LLMValidationError as exc:
+                # Refusal / truncation: bill and report the tokens spent, then abort (not retryable).
+                total_attempts += exc.attempts
+                if exc.usage:
+                    for k in total_usage:
+                        total_usage[k] += int(exc.usage.get(k, 0))
+                raise LLMValidationError(
+                    str(exc), problems=exc.problems, usage=total_usage,
+                    cost_usd=estimate_cost_usd(self.model, total_usage), attempts=total_attempts,
+                ) from exc
             total_attempts += attempts
             for k in total_usage:
                 total_usage[k] += int(usage.get(k, 0))
@@ -453,7 +485,8 @@ class OpenAIJSONBackend:
         raise LLMValidationError(
             f"model output failed validation for request {request_id!r} after {sem_retries + 1} attempt(s): "
             f"{_problems_text(problems)}",
-            problems=problems,
+            problems=problems, usage=total_usage,
+            cost_usd=estimate_cost_usd(self.model, total_usage), attempts=total_attempts,
         )
 
 

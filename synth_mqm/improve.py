@@ -9,8 +9,6 @@ from __future__ import annotations
 import difflib
 from typing import Any
 
-from . import cx
-
 ALLOWED_CATEGORIES: list[str] = [
     "accuracy/mistranslation", "accuracy/omission", "accuracy/addition", "accuracy/untranslated",
     "fluency/grammar", "fluency/punctuation", "fluency/spelling", "fluency/register",
@@ -190,7 +188,6 @@ def build_improved_row(
         "model": provenance.get("model"),
         "request_id": provenance.get("request_id"),
         "cached": provenance.get("cached", False),
-        "created_utc": cx.utc_now_iso(),
         "label_status": "agent_claimed_improvement",
         "note": "Minimal-edit improvement over the CX human post-edit with MQM-typed edit rationales. "
                 "Claimed, not yet verified by an independent judge or human audit.",

@@ -18,6 +18,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .doc_stress import DOC_STRESS_OPS
 from .llm_perturb import LLM_OPS
 from .perturb import PERTURBATIONS, split_sentences
@@ -164,6 +165,7 @@ def render_reader(lp: str, out_dir: Path) -> Path:
         improved = {}
         if improved_path.exists():
             improved = {r["doc_id"]: r for r in (json.loads(line) for line in improved_path.open(encoding="utf-8"))}
+    llm_meta: dict[str, Any] = (summary.get("llm") or {}) if dataset_mode else {}
     kind_counts = Counter(r.get("candidate_kind", "?") for r in rows)
     src_lang = lp.split("2")[0]
     tgt_lang = lp.split("2")[1]
@@ -180,12 +182,28 @@ def render_reader(lp: str, out_dir: Path) -> Path:
     parts.append("<header class='top'>")
     parts.append(f"<h1>synth-mqm {'dataset' if dataset_mode else 'pilot'} reader — {esc(lp)}</h1>")
     better_part = f"{kind_counts.get('agent_improved', 0)} BETTER (claimed improvements), " if kind_counts.get("agent_improved") else ""
+    pilot_n = funnel.get("docs_in_pilot", len(docs))
     parts.append(
-        f"<p>Wikipedia Content Translation corpus (snapshot {esc(summary['snapshot'])}) · "
-        f"{funnel['docs_in_pilot']} long docs (of {funnel['docs_passing_filters']} passing filters, {funnel['docs_reconstructed']} reconstructed) · "
+        f"<p>Wikipedia Content Translation corpus (snapshot {esc(summary.get('snapshot'))}) · "
+        f"{len(docs)} selected docs (pilot pool {pilot_n} docs; {funnel['docs_passing_filters']} passing filters, {funnel['docs_reconstructed']} reconstructed) · "
         f"{len(rows)} candidate rows — {kind_counts.get('cx_pe', 0)} clean PE, {kind_counts.get('cx_mt', 0)} raw MT (unlabeled), {better_part}"
         f"{kind_counts.get('perturbed', 0)} deterministic perturbed (gold), {kind_counts.get('llm_perturbed', 0)} LLM-perturbed (pending audit), "
         f"{kind_counts.get('doc_stress', 0)} doc-level stress variants</p>")
+    if dataset_mode:
+        backend = llm_meta.get("backend")
+        provider = llm_meta.get("provider")
+        if isinstance(provider, list):
+            provider = ", ".join(str(x) for x in provider)
+        prov_text = (
+            f"LLM tiers: backend {backend} · model label {llm_meta.get('model') or 'n/a'} · "
+            f"provider {provider or 'n/a (no LLM calls)'} · requests {llm_meta.get('requests', 0)} "
+            f"(accepted {llm_meta.get('accepted', 0)}, skipped {llm_meta.get('skipped', 0)}, rejected {llm_meta.get('rejected', 0)})"
+        )
+        if backend == "replay":
+            prov_text += " — REPLAY: recorded/offline responses, NOT live API calls"
+            if llm_meta.get("replay_source"):
+                prov_text += f" (source: {llm_meta.get('replay_source')})"
+        parts.append(f"<p class='provenance' style='color:#fde68a;font-weight:600'>{esc(prov_text)}</p>")
     parts.append("<p>Texts are CC BY-SA 4.0 (Wikipedia / Wikimedia Content Translation). Every doc links to its source and target article. "
                  "Perturbations edit a copy of the human post-edited target; the raw MT column is unlabeled (no LLM judge run yet).</p>")
     parts.append("</header><div class='wrap'>")
@@ -206,7 +224,8 @@ def render_reader(lp: str, out_dir: Path) -> Path:
         return f"<div class='stat'><div class='v'>{esc(v)}</div><div class='l'>{esc(label)}</div></div>"
 
     parts.append("<div class='stats'>")
-    parts.append(st_card(str(funnel["docs_in_pilot"]), "docs in pilot"))
+    parts.append(st_card(str(len(docs)), "docs in dataset"))
+    parts.append(st_card(str(funnel.get("docs_in_pilot", len(docs))), "docs in pilot pool"))
     parts.append(st_card(str(len(rows)), "candidate rows"))
     parts.append(st_card(str(kind_counts.get("perturbed", 0)), "gold deterministic perturbed"))
     if kind_counts.get("llm_perturbed"):
@@ -289,9 +308,12 @@ def render_reader(lp: str, out_dir: Path) -> Path:
             parts.append("<div class='cand'>")
             status = "✓ edits reproduce improved_text" if v.get("reconstructs_improved_text") else "✗ edits do NOT reproduce improved_text"
             extra = f" · {len(v['problems'])} validation problems" if v.get("problems") else ""
+            prov = imp.get("provenance") or {}
             parts.append(
                 f"<div class='meta' style='font-size:13px'><b>{v['n_edits']}</b> claimed edits · word similarity {v['word_diff']['word_similarity']} · "
                 f"changed words {v['word_diff']['changed_words']} · {status}{esc(extra)}</div>"
+                f"<div class='meta'>provenance: provider <b>{esc(prov.get('improver') or '?')}</b> · model <b>{esc(prov.get('model') or '?')}</b> · "
+                f"request {esc(prov.get('request_id') or '?')} · cached {esc(prov.get('cached', False))} · label <code>{esc((imp.get('annotations') or {}).get('label_status') or '')}</code></div>"
             )
             if edits:
                 parts.append("<table class='edits'><thead><tr><th>#</th><th>Claimed MQM error fixed</th><th>Original (DEFAULT)</th><th>Improved (BETTER)</th><th>Reason</th></tr></thead><tbody>")
@@ -345,6 +367,12 @@ def render_reader(lp: str, out_dir: Path) -> Path:
             if not err.get("doc_level"):
                 meta_bits.append(f"offsets {err['span_start']}–{err['span_end']}")
             meta_bits.append(f"origin: {esc(origin)}")
+            if r.get("candidate_kind") == "llm_perturbed":
+                lp_meta = ((r.get("annotations") or {}).get("llm") or {}).get("provenance") or {}
+                meta_bits.append(
+                    f"provenance: provider <b>{esc(lp_meta.get('provider') or '?')}</b> · model <b>{esc(lp_meta.get('model') or '?')}</b> · "
+                    f"request <code>{esc(lp_meta.get('request_id') or '?')}</code> · cached {esc(lp_meta.get('cached', False))}"
+                )
             if description:
                 meta_bits.append(esc(description[:220]))
             if err.get("doc_level"):
@@ -394,8 +422,13 @@ def render_reader(lp: str, out_dir: Path) -> Path:
         parts.append("</div></details>")
 
     parts.append("</main></div>")
-    parts.append("<footer>Generated by scripts/make_reader.py from data/pilot/" + esc(lp) + "/. "
-                 "Source texts: Wikipedia / Wikimedia Content Translation, CC BY-SA 4.0.</footer>")
+    if dataset_mode:
+        parts.append(f"<footer>Generated by synth-mqm {esc(__version__)} build-dataset from documents.jsonl + candidates.jsonl + manifest.json "
+                     "(this reader was rendered from the dataset folder). "
+                     "Source texts: Wikipedia / Wikimedia Content Translation, CC BY-SA 4.0.</footer>")
+    else:
+        parts.append("<footer>Generated by scripts/make_reader.py from data/pilot/" + esc(lp) + "/. "
+                     "Source texts: Wikipedia / Wikimedia Content Translation, CC BY-SA 4.0.</footer>")
     parts.append("</div></body></html>")
 
     out = out_dir / "reader.html"

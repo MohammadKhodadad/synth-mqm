@@ -29,7 +29,8 @@ from typing import Any
 
 from .scoring import make_error
 
-_SENT_END_RE = re.compile(r'[.!?…]+["»”’\')\]]*')
+# Sentence end: terminal punctuation, optional inline citation markers like ".[1][2]", optional closers.
+_SENT_END_RE = re.compile(r'[.!?…]+(?:\s*\[\d+\])*["»”’\')\]]*')
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
 _WORD_RE = re.compile(r"\S+")
 _ALPHA_RE = re.compile(r"^[^\W\d_]+$", re.UNICODE)
@@ -51,8 +52,32 @@ class Sent:
         return [(m.start(), m.end(), m.group()) for m in _WORD_RE.finditer(self.text)]
 
 
+def _false_sentence_boundary(text: str, m: re.Match[str]) -> bool:
+    """True if a punctuation match is an abbreviation/initial/ordinal rather than a sentence end.
+
+    Examples that must NOT split: "s.s. vélum", "D.Phil. prófi", "Þann 25. september", "Thomas W. Simons".
+    """
+    seg = m.group()
+    if "." not in seg:
+        return False
+    nxt = text[m.end():].lstrip()[:1]
+    # period followed by a lowercase word => abbreviation / ordinal inside the sentence
+    # (unless citation markers follow the period, which normally mark a real sentence end)
+    if "[" not in seg and nxt and nxt.islower():
+        return True
+    # single capital letter followed by a period => personal initial ("Thomas W. Simons")
+    dot = m.start() + seg.rfind(".")
+    k = dot - 1
+    while k >= 0 and text[k].isalpha():
+        k -= 1
+    tok = text[k + 1:dot]
+    if len(tok) == 1 and tok.isupper():
+        return True
+    return False
+
+
 def split_sentences(text: str) -> list[Sent]:
-    """Regex sentence splitter that keeps exact char offsets (good enough for perturbations)."""
+    """Regex sentence splitter that keeps exact char offsets, with abbreviation/initial guards."""
     out: list[Sent] = []
     n = len(text)
     start = 0
@@ -68,6 +93,8 @@ def split_sentences(text: str) -> list[Sent]:
     for m in _SENT_END_RE.finditer(text):
         end = m.end()
         if end < n and not text[end].isspace():
+            continue
+        if _false_sentence_boundary(text, m):
             continue
         add(start, end)
         start = end
@@ -133,18 +160,40 @@ def prose_ratio(text: str) -> float:
     return (prose / total) if total else 0.0
 
 
+# Common capitalised function words / sentence adverbs that are not named entities.
+_ENTITY_STOPWORDS = {
+    "Þegar", "Hann", "Hún", "Þeir", "Þær", "Það", "Þessi", "Þetta", "Eins", "Auk", "Með", "Eftir",
+    "Frá", "Árið", "Fyrir", "Einnig", "Síðan", "Áður", "Allt", "Bæði", "Aðeins", "Flestir", "Annar",
+    "Önnur", "Fyrsti", "Fyrsta", "Seint", "Nú", "Hér", "Þar", "Svo", "En", "Og", "Sem", "Til", "Við",
+    "Yfir", "Undir", "Milli", "Innan", "Utan", "Samkvæmt", "Samt", "Hjá", "Gegnum", "Rétt", "Nokkrir",
+    "Nokkur", "Margir", "Mikill", "Lítill", "Stór", "Hæsti", "Lægsti", "Mikilfenglegast", "Loks", "Aftur",
+    "Saman", "Oft", "Stundum", "Aldrei", "Bara", "Einn", "Ein", "Eitt", "The", "This", "That", "These",
+    "Those", "When", "While", "However", "Also", "In", "On", "At", "By", "For", "From", "With", "And",
+    "But", "Or", "As", "It", "He", "She", "They", "We", "You", "His", "Her", "Their", "Its", "A", "An",
+}
+
+
 def _entity_spans(text: str) -> list[tuple[int, int, str]]:
     """Heuristic named-entity spans: capitalised word sequences (1-4 words) in prose sentences."""
     ents: list[tuple[int, int, str]] = []
     for sent in _eligible_sents(text, min_words=6):
-        for m in _ENTITY_RE.finditer(sent.text):
+        st = sent.text
+        for m in _ENTITY_RE.finditer(st):
+            s0 = m.start()
+            # Must start at a token boundary: skip matches inside dotted abbreviations ("Phil" in
+            # "D.Phil."), hyphenated tokens or words/numbers.
+            if s0 > 0 and (st[s0 - 1].isalnum() or st[s0 - 1] in "._'’-"):
+                continue
+            # Trailing dotted abbreviation fragment ("D." / "W." / "s.s.") is not an entity.
             val = m.group().strip()
-            if len(val) < 3:
+            if not val or len(val) < 3 or val.endswith("."):
                 continue
             # A single capitalised word at sentence start is usually just sentence case.
-            if m.start() == 0 and " " not in val and text.count(val) < 2:
+            if s0 == 0 and " " not in val:
                 continue
-            ents.append((sent.start + m.start(), sent.start + m.end(), val))
+            if " " not in val and (val in _ENTITY_STOPWORDS or val.lower() in _ENTITY_STOPWORDS):
+                continue
+            ents.append((sent.start + s0, sent.start + s0 + len(val), val))
     ents.sort(key=lambda x: (x[0], -(x[1] - x[0])))
     out: list[tuple[int, int, str]] = []
     for s, e, v in ents:

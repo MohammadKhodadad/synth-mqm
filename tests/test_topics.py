@@ -61,6 +61,8 @@ def test_select_diverse_docs_one_per_topic(monkeypatch):
 
     def fake_fetch(title, **kwargs):
         t = title.replace("_", " ")
+        if t == "Not In Fixtures":
+            raise topics.WikiPermanentError(f"page not found: {t!r}")
         if t not in FIXTURES:
             raise AssertionError(f"unexpected title {t!r}")
         return dict(FIXTURES[t], lang="en")
@@ -86,6 +88,17 @@ def test_select_diverse_docs_one_per_topic(monkeypatch):
     sel2, info2 = topics.select_diverse_docs(docs, topics=None, doc_ids=["doc0", "doc1"], cache_dir=None)
     assert [d["doc_id"] for d in sel2] == ["doc0", "doc1"]
     assert info2["mode"] == "doc_ids"
+
+    # doc_ids only fetches metadata for the chosen documents (an unselected bad article cannot abort)
+    extra = dict(docs[0], doc_id="doc_bad", meta={"sourceTitle": "Not In Fixtures", "targetTitle": "X"})
+    sel3, _ = topics.select_diverse_docs(docs + [extra], topics=None, doc_ids=["doc0", "doc_bad"], cache_dir=None)
+    assert [d["doc_id"] for d in sel3] == ["doc0", "doc_bad"]
+    # missing article metadata degrades to topic Other with the error recorded, not a crashed build
+    assert sel3[1]["topic"] == "Other" and "Not In Fixtures" in (sel3[1]["wiki"].get("error") or "")
+
+    # duplicate requested topics are collapsed and capped by n_docs
+    sel4, info4 = topics.select_diverse_docs(docs, topics=["History", "History"], n_docs=1, cache_dir=None)
+    assert len(sel4) == 1 and info4["requested_topics"] == ["History"]
 
     # unknown topic -> ValueError
     import pytest
