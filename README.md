@@ -10,7 +10,8 @@ Building a synthetic **MQM** (Multidimensional Quality Metrics) dataset of long-
 synth-mqm/
 ├─ README.md
 └─ research/
-   └─ 01-mqm-research.md   # deep-dive: MQM framework, scoring, LLM judges, long-text issues, synthetic data prior art
+   ├─ 01-mqm-research.md              # deep-dive: MQM framework, scoring, LLM judges, long-text issues, synthetic data prior art
+   └─ 02-wikipedia-parallel-sources.md # Wikipedia as a source of long truly-translated docs (Content Translation corpus, WikiMatrix, FLORES, …)
 ```
 
 ## What we are aiming for (working definition, to be confirmed)
