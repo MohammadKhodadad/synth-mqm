@@ -1,74 +1,136 @@
 # synth-mqm
 
-Building a synthetic **MQM** (Multidimensional Quality Metrics) dataset of long-text translation triplets with MQM scores.
+Synthetic **long-text translation dataset** builder built on Wikipedia Content Translation (CX) documents, with a per-document quality ladder:
 
-> Status: research + pilot done. Working pipeline extracts long, section-aligned Wikipedia Content Translation documents (source / raw MT / human post-edit) and generates MQM-typed perturbed candidates with exact gold spans and scores.
+**BETTER** (LLM minimal-edit improvement of the human post-edit) → **DEFAULT** (published human post-edited translation) → **WORSE** (deterministic + LLM perturbations and document-level stress variants).
+
+- **Code:** Python 3.12 project managed by **[uv](https://docs.astral.sh/uv/)** (dev + test deps included).
+- **LLM backend:** OpenAI **`gpt-6-luna`** (model alias `luna`) via Chat Completions with Structured Outputs, prompt caching, retries, usage/cost accounting; plus an offline **`replay`** backend for deterministic tests/demos and for rebuilding a dataset from recorded LLM responses.
+- **Dataset scope:** 5 Wikipedia documents from 5 different topics; no MQM judge/annotation pass yet (construction labels, claimed improvements and pending-audit flags are explicit). See `research/06-production-pipeline-research.md` and `research/reviews/`.
+
+## Quick start
+
+```powershell
+# 1. environment (uv)
+uv sync                      # creates .venv from uv.lock (Python 3.12)
+
+# 2. secrets: put the key in .env at the repo root (git-ignored, never commit it)
+Copy-Item .env.example .env  # then edit .env: OPENAI_API_KEY=...
+# .env is ignored by .gitignore; check with: git check-ignore -v .env
+
+# 3. tests & lint
+uv run pytest -q
+uv run ruff check synth_mqm tests scripts/build_replay_fixture.py scripts/make_reader.py
+
+# 4. build a dataset (live OpenAI gpt-6-luna)
+uv run synth-mqm build-dataset --lp en2is --name wiki-5docs-en2is-v1 `
+  --topics "Medicine & Health,Business & economics,Geography & environment,History,Literature & writing" `
+  --backend openai --model gpt-6-luna --reasoning-effort low --llm-ops all
+
+# offline/deterministic rebuild from recorded responses (no API key needed)
+uv run synth-mqm build-dataset --lp en2is --name wiki-5docs-en2is-v1 `
+  --topics "Medicine & Health,Business & economics,Geography & environment,History,Literature & writing" `
+  --backend replay --replay-file data\replay\wiki-5docs-en2is-v1.replay.jsonl `
+  --replay-provider subagent_fallback --replay-model subagent-fallback `
+  --llm-ops "negation,antonym,tense,aspect,hypernym,gender_pronoun,preposition_article,pos_shift,mask_infill,interrogative"
+
+# render a browsable HTML reader for a dataset folder (or legacy pilot folder)
+uv run synth-mqm render data\datasets\wiki-5docs-en2is-v1
+```
+
+Prerequisites: the CX pilot acquisition stage has been run (`scripts/run_pilot.py --src en --tgt is`) producing `data/pilot/en2is/pilot_docs.jsonl`; `build-dataset` reads that by default (override with `--docs-jsonl`).
+
+> **API key note (2026-12-16):** the `OPENAI_API_KEY` present in the local `.env` returned `401 Your API key has expired` when tested against `gpt-6-luna`. The v1 dataset was therefore built with `--backend replay` from recorded subagent responses; those rows are provenance-labelled (`subagent_fallback`), not live luna calls. Replace the key in `.env` and rerun the `--backend openai` command to regenerate with luna.
+
+## CLI
+
+```
+synth-mqm --version
+synth-mqm build-dataset --help
+synth-mqm render <dataset-or-pilot-folder>
+```
+
+`build-dataset` options (see `--help`): `--lp`, `--name`, `--topics` (comma list, `auto`, or `none` with `--doc-ids`), `--doc-ids`, `--num-docs`, `--seed`, `--backend {openai,replay}`, `--model` (default `gpt-6-luna`), `--reasoning-effort`, `--replay-file`, `--replay-provider`, `--replay-model`, `--llm-ops` (`all`/`none`/comma list), `--no-llm`, `--improve-max-output-tokens`, `--perturb-max-output-tokens`, `--max-semantic-retries`, `--docs-jsonl`, `--data-dir`, `--out-dir`.
+
+## What the pipeline does
+
+1. **Select topic-diverse documents** (`synth_mqm/topics.py`): fetch English Wikipedia categories + short description per article via the MediaWiki API (cached, retry/backoff on 429/5xx), classify with documented keyword rules into coarse topics (Medicine & Health, Business & economics, Geography & environment, History, Literature & writing, Film & media, Science & technology, Biography, Other), and pick one document per requested topic (deterministic ranking: primary-topic match → shortest source length → doc_id). `--doc-ids` bypasses selection; `--topics auto` picks distinct primary topics. Raw categories, scores and classification are stored per document and every row carries `topic`.
+2. **Base candidates:** `cx_pe` clean human post-edit (DEFAULT), `cx_mt` raw machine translation (unlabeled proxy), 15 deterministic perturbations (`perturbed`, gold-by-construction MQM errors) and 6 document-level stress variants (`doc_stress`).
+3. **BETTER (`agent_improved`):** one `gpt-6-luna` call per document (source + target with delimiter tags), Structured Outputs schema `{doc_id, improved_text, edits[{original, improved, category, severity, reason}]}`; validator checks exact substring application, reconstruction of `improved_text`, paragraph-break preservation, similarity ≥ 0.75, allowed categories/severities, no no-op edits; semantic failures are retried with validator feedback then recorded in `failures.jsonl`.
+4. **WORSE LLM perturbations (`llm_perturbed`):** one call per (document, op) on a deterministically selected unique prose sentence; 15-op DEMETR/SMAUG-derived catalogue in `synth_mqm/llm_perturb.py` (this 5-doc build uses 10 ops: negation, antonym, tense, aspect, hypernym, gender_pronoun, preposition_article, pos_shift, mask_infill, interrogative). Output may be `skip: true` when the op has no locus. Spans are computed mechanically from the edited sentence (word-boundary diff region) and validated (single line, similarity ≥ 0.55, no newline, no new bracket/mask chars, sentence unique in doc). Rows are `llm_generated_pending_audit`.
+5. **Outputs:** `documents.jsonl`, `candidates.jsonl`, `manifest.json` (config, counts, usage, hashes, selection, wiki metadata), `usage.json` (per-request tokens/cost/status), `failures.jsonl`, `audit_sheet.csv`, `REPORT.md`, `LICENSE-DATA.md`, `reader.html`. No MQM judge/annotation pass is run in this iteration.
+
+### Label trust levels
+
+| `label_status` | Rows | Meaning |
+|---|---|---|
+| `gold_by_construction` | `perturbed`, `doc_stress` | MQM type/severity/span/weight/scores fixed by construction |
+| `clean_seed_assumed` | `cx_pe` | Published human post-edited CX translation; treated as clean seed (not guaranteed MQM-clean) |
+| `agent_claimed_improvement` | `agent_improved` | BETTER minimal edits with rationales; same-model claim, pending independent judge/human audit |
+| `llm_generated_pending_audit` | `llm_perturbed` | Span exact by diff, but whether the requested error was truly introduced is pending audit |
+| `unlabeled_proxy_only` | `cx_mt` | Raw CX machine translation; no MQM label this iteration |
+
+## v1 dataset (5 docs, 5 topics, en→is)
+
+Location: `data/datasets/wiki-5docs-en2is-v1/` (data is git-ignored; regenerate with the commands above).
+
+| doc_id | topic | source article | src words | tgt words | MT engine |
+|---:|---|---|---:|---:|---|
+| 1288174 | Medicine & Health | Audiology | 633 | 508 | Google |
+| 2096638 | Business & economics | Marginal cost | 679 | 628 | Flores (NLLB) |
+| 2044571 | Geography & environment | Bernardo O'Higgins National Park | 745 | 560 | Flores (NLLB) |
+| 3645134 | History | Timothy Snyder | 920 | 616 | MinT |
+| 2735663 | Literature & writing | Johan Harstad | 933 | 807 | MinT |
+
+Current build (built with `--backend replay` from recorded subagent responses because the `.env` key is expired — see the note above): **162 candidate rows** = 5 `cx_pe` + 5 `cx_mt` + 5 `agent_improved` + 72 deterministic `perturbed` + 45 `llm_perturbed` (pending audit) + 30 `doc_stress`; LLM ops: 10 (`gender_pronoun` skipped on all 5 docs — no gendered pronoun in the selected sentence). Export: `data/exports/wiki-5docs-en2is-v1.zip` (`sha256 e803ef504cd515c82fd239c17470619954f2535a8f8a78c6c98f57187bba32e2`).
+
+See `data/datasets/wiki-5docs-en2is-v1/REPORT.md` for counts, yield per op, LLM backend provenance and reproduction commands, `manifest.json` for hashes/config and `research/07-v1-build-report.md` for the full build report. A browsable `reader.html` is generated with every build.
 
 ## Repo layout
 
 ```
 synth-mqm/
-├─ README.md
-├─ requirements.txt
-├─ research/
-│  ├─ 01-mqm-research.md               # MQM framework, scoring, LLM judges, long-text issues, synthetic data prior art
-│  ├─ 02-wikipedia-parallel-sources.md # Wikipedia CX corpus, WikiMatrix, FLORES, other parallel sources
-│  ├─ 03-pilot-results.md              # pilot on en→is / en→cs / en→de: numbers, perturbation inventory, caveats, next steps
-│  ├─ 04-perturbation-taxonomy.md      # DEMETR/SMAUG/xCOMET/MetricX perturbation types → MQM mapping, status, batch-3 plans
-│  └─ 05-perturbation-methods-and-prompts.md # exact recipes/models/params/prompts from DEMETR, SMAUG, xCOMET, MetricX, MQMQE/CBSQE/DCSQE, InstructScore
+├─ pyproject.toml / uv.lock / .python-version   # uv-managed project (Python 3.12), console script `synth-mqm`
+├─ .env.example                                 # template only (real .env is git-ignored)
+├─ LICENSE                                      # MIT for code; data is CC BY-SA 4.0
 ├─ synth_mqm/
-│  ├─ cx.py           # fetch CX metadata + dumps, rebuild docs, doc stats, selection filters
-│  ├─ perturb.py      # batch 1-2: deterministic perturbations with exact MQM spans (DEMETR/SMAUG/xCOMET/MetricX)
-│  ├─ llm_perturb.py  # batch 3: LLM-perturber op catalogue (15 language-dependent DEMETR/SMAUG ops), prompt, validators
-│  ├─ doc_stress.py   # doc-level stress variants (empty/gibberish/unrelated/duplicate/shuffle/tail-truncate)
-│  ├─ scoring.py      # WMT-style MQM weights + length-normalised doc scores
-│  └─ render.py       # draft "score at the end" rendering
+│  ├─ cli.py           # `synth-mqm` CLI (build-dataset, render, --version)
+│  ├─ pipeline.py      # end-to-end dataset builder, manifest/usage/report/audit sheet
+│  ├─ llm.py           # OpenAI gpt-6-luna backend (Structured Outputs, retries, cache, usage) + ReplayBackend
+│  ├─ topics.py        # Wikipedia categories/description fetch + topic classifier + diverse selection
+│  ├─ improve.py       # BETTER prompt/schema/validator/row builder
+│  ├─ llm_perturb.py   # LLM perturber op catalogue (15 DEMETR/SMAUG ops), prompts, validators, row builder
+│  ├─ perturb.py       # deterministic batch 1-2 perturbations (15 ops) with exact MQM spans
+│  ├─ doc_stress.py    # document-level stress variants (6 ops)
+│  ├─ scoring.py       # WMT-style MQM weights + length-normalised doc scores
+│  ├─ cx.py            # CX corpus download/reconstruct helpers (acquisition)
+│  ├─ reader.py        # HTML reader for dataset folders and legacy pilot folders
+│  └─ render.py        # draft "score at the end" rendering
 ├─ scripts/
-│  ├─ run_pilot.py       # end-to-end pilot: docs + clean PE + raw MT + perturbed candidates + reports
-│  ├─ add_doc_stress.py  # generate doc-level stress variants for the pilot docs
-│  ├─ agent_perturb.py   # prepare/ingest the LLM perturber (batch 3) tasks and validated results
-│  ├─ agent_improve.py   # prepare/ingest the BETTER tier (agent minimal-edit improvement over DEFAULT PE)
-│  └─ make_reader.py     # readable HTML reader: ladder BETTER → DEFAULT → WORSE, edits, tri-view, candidates
-└─ data/           # gitignored: raw dumps, processed docs, pilot outputs, reader.html
+│  ├─ run_pilot.py             # acquire/filter CX docs (stage 1; pilot)
+│  ├─ build_replay_fixture.py  # convert recorded agent outputs -> replay JSONL fixture
+│  ├─ agent_improve.py         # prepare/ingest workflow for subagent-driven BETTER outputs (legacy/fallback)
+│  ├─ agent_perturb.py         # prepare/ingest workflow for subagent-driven LLM perturbation outputs
+│  ├─ add_doc_stress.py        # doc-level stress rows for pilot folders
+│  └─ make_reader.py           # thin wrapper -> synth_mqm.reader
+├─ research/                   # 01-06 research notes + reviews/ (agent reviews) + build report
+├─ tests/                      # pytest suite (validators, llm/cache/cost, topics golden, e2e replay)
+└─ data/                       # git-ignored: raw dumps, pilot artifacts, caches, datasets/
 ```
 
-Per doc quality ladder: **BETTER** (agent-improved PE with claimed MQM edit rationales) → **DEFAULT** (published human post-edited CX translation) → **WORSE** (perturbed copies with exact gold MQM errors). See `research/03-pilot-results.md` §9.
+## Research & reviews
 
-## Quick start
+- `research/01-mqm-research.md` — MQM framework, scoring conventions, LLM judges, long-text issues, synthetic data prior art.
+- `research/02-wikipedia-parallel-sources.md` — Wikipedia CX corpus, WikiMatrix, FLORES, other sources.
+- `research/03-pilot-results.md` — en→is / en→cs / en→de pilot results, perturbation inventory, BETTER/DEFAULT/WORSE ladder.
+- `research/04-perturbation-taxonomy.md` — DEMETR/SMAUG/xCOMET/MetricX types mapped to MQM, implemented vs planned.
+- `research/05-perturbation-methods-and-prompts.md` — exact recipes, models, parameters, validators and verbatim prompts from the source papers + repos.
+- `research/06-production-pipeline-research.md` — gpt-6-luna facts, Structured Outputs practices, topic taxonomy, scope decisions.
+- `research/07-v1-build-report.md` — what was built/run in the v1 iteration, results, issues, reviews.
+- `research/reviews/` — independent agent reviews (research/design, code, dataset) and how findings were addressed.
 
-```powershell
-pip install -r requirements.txt
+## Notes
 
-# en→is: 21 long docs, 350 candidate rows (21 PE + 21 raw MT + 308 perturbed)
-python scripts/run_pilot.py --src en --tgt is
-
-# en→cs: 12 docs spread over the length range (710 docs pass filters)
-python scripts/run_pilot.py --src en --tgt cs --max-docs 12 --min-source-words 800
-
-# batch 3 additions (run after the pilot)
-python scripts/add_doc_stress.py --lp en2is      # doc-level stress variants
-python scripts/agent_perturb.py prepare --lp en2is --doc-ids 1288174,2096638 \
-    --ops negation,antonym,tense,aspect,hypernym,gender_pronoun,preposition_article,pos_shift,mask_infill,interrogative
-#   -> an agent reads data/pilot/en2is/llm_perturb/input/{INSTRUCTIONS.md,tasks.jsonl}
-#      and writes data/pilot/en2is/llm_perturb/output/results.jsonl
-python scripts/agent_perturb.py ingest --lp en2is  # validate edits -> llm_perturbed_candidates.jsonl
-python scripts/make_reader.py --lp en2is           # merges deterministic + LLM + doc-stress candidates
-```
-
-Outputs land in `data/pilot/<src>2<tgt>/`: `pilot_docs.jsonl`, `pilot_candidates.jsonl`, `summary.json`, `report.md`, `preview.md`.
-
-## Pilot snapshot (CX dump 2026-12-11)
-
-| | en→is | en→cs |
-|---|---:|---:|
-| Docs passing filters → in pilot | 21 → 21 | 710 → 12 |
-| Candidate rows | 350 | 199 |
-| — clean human PE / raw MT / perturbed (gold) | 21 / 21 / 308 | 12 / 12 / 175 |
-| Source words median / max | 1,381 / 6,537 | 1,184 / 9,110 |
-| MT engines | Google, Flores (NLLB), MinT | Google |
-
-See `research/03-pilot-results.md` for details (including why en→de currently yields no raw-MT docs).
-
-## Open questions
-
-See the "Open questions" section at the end of `research/01-mqm-research.md` and "Next decisions for scaling" in `research/03-pilot-results.md`.
+- Legacy pilot/non-uv scripts can still be run with `uv run python scripts/<name>.py`; the pilot dataset folders remain under `data/pilot/`.
+- Never commit `.env`, `data/`, or generated corpora (see `.gitignore` and `git check-ignore -v .env data`).
+- Wikipedia / Wikimedia Content Translation text, and derivative perturbations/improvements, are **CC BY-SA 4.0**; keep `LICENSE-DATA.md`, source/target URLs, titles and revision IDs with any redistribution. Code is MIT.

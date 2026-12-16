@@ -176,13 +176,14 @@ def render_reader(lp: str, out_dir: Path) -> Path:
     sel = summary["selected_stats"]
     parts: list[str] = []
     parts.append("<!doctype html><html lang='en'><head><meta charset='utf-8'>")
-    parts.append(f"<title>synth-mqm pilot reader — {lp}</title><style>{CSS}</style></head><body>")
+    parts.append(f"<title>synth-mqm {'dataset' if dataset_mode else 'pilot'} reader — {lp}</title><style>{CSS}</style></head><body>")
     parts.append("<header class='top'>")
-    parts.append(f"<h1>synth-mqm pilot reader — {esc(lp)}</h1>")
+    parts.append(f"<h1>synth-mqm {'dataset' if dataset_mode else 'pilot'} reader — {esc(lp)}</h1>")
+    better_part = f"{kind_counts.get('agent_improved', 0)} BETTER (claimed improvements), " if kind_counts.get("agent_improved") else ""
     parts.append(
         f"<p>Wikipedia Content Translation corpus (snapshot {esc(summary['snapshot'])}) · "
         f"{funnel['docs_in_pilot']} long docs (of {funnel['docs_passing_filters']} passing filters, {funnel['docs_reconstructed']} reconstructed) · "
-        f"{len(rows)} candidate rows — {kind_counts.get('cx_pe', 0)} clean PE, {kind_counts.get('cx_mt', 0)} raw MT (unlabeled), "
+        f"{len(rows)} candidate rows — {kind_counts.get('cx_pe', 0)} clean PE, {kind_counts.get('cx_mt', 0)} raw MT (unlabeled), {better_part}"
         f"{kind_counts.get('perturbed', 0)} deterministic perturbed (gold), {kind_counts.get('llm_perturbed', 0)} LLM-perturbed (pending audit), "
         f"{kind_counts.get('doc_stress', 0)} doc-level stress variants</p>")
     parts.append("<p>Texts are CC BY-SA 4.0 (Wikipedia / Wikimedia Content Translation). Every doc links to its source and target article. "

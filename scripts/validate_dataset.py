@@ -1,0 +1,214 @@
+"""Validate integrity of a generated synth-mqm dataset folder.
+
+Usage: python scripts/validate_dataset.py data/datasets/<name>
+
+Checks:
+- manifest file hashes / counts vs actual files
+- every candidate references a document, topic matches, known kind/label status
+- error span invariants (span_text matches candidate_text slice; weight consistent with category/severity)
+- LLM-perturbed rows: single error, span check, provenance present, every accepted row has a logged call
+- BETTER rows: validation flags true; applying edits to default_text reproduces candidate_text
+- usage summary consistency (accepted counts match rows; skips logged)
+- no API key (if present in env) leaked into dataset outputs
+Returns exit code 0 when everything passes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+from collections import Counter
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from synth_mqm.scoring import error_weight  # noqa: E402
+
+KNOWN_KINDS = {"cx_pe", "cx_mt", "agent_improved", "perturbed", "llm_perturbed", "doc_stress"}
+KNOWN_STATUS = {"gold_by_construction", "clean_seed_assumed", "agent_claimed_improvement",
+                "llm_generated_pending_audit", "unlabeled_proxy_only"}
+
+
+def validate(dataset_dir: Path) -> list[str]:
+    errors: list[str] = []
+    manifest = json.loads((dataset_dir / "manifest.json").read_text(encoding="utf-8"))
+    docs = [json.loads(line) for line in (dataset_dir / "documents.jsonl").open(encoding="utf-8")]
+    rows = [json.loads(line) for line in (dataset_dir / "candidates.jsonl").open(encoding="utf-8")]
+    usage = json.loads((dataset_dir / "usage.json").read_text(encoding="utf-8"))
+
+    doc_by_id = {d["doc_id"]: d for d in docs}
+    if len(doc_by_id) != len(docs):
+        errors.append("duplicate doc_id in documents.jsonl")
+
+    # manifest file hashes
+    for fname in ("documents.jsonl", "candidates.jsonl"):
+        p = dataset_dir / fname
+        h = hashlib.sha256(p.read_bytes()).hexdigest()
+        info = (manifest.get("files") or {}).get(fname) or {}
+        if info.get("sha256") != h:
+            errors.append(f"manifest sha256 mismatch for {fname}")
+        if info.get("rows") != sum(1 for _ in p.open(encoding="utf-8")):
+            errors.append(f"manifest rows mismatch for {fname}")
+    if manifest.get("counts", {}).get("total_candidates") != len(rows):
+        errors.append("manifest total_candidates != len(candidates)")
+    if manifest.get("counts", {}).get("by_kind") != dict(Counter(r.get("candidate_kind") for r in rows)):
+        errors.append("manifest by_kind counts mismatch")
+    if manifest.get("counts", {}).get("by_label_status") != dict(Counter((r.get("annotations") or {}).get("label_status") for r in rows)):
+        errors.append("manifest by_label_status counts mismatch")
+    if manifest.get("counts", {}).get("by_topic") != dict(Counter(r.get("topic") for r in rows)):
+        errors.append("manifest by_topic counts mismatch")
+
+    for i, r in enumerate(rows):
+        rid = r.get("record_id", f"row[{i}]")
+        doc = doc_by_id.get(r.get("doc_id"))
+        if doc is None:
+            errors.append(f"{rid}: unknown doc_id {r.get('doc_id')!r}")
+            continue
+        if r.get("topic") != doc.get("topic"):
+            errors.append(f"{rid}: topic mismatch ({r.get('topic')!r} vs doc {doc.get('topic')!r})")
+        kind = r.get("candidate_kind")
+        if kind not in KNOWN_KINDS:
+            errors.append(f"{rid}: unknown candidate_kind {kind!r}")
+        ann = r.get("annotations")
+        if not isinstance(ann, dict):
+            errors.append(f"{rid}: missing annotations")
+            continue
+        status = ann.get("label_status")
+        if status not in KNOWN_STATUS:
+            errors.append(f"{rid}: unknown label_status {status!r}")
+        errs = ann.get("errors")
+        if not isinstance(errs, list):
+            errors.append(f"{rid}: annotations.errors is not a list")
+            continue
+
+        expected_status = {
+            "cx_pe": "clean_seed_assumed", "cx_mt": "unlabeled_proxy_only", "agent_improved": "agent_claimed_improvement",
+            "perturbed": "gold_by_construction", "llm_perturbed": "llm_generated_pending_audit", "doc_stress": "gold_by_construction",
+        }.get(kind)
+        if expected_status and status != expected_status:
+            errors.append(f"{rid}: status {status!r} != expected {expected_status!r}")
+
+        text = r.get("candidate_text")
+        if not isinstance(text, str):
+            errors.append(f"{rid}: candidate_text missing")
+            continue
+
+        if kind in ("perturbed", "llm_perturbed", "doc_stress"):
+            if len(errs) != 1:
+                errors.append(f"{rid}: expected exactly 1 error, got {len(errs)}")
+                continue
+            e = errs[0]
+            w = error_weight(e.get("category", ""), e.get("subcategory", ""), e.get("severity", ""))
+            if abs(float(e.get("weight", -1)) - float(w)) > 1e-9:
+                errors.append(f"{rid}: error weight {e.get('weight')} != computed {w}")
+            if e.get("type") != f"{e.get('category')}/{e.get('subcategory')}":
+                errors.append(f"{rid}: error type mismatch")
+            s, en = e.get("span_start"), e.get("span_end")
+            if not (isinstance(s, int) and isinstance(en, int) and 0 <= s <= en <= len(text)):
+                errors.append(f"{rid}: bad span offsets {s}:{en} for len {len(text)}")
+            else:
+                if text[s:en] != (e.get("span_text") or ""):
+                    errors.append(f"{rid}: span text mismatch at {s}:{en}")
+            if kind == "llm_perturbed":
+                llm = ann.get("llm") or {}
+                prov = llm.get("provenance") or {}
+                if not prov.get("provider") or not prov.get("request_id"):
+                    errors.append(f"{rid}: LLM provenance missing")
+                if e.get("perturbation") != r.get("perturbation"):
+                    errors.append(f"{rid}: perturbation mismatch")
+                orig_sent = llm.get("edited_sentence")
+                if not orig_sent:
+                    errors.append(f"{rid}: edited_sentence missing")
+            sc = ann.get("scores") or {}
+            if abs(float(sc.get("penalty_total", -1)) - float(w)) > 1e-6:
+                errors.append(f"{rid}: scores.penalty_total mismatch")
+            if e.get("doc_level") and (s != 0 or en != 0):
+                errors.append(f"{rid}: doc_level error should have empty span at 0")
+        elif kind == "agent_improved":
+            v = r.get("validation") or {}
+            if not v.get("reconstructs_improved_text"):
+                errors.append(f"{rid}: BETTER validation.reconstructs_improved_text is not true")
+            if v.get("problems"):
+                errors.append(f"{rid}: BETTER validation has problems: {v.get('problems')}")
+            work = r.get("default_text", "")
+            for e in r.get("edits") or []:
+                if work.count(e["original"]) != 1:
+                    errors.append(f"{rid}: edit original not unique during replay")
+                    break
+                work = work.replace(e["original"], e["improved"], 1)
+            else:
+                if work != text:
+                    errors.append(f"{rid}: applying BETTER edits does not reproduce candidate_text")
+            if not (r.get("provenance") or {}).get("request_id"):
+                errors.append(f"{rid}: BETTER provenance missing request_id")
+        elif kind in ("cx_pe", "cx_mt"):
+            if errs:
+                errors.append(f"{rid}: {kind} must have no error list entries")
+
+    # usage consistency with rows
+    by_kind = Counter(r.get("candidate_kind") for r in rows)
+    summ = usage.get("summary", {})
+    if summ.get("accepted") != sum(1 for c in usage.get("calls", []) if c.get("status") == "accepted"):
+        errors.append("usage summary accepted != accepted calls")
+    calls = usage.get("calls", [])
+    acc_improve = sum(1 for c in calls if c.get("kind") == "improve" and c.get("status") == "accepted")
+    acc_pert = sum(1 for c in calls if c.get("kind") == "llm_perturb" and c.get("status") == "accepted")
+    if acc_improve != by_kind.get("agent_improved", 0):
+        errors.append(f"usage accepted improve {acc_improve} != agent_improved rows {by_kind.get('agent_improved', 0)}")
+    if acc_pert != by_kind.get("llm_perturbed", 0):
+        errors.append(f"usage accepted llm_perturb {acc_pert} != llm_perturbed rows {by_kind.get('llm_perturbed', 0)}")
+    llm_logged = manifest.get("llm") or {}
+    if llm_logged.get("requests") != summ.get("requests"):
+        errors.append("manifest llm.requests != usage summary requests")
+    if llm_logged.get("cost_usd") != summ.get("cost_usd"):
+        errors.append("manifest llm.cost_usd != usage summary cost_usd")
+    if llm_logged.get("backend") != manifest.get("config", {}).get("backend"):
+        errors.append("manifest llm.backend != config.backend")
+
+    # required files
+    for fname in ("manifest.json", "documents.jsonl", "candidates.jsonl", "usage.json", "failures.jsonl",
+                  "audit_sheet.csv", "REPORT.md", "LICENSE-DATA.md", "reader.html"):
+        if not (dataset_dir / fname).exists():
+            errors.append(f"missing output file: {fname}")
+
+    # secret leak check (only if a key is present in the environment)
+    key = os.environ.get("OPENAI_API_KEY")
+    if key and len(key) >= 12:
+        key_bytes = key.encode("utf-8")
+        for p in dataset_dir.rglob("*"):
+            if p.is_file() and p.suffix in (".json", ".jsonl", ".md", ".csv", ".html", ".txt"):
+                try:
+                    if key_bytes in p.read_bytes():
+                        errors.append(f"API key value found in output file {p.name}")
+                except Exception:
+                    pass
+    return errors
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("dataset_dir")
+    args = ap.parse_args()
+    d = Path(args.dataset_dir)
+    if not (d / "manifest.json").exists():
+        print(f"error: not a dataset folder: {d}", file=sys.stderr)
+        return 2
+    errs = validate(d)
+    if errs:
+        print(f"FAILED ({len(errs)} issues):")
+        for e in errs[:50]:
+            print("  -", e)
+        return 1
+    rows = sum(1 for _ in (d / "candidates.jsonl").open(encoding="utf-8"))
+    docs = sum(1 for _ in (d / "documents.jsonl").open(encoding="utf-8"))
+    print(f"OK: {d} — {docs} documents, {rows} candidates; all integrity checks passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

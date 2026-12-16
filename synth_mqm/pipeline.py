@@ -804,8 +804,22 @@ def _reproduce_args(args: argparse.Namespace, lp: str, docs_path: Path, *, repla
         parts.append(f'--doc-ids {args.doc_ids}')
     if args.docs_jsonl:
         parts.append(f'--docs-jsonl "{args.docs_jsonl}"')
+    if getattr(args, "llm_ops", None):
+        parts.append(f'--llm-ops "{args.llm_ops}"')
+    if getattr(args, "no_llm", False):
+        parts.append("--no-llm")
     if replay:
-        parts.append("--backend replay --replay-file <fixture.jsonl>")
+        if getattr(args, "replay_file", None):
+            parts.append(
+                f'--backend replay --replay-file "{args.replay_file}" '
+                f"--replay-provider {getattr(args, 'replay_provider', 'replay')} "
+                f"--replay-model {getattr(args, 'replay_model', 'replay')}"
+            )
+        else:
+            parts.append("--backend replay --replay-file <fixture.jsonl>")
     else:
-        parts.append(f"--backend openai --model {resolve_model_name(args.model or DEFAULT_MODEL)}")
+        parts.append(
+            f"--backend openai --model {resolve_model_name(args.model or DEFAULT_MODEL)} "
+            f"--reasoning-effort {getattr(args, 'reasoning_effort', 'low')}"
+        )
     return " ".join(parts)
