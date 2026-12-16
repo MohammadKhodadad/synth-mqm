@@ -1,6 +1,7 @@
 # Perturbation taxonomy — what the literature adds, and what we have implemented
 
 Research notes for the perturbation catalogue of synth-mqm. Checked 2026-12-16.
+**Companion deep-dive:** `05-perturbation-methods-and-prompts.md` documents the exact algorithms, models, decoding parameters, validators and verbatim prompts from each original paper + official code repo (DEMETR, SMAUG, xCOMET, MetricX-24, MQMQE/CBSQE/DCSQE, InstructScore).
 Sources: DEMETR (Karpinska et al., EMNLP 2022), SMAUG (Alves et al., WMT 2022), xCOMET (Guerreiro et al., TACL 2024), MetricX-24 (Juraska et al., WMT 2024), plus synthetic-QE generation families (MQMQE, DCSQE, InstructScore) for generation methods.
 
 **Status summary:** 15 deterministic, language-agnostic ops are implemented in `synth_mqm/perturb.py` (9 from the first pilot batch + 6 added in batch 2). They cover typography/spelling, punctuation, lexical/entity/number corruption, repetition/duplication, omission/truncation, untranslated fragments and unrelated insertions. The remaining DEMETR/SMAUG phenomena are grammar/morphology/lexical-semantics edits (negation, antonym, hypernym, gender pronoun, tense/aspect, case, preposition/article, part-of-speech shift, clause/subject omission, mask in-fill) that need language-aware models or an LLM "perturber" — planned as batch 3.
