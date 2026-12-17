@@ -97,6 +97,32 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("render", help="Render reader.html for a dataset folder or pilot folder")
     r.add_argument("path", help="dataset folder (documents.jsonl + candidates.jsonl + manifest.json) or pilot folder")
     r.add_argument("--lp", default=None, help="language pair label (optional)")
+
+    a = sub.add_parser(
+        "build-anchored",
+        help="Anchor-based multi-language build from a config (English anchor + target languages; acquires Wikimedia CX docs if missing)",
+    )
+    a.add_argument("--config", required=True, help="anchored pipeline config JSON (see configs/anchored-en.json)")
+    a.add_argument("--out-dir", default=None, help="explicit output folder (overrides config/name default)")
+    a.add_argument("--data-dir", default=None, help="data directory (default: <repo>/data)")
+    a.add_argument("--backend", choices=["openai", "openai-batch", "replay"], default=None, help="override config llm.backend")
+    a.add_argument("--model", default=None, help="override config llm.model")
+    a.add_argument("--reasoning-effort", default=None, choices=["none", "low", "medium", "high", "xhigh", "max"], help="override config llm.reasoning_effort")
+    a.add_argument("--replay-file", default=None, help="replay fixture JSONL (with --backend replay)")
+    a.add_argument("--replay-provider", default=None)
+    a.add_argument("--replay-model", default=None)
+    a.add_argument("--no-llm", action="store_true", help="skip BETTER and LLM-perturbed tiers (deterministic + anchor rows only)")
+    a.add_argument("--llm-ops", default=None, help="override config llm_ops: 'all', 'none', or comma list")
+    a.add_argument("--seed", type=int, default=None, help="override config seed")
+    a.add_argument("--num-anchors", type=int, default=None, help="override config anchors.count")
+    a.add_argument("--titles", default=None, help="comma-separated explicit anchor source titles (sets anchors.mode=titles)")
+    a.add_argument("--fetch-missing", action="store_true", help="download missing language docs from Wikimedia CX instead of failing")
+    a.add_argument("--improve-max-output-tokens", type=_pos_int("--improve-max-output-tokens"), default=None)
+    a.add_argument("--perturb-max-output-tokens", type=_pos_int("--perturb-max-output-tokens"), default=None)
+    a.add_argument("--max-semantic-retries", type=_nonneg_int("--max-semantic-retries"), default=None)
+    a.add_argument("--batch-poll-interval", type=_pos_float("--batch-poll-interval"), default=None)
+    a.add_argument("--batch-timeout", type=_pos_float("--batch-timeout"), default=None)
+    a.add_argument("--batch-resume", default=None, help="comma-separated Batch API job id(s) to resume")
     return ap
 
 
@@ -112,6 +138,25 @@ def main(argv: list[str] | None = None) -> int:
             args.name = f"wiki-{args.num_docs}docs-{args.lp}-v1"
         try:
             build_dataset(args)
+        except SystemExit:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    if args.command == "build-anchored":
+        from .anchored import build_anchored_dataset
+
+        overrides = {k: getattr(args, k) for k in (
+            "out_dir", "data_dir", "backend", "model", "reasoning_effort", "replay_file", "replay_provider",
+            "replay_model", "llm_ops", "seed", "num_anchors", "titles", "improve_max_output_tokens",
+            "perturb_max_output_tokens", "max_semantic_retries", "batch_poll_interval", "batch_timeout",
+            "batch_resume",
+        )}
+        overrides["no_llm"] = bool(args.no_llm)
+        overrides["fetch_missing"] = bool(args.fetch_missing)
+        try:
+            build_anchored_dataset(args.config, overrides=overrides)
         except SystemExit:
             raise
         except Exception as exc:  # noqa: BLE001

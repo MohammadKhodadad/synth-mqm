@@ -181,14 +181,30 @@ def render_reader(lp: str, out_dir: Path) -> Path:
     parts.append(f"<title>synth-mqm {'dataset' if dataset_mode else 'pilot'} reader — {lp}</title><style>{CSS}</style></head><body>")
     parts.append("<header class='top'>")
     parts.append(f"<h1>synth-mqm {'dataset' if dataset_mode else 'pilot'} reader — {esc(lp)}</h1>")
-    better_part = f"{kind_counts.get('agent_improved', 0)} BETTER (claimed improvements), " if kind_counts.get("agent_improved") else ""
     pilot_n = funnel.get("docs_in_pilot", len(docs))
+    anchored = summary.get("dataset_type") == "anchored"
+    kind_labels = [
+        ("anchor_clean", "English anchor (clean reference)"),
+        ("anchor_perturbed", "English anchor perturbed (gold)"),
+        ("anchor_doc_stress", "English anchor doc-level stress"),
+        ("cx_pe", "clean PE"),
+        ("cx_mt", "raw MT (unlabeled)"),
+        ("agent_improved", "BETTER (claimed improvements)"),
+        ("perturbed", "deterministic/anchored perturbed (gold)"),
+        ("llm_perturbed", "LLM-perturbed (pending audit)"),
+        ("doc_stress", "doc-level stress variants"),
+    ]
+    kind_bits = [f"{kind_counts[k]} {label}" for k, label in kind_labels if kind_counts.get(k)]
     parts.append(
         f"<p>Wikipedia Content Translation corpus (snapshot {esc(summary.get('snapshot'))}) · "
         f"{len(docs)} selected docs (pilot pool {pilot_n} docs; {funnel['docs_passing_filters']} passing filters, {funnel['docs_reconstructed']} reconstructed) · "
-        f"{len(rows)} candidate rows — {kind_counts.get('cx_pe', 0)} clean PE, {kind_counts.get('cx_mt', 0)} raw MT (unlabeled), {better_part}"
-        f"{kind_counts.get('perturbed', 0)} deterministic perturbed (gold), {kind_counts.get('llm_perturbed', 0)} LLM-perturbed (pending audit), "
-        f"{kind_counts.get('doc_stress', 0)} doc-level stress variants</p>")
+        f"{len(rows)} candidate rows — " + ", ".join(kind_bits) + "</p>")
+    if anchored:
+        parts.append(
+            f"<p><b>ANCHORED dataset</b> — anchor language: <b>{esc(summary.get('anchor_lang'))}</b> · target languages: "
+            f"<b>{esc(', '.join(summary.get('languages') or []))}</b> · {len(summary.get('anchors') or [])} anchors · "
+            "English anchor has clean + perturbed English rows and <b>no BETTER (improvement) tier</b>; target languages have "
+            "BETTER improvements against the English anchor + anchored/local perturbations.</p>")
     if dataset_mode:
         backend = llm_meta.get("backend")
         provider = llm_meta.get("provider")
@@ -225,6 +241,8 @@ def render_reader(lp: str, out_dir: Path) -> Path:
 
     parts.append("<div class='stats'>")
     parts.append(st_card(str(len(docs)), "docs in dataset"))
+    if anchored:
+        parts.append(st_card(str(len(summary.get("anchors") or [])), "anchors"))
     parts.append(st_card(str(funnel.get("docs_in_pilot", len(docs))), "docs in pilot pool"))
     parts.append(st_card(str(len(rows)), "candidate rows"))
     parts.append(st_card(str(kind_counts.get("perturbed", 0)), "gold deterministic perturbed"))
@@ -256,12 +274,12 @@ def render_reader(lp: str, out_dir: Path) -> Path:
         s = d["stats"]
         did = d["doc_id"]
         doc_rows = by_doc.get(did, [])
-        det_rows = {r["perturbation"]: r for r in doc_rows if r.get("candidate_kind") == "perturbed"}
+        det_rows = {r["perturbation"]: r for r in doc_rows if r.get("candidate_kind") in ("perturbed", "anchor_perturbed")}
         llm_rows = {
             (r.get("op") or str(r.get("perturbation", "")).removeprefix("llm_")): r
             for r in doc_rows if r.get("candidate_kind") == "llm_perturbed"
         }
-        stress_rows = {r["perturbation"]: r for r in doc_rows if r.get("candidate_kind") == "doc_stress"}
+        stress_rows = {r["perturbation"]: r for r in doc_rows if r.get("candidate_kind") in ("doc_stress", "anchor_doc_stress")}
         open_attr = " open" if i == 0 else ""
         parts.append(f"<details class='doc' id='doc-{esc(did)}'{open_attr}>")
         parts.append("<summary><span class='arrow'>▶</span>")
@@ -276,6 +294,9 @@ def render_reader(lp: str, out_dir: Path) -> Path:
         links.append(f"<span class='muted'>doc_id {esc(did)} · published {esc(meta.get('publishedDate') or '?')}</span>")
         parts.append("<div class='links'>" + "".join(links) + "</div>")
         badges = []
+        if d.get("anchor_id"):
+            badges.append(f"<span class='badge' style='background:#eef2ff;border-color:#c7d2fe;color:#3730a3'>anchor: {esc(d.get('anchor_id'))}</span>")
+            badges.append(f"<span class='badge' style='background:#eef2ff;border-color:#c7d2fe;color:#3730a3'>lang: {esc(d.get('lang'))}{' (anchor lang)' if d.get('is_anchor') else ''}</span>")
         if d.get("topic"):
             badges.append(f"<span class='badge' style='background:#eef2ff;border-color:#c7d2fe;color:#3730a3'>topic: {esc(d['topic'])}</span>")
         badges += [

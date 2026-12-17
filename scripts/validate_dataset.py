@@ -34,9 +34,10 @@ from synth_mqm.scoring import error_weight  # noqa: E402
 # Load .env (if present) so the secret-leak scan below can actually see OPENAI_API_KEY.
 load_env(REPO_ROOT)
 
-KNOWN_KINDS = {"cx_pe", "cx_mt", "agent_improved", "perturbed", "llm_perturbed", "doc_stress"}
+KNOWN_KINDS = {"cx_pe", "cx_mt", "agent_improved", "perturbed", "llm_perturbed", "doc_stress",
+               "anchor_clean", "anchor_perturbed", "anchor_doc_stress"}
 KNOWN_STATUS = {"gold_by_construction", "clean_seed_assumed", "agent_claimed_improvement",
-                "llm_generated_pending_audit", "unlabeled_proxy_only"}
+                "llm_generated_pending_audit", "unlabeled_proxy_only", "anchor_reference"}
 
 
 def validate(dataset_dir: Path) -> list[str]:
@@ -77,8 +78,12 @@ def validate(dataset_dir: Path) -> list[str]:
     if manifest.get("counts", {}).get("by_topic") != dict(Counter(r.get("topic") for r in rows)):
         errors.append("manifest by_topic counts mismatch")
 
+    seen_record_ids: set[str] = set()
     for i, r in enumerate(rows):
         rid = r.get("record_id", f"row[{i}]")
+        if rid in seen_record_ids:
+            errors.append(f"duplicate record_id: {rid!r}")
+        seen_record_ids.add(str(rid))
         doc = doc_by_id.get(r.get("doc_id"))
         if doc is None:
             errors.append(f"{rid}: unknown doc_id {r.get('doc_id')!r}")
@@ -103,6 +108,7 @@ def validate(dataset_dir: Path) -> list[str]:
         expected_status = {
             "cx_pe": "clean_seed_assumed", "cx_mt": "unlabeled_proxy_only", "agent_improved": "agent_claimed_improvement",
             "perturbed": "gold_by_construction", "llm_perturbed": "llm_generated_pending_audit", "doc_stress": "gold_by_construction",
+            "anchor_clean": "anchor_reference", "anchor_perturbed": "gold_by_construction", "anchor_doc_stress": "gold_by_construction",
         }.get(kind)
         if expected_status and status != expected_status:
             errors.append(f"{rid}: status {status!r} != expected {expected_status!r}")
@@ -115,7 +121,7 @@ def validate(dataset_dir: Path) -> list[str]:
             if key in r and _bad_url(r.get(key)):
                 errors.append(f"{rid}: malformed {key} {r.get(key)!r}")
 
-        if kind in ("perturbed", "llm_perturbed", "doc_stress"):
+        if kind in ("perturbed", "llm_perturbed", "doc_stress", "anchor_perturbed", "anchor_doc_stress"):
             if len(errs) != 1:
                 errors.append(f"{rid}: expected exactly 1 error, got {len(errs)}")
                 continue
@@ -181,7 +187,7 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append(f"{rid}: applying BETTER edits does not reproduce candidate_text")
             if not (r.get("provenance") or {}).get("request_id"):
                 errors.append(f"{rid}: BETTER provenance missing request_id")
-        elif kind in ("cx_pe", "cx_mt"):
+        elif kind in ("cx_pe", "cx_mt", "anchor_clean"):
             if errs:
                 errors.append(f"{rid}: {kind} must have no error list entries")
 
@@ -262,6 +268,57 @@ def validate(dataset_dir: Path) -> list[str]:
         if summ.get("batch_requests") != sum(1 for c in calls if c.get("batch")):
             errors.append("usage summary batch_requests != calls with batch=true")
 
+    # anchored-dataset specific checks
+    if manifest.get("dataset_type") == "anchored":
+        anchor_lang = manifest.get("anchor_lang")
+        languages = manifest.get("languages") or []
+        anchors_meta = manifest.get("anchors") or []
+        anchor_by_id = {a.get("anchor_id"): a for a in anchors_meta}
+        if not anchor_lang or not languages or not anchors_meta:
+            errors.append("anchored manifest missing anchor_lang/languages/anchors")
+        if not (dataset_dir / "anchors.jsonl").exists():
+            errors.append("missing output file: anchors.jsonl")
+        if not (dataset_dir / "plans.jsonl").exists():
+            errors.append("missing output file: plans.jsonl")
+        plans_by_id: dict[str, dict[str, Any]] = {}
+        if (dataset_dir / "plans.jsonl").exists():
+            for line in (dataset_dir / "plans.jsonl").open(encoding="utf-8"):
+                if line.strip():
+                    p = json.loads(line)
+                    if p.get("plan_id"):
+                        plans_by_id[str(p["plan_id"])] = p
+        for r in rows:
+            rid = r.get("record_id")
+            aid = r.get("anchor_id")
+            lang = r.get("lang")
+            if aid not in anchor_by_id:
+                errors.append(f"{rid}: unknown anchor_id {aid!r}")
+                continue
+            if lang not in [anchor_lang, *languages]:
+                errors.append(f"{rid}: unknown lang {lang!r}")
+            if r.get("topic") != anchor_by_id[aid].get("topic"):
+                errors.append(f"{rid}: topic {r.get('topic')!r} != anchor topic {anchor_by_id[aid].get('topic')!r}")
+            kind = r.get("candidate_kind")
+            if kind in ("anchor_clean", "anchor_perturbed", "anchor_doc_stress") and lang != anchor_lang:
+                errors.append(f"{rid}: {kind} row must be in anchor language {anchor_lang!r}, got {lang!r}")
+            if kind in ("cx_pe", "cx_mt", "agent_improved", "llm_perturbed", "doc_stress") and lang == anchor_lang:
+                errors.append(f"{rid}: {kind} row must not exist for the anchor language (no improvement/translation tiers for {anchor_lang!r})")
+            if kind == "agent_improved" and lang == anchor_lang:
+                errors.append(f"{rid}: improvement rows are forbidden for the anchor language")
+            pid = r.get("plan_id")
+            if pid:
+                plan = plans_by_id.get(str(pid))
+                if plan is None:
+                    errors.append(f"{rid}: plan_id {pid!r} not found in plans.jsonl")
+                elif plan.get("anchor_id") != aid:
+                    errors.append(f"{rid}: plan {pid!r} belongs to anchor {plan.get('anchor_id')!r}, not {aid!r}")
+                elif kind in ("perturbed", "anchor_perturbed") and plan.get("op") != r.get("perturbation"):
+                    errors.append(f"{rid}: perturbed op {r.get('perturbation')!r} != plan op {plan.get('op')!r}")
+            if kind in ("perturbed", "anchor_perturbed") and r.get("anchor_scope") == "anchored" and not pid:
+                errors.append(f"{rid}: anchor_scope=anchored without plan_id")
+            if kind in ("agent_improved", "llm_perturbed") and lang == anchor_lang:
+                errors.append(f"{rid}: LLM tier rows are forbidden for the anchor language")
+        # batch provenance etc. handled generically below; manifest llm checks use rows above ids
     # required files
     for fname in ("manifest.json", "documents.jsonl", "candidates.jsonl", "usage.json", "failures.jsonl",
                   "audit_sheet.csv", "REPORT.md", "LICENSE-DATA.md", "reader.html"):

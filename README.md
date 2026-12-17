@@ -62,6 +62,26 @@ synth-mqm render <dataset-or-pilot-folder>
 
 **Batch API (`--backend openai-batch`):** each LLM stage (BETTER, then LLM perturbations) submits its uncached requests as a Batch job (a JSONL file of Chat Completions requests with `custom_id` = request id; cache hits are not resubmitted). Jobs are polled until completion and output/error files are parsed with the same cache, refusal/truncation/content-filter handling, validator-feedback retry rounds (failed items go to a follow-up batch), per-request 400 parameter-style fallbacks and transient retries/backoff as the sync path. Per-request errors (error-file entries, non-retryable 400s, exhausted transient retries, missing outputs, non-completed jobs) become logged **rejected** outcomes with their usage/batch provenance instead of aborting the whole build; only batch-level auth/model/timeout failures abort. Batch ids, request ids, statuses and input/output/error artifacts are journaled under `data/cache/llm_batch/` **before and while polling** (`batch_journal.jsonl`), so a timed-out or killed job can be resumed by id (`--batch-resume batch_…`) without resubmitting. Costs are computed at the 50%-discounted batch rates (`gpt-6-luna`: $0.05 in / $0.25 out / $1M, cached input $0.005; cache writes 1.25× input) and batch provenance (ids, request counts, `batch: true`/`batch_id` per call including rejected ones) is recorded in `manifest.json`/`usage.json`/`REPORT.md`. Limits: ≤ 50,000 requests and ≤ 200 MB per batch file (guarded).
 
+**Anchored multi-language build (`synth-mqm build-anchored --config configs/anchored-en.json`)**
+
+One *anchor* = one English Wikipedia source article. Anchors are built with respect to the English source:
+
+- **English anchor language:** `anchor_clean` (clean source article, `anchor_reference`), `anchor_perturbed` (deterministic MQM perturbations of the English text), `anchor_doc_stress` (English doc-level stress). **There is no BETTER/improvement tier for English** (`llm.improve_anchor_lang=true` is rejected by config validation; no `agent_improved`/`llm_perturbed` row can exist for the anchor language).
+- **Each target language** (e.g. `cs`, `de`) with a CX document of the same source article: `cx_pe` (DEFAULT human post-edit), `cx_mt` (raw MT if present), `agent_improved` (BETTER LLM improvement against the English source), `perturbed` (deterministic perturbations: **anchored plan** rows share a `plan_id` derived from the English anchor — source sentence + literal anchor token such as a number/proper noun, or the same untranslated English fragment — mirrored into every target language at the aligned sentence/token; `anchor_scope: "anchored"`; otherwise language-local fallback `anchor_scope: "language_local"`), `llm_perturbed` (LLM language-dependent perturbations, pending audit), `doc_stress`.
+- **Acquisition:** `build-anchored` indexes the configured languages' documents (processed/pilot docs when present) and, if a language is missing and `acquisition.fetch_missing` / `--fetch-missing` is allowed, downloads the `cxpublishedtranslations` metadata + CX dump from Wikimedia and reconstructs the documents first (same cached `data/raw/cx/<lp>/` + `data/processed/` layout as `run_pilot.py`).
+- **Config:** `configs/anchored-en.json` (anchors: mode `titles`/`topics`/`auto`, count, topics/titles, topic overrides, minimum language/word/section thresholds; perturbation: deterministic/anchored/LLM/doc-stress ops; llm: backend/model/reasoning effort/improve flags; acquisition). CLI overrides: `--backend`, `--replay-file`, `--no-llm`, `--llm-ops`, `--seed`, `--num-anchors`, `--titles`, `--fetch-missing`, `--out-dir`, `--data-dir`, `--batch-resume`, ….
+- **Outputs:** `anchors.jsonl`, `plans.jsonl` (shared anchor plans with per-language status), `documents.jsonl` (English anchor docs + target-language docs), `candidates.jsonl` (rows carry `anchor_id`, `anchor_lang`, `lang`, `topic`, `plan_id`, `anchor_scope`), `manifest.json` (`dataset_type: "anchored"`, anchors, plans, counts by kind/status/topic/lang/anchor, files hashes, LLM usage), `usage.json`, `failures.jsonl`, `audit_sheet.csv`, `REPORT.md`, `LICENSE-DATA.md`, `reader.html` (anchored mode header/badges/cards). Validated by `scripts/validate_dataset.py` (anchored checks: anchor/lang consistency, no improvement/LLM rows for the anchor language, plan references, `anchors.jsonl`/`plans.jsonl` presence, plus the generic span/usage/prompt-version/batch checks).
+
+```powershell
+# anchored build from config; demo uses cs+de (the target languages with overlapping CX docs in the local dump)
+uv run synth-mqm build-anchored --config configs\anchored-en.json                 # live luna via Batch API (config default)
+uv run synth-mqm build-anchored --config configs\anchored-en.json --backend openai  # live luna synchronous
+uv run synth-mqm build-anchored --config configs\anchored-en.json --no-llm          # deterministic + anchor rows only
+uv run synth-mqm build-anchored --config configs\my-anchors.json --fetch-missing --titles "Article A,Article B" --num-anchors 2
+uv run python scripts\validate_dataset.py data\datasets\anchored-en-cs-de-v1
+uv run python scripts\export_dataset.py data\datasets\anchored-en-cs-de-v1
+```
+
 ## What the pipeline does
 
 1. **Select topic-diverse documents** (`synth_mqm/topics.py`): fetch English Wikipedia categories + short description per article via the MediaWiki API (cached, retry/backoff on 429/5xx), classify with documented keyword rules into coarse topics (Medicine & Health, Business & economics, Geography & environment, History, Literature & writing, Film & media, Science & technology, Biography, Other), and pick one document per requested topic (deterministic ranking: primary-topic match → shortest source length → doc_id). `--doc-ids` bypasses selection; `--topics auto` picks distinct primary topics. Raw categories, scores and classification are stored per document and every row carries `topic`.
@@ -109,6 +129,7 @@ synth-mqm/
 │  ├─ cli.py           # `synth-mqm` CLI (build-dataset, render, --version)
 │  ├─ pipeline.py      # end-to-end dataset builder, manifest/usage/report/audit sheet
 │  ├─ llm.py           # OpenAI gpt-6-luna backends (sync Chat Completions + Batch API, Structured Outputs, retries, cache, usage) + ReplayBackend
+│  ├─ anchored.py      # anchor-based multi-language build (English anchor: perturbed English, no improve; targets: improve + anchored/local perturbations; config-driven + Wikimedia acquisition)
 │  ├─ topics.py        # Wikipedia categories/description fetch + topic classifier + diverse selection
 │  ├─ improve.py       # BETTER prompt/schema/validator/row builder
 │  ├─ llm_perturb.py   # LLM perturber op catalogue (15 DEMETR/SMAUG ops), prompts, validators, row builder
@@ -118,6 +139,7 @@ synth-mqm/
 │  ├─ cx.py            # CX corpus download/reconstruct helpers (acquisition)
 │  ├─ reader.py        # HTML reader for dataset folders and legacy pilot folders
 │  └─ render.py        # draft "score at the end" rendering
+├─ configs/                                      # pipeline configs (e.g. anchored-en.json: anchors, languages, ops, llm backend)
 ├─ scripts/
 │  ├─ run_pilot.py             # acquire/filter CX docs (stage 1; pilot)
 │  ├─ build_replay_fixture.py  # convert recorded agent outputs -> replay JSONL fixture

@@ -1,0 +1,70 @@
+{
+  "name": "anchored-en-cs-de-v1",
+  "anchor_lang": "en",
+  "languages": ["cs", "de"],
+  "seed": 13,
+  "acquisition": {
+    "source": "wikipedia_cx",
+    "snapshot": "20261211",
+    "use_pilot_docs": true,
+    "use_processed_docs": true,
+    "fetch_missing": false
+  },
+  "anchors": {
+    "mode": "titles",
+    "count": 3,
+    "titles": [
+      "Covaxin",
+      "1983 Soviet nuclear false alarm incident",
+      "Minin and Pozharsky Square"
+    ],
+    "topic_overrides": {
+      "Covaxin": "Medicine & Health",
+      "1983 Soviet nuclear false alarm incident": "History",
+      "Minin and Pozharsky Square": "Geography & environment"
+    },
+    "min_target_languages": 2,
+    "min_source_words": 200,
+    "min_target_words": 150,
+    "min_target_sections": 3,
+    "max_metadata_lookups": 10
+  },
+  "perturbation": {
+    "deterministic_ops": "all",
+    "anchored_ops": [
+      "num_swap",
+      "ne_swap",
+      "sentence_delete",
+      "sentence_duplicate",
+      "sentence_truncate",
+      "untranslated_insert"
+    ],
+    "llm_ops": [
+      "negation",
+      "antonym",
+      "tense",
+      "hypernym",
+      "mask_infill"
+    ],
+    "doc_stress_ops": "all"
+  },
+  "llm": {
+    "backend": "openai-batch",
+    "model": "gpt-6-luna",
+    "reasoning_effort": "low",
+    "improve_target_langs": true,
+    "improve_anchor_lang": false,
+    "replay_file": null,
+    "replay_provider": "replay",
+    "replay_model": "replay",
+    "improve_max_output_tokens": 8000,
+    "perturb_max_output_tokens": 1024,
+    "max_semantic_retries": 2,
+    "batch_poll_interval": 10.0,
+    "batch_timeout": 86400.0,
+    "batch_resume": []
+  },
+  "output": {
+    "out_dir": null
+  }
+}
