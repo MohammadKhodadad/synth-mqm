@@ -309,6 +309,12 @@ def test_alignment_rejects_citation_templates_and_token_boundaries():
     assert anchored._is_prose_like("↑ Zimbabwe approves Covaxin, first in Africa.") is False
     assert anchored._is_prose_like("Fehler bei Vorlage * Parametername unbekannt (Vorlage:Cite book)") is False
     assert anchored._is_prose_like("The committee met in 1984 and published a report about the valley.") is True
+    # abbreviation-split fragments are not used as anchored loci
+    de_abbr = "Nach dem Brand von 1768 wurde in der St. Petersburger Baukommission ein Plan erstellt."
+    assert anchored._find_aligned_sentence(de_abbr, "1768") is None
+    assert anchored._ends_with_abbreviation("Nach dem Brand von 1768 wurde in der St.") is True
+    assert anchored._ends_with_abbreviation("Alexandra II.") is False
+    assert anchored._ends_with_abbreviation("The committee met in 1984.") is False
 
 
 def test_unique_anchor_ids_for_slug_collisions():
@@ -359,6 +365,23 @@ def test_output_out_dir_from_config_topics_mode_and_anchor_lang_validation(tmp_p
     bad.write_text(json.dumps(raw2), encoding="utf-8")
     with pytest.raises(ValueError, match="anchor_lang"):
         anchored.load_anchored_config(bad)
+
+
+def test_deterministic_ops_subset_builds_only_active_anchored_plans_and_validates(tmp_path):
+    data_dir = _write_toy_data(tmp_path)
+    fixture = _write_fixture(tmp_path, data_dir)
+    cfg_path = _config(tmp_path, data_dir, fixture)
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw["perturbation"]["deterministic_ops"] = ["num_swap"]
+    cfg_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    out = tmp_path / "out_subset"
+    rc = cli.main(["build-anchored", "--config", str(cfg_path), "--data-dir", str(data_dir), "--out-dir", str(out), "--no-llm"])
+    assert rc == 0
+    plans = [json.loads(line) for line in (out / "plans.jsonl").open(encoding="utf-8")]
+    assert [p["op"] for p in plans] == ["num_swap"]
+    rows = [json.loads(line) for line in (out / "candidates.jsonl").open(encoding="utf-8")]
+    assert [r for r in rows if r["candidate_kind"] == "anchor_perturbed" and r["perturbation"] != "num_swap"] == []
+    assert _load_validator_module().validate(out) == []
 
 
 def test_fetch_language_docs_from_wikimedia_wiring(tmp_path, monkeypatch):

@@ -710,6 +710,18 @@ def _token_span(text: str, token: str) -> tuple[int, int] | None:
     return matches[0].start(), matches[0].end()
 
 
+# Sentence pieces that end in an abbreviation are likely fragments from a naive sentence splitter
+# (e.g. German "…in der St." + "Petersburger Baukommission…"); never use them as anchored loci.
+_ABBREV_END_RE = re.compile(
+    r"(?:\b(?:St|Dr|Mr|Mrs|Ms|Prof|Gen|Col|Lt|Sgt|Capt|No|Nos|vs|etc|bzw|ca|Nr|Vol|ed|al|Jr|Sr|Inc|Ltd|Co|p|pp|"
+    r"z\.B|d\.h|u\.a|Abs|Art|Hrsg|vgl|ggf|inkl|zzgl|evtl|dt|engl|frz|lat)\.|(?<![A-Za-z])[A-Z]\.)\s*$"
+)
+
+
+def _ends_with_abbreviation(sent_text: str) -> bool:
+    return bool(_ABBREV_END_RE.search((sent_text or "").strip()))
+
+
 def _is_prose_like(sent_text: str) -> bool:
     """Reject citation/template lines and other non-prose units (used for anchored alignment)."""
     t = (sent_text or "").strip()
@@ -736,7 +748,7 @@ def _plan_sentences(text: str, *, min_words: int = 10, max_words: int = 45) -> l
             continue
         if text.count(t) != 1:
             continue
-        if not _is_prose_like(t):
+        if not _is_prose_like(t) or _ends_with_abbreviation(t):
             continue
         out.append(s)
     return out
@@ -766,7 +778,7 @@ def _find_aligned_sentence(text: str, token: str) -> Any | None:
         st = s.text.strip()
         if len(st.split()) < 4 or text.count(st) != 1:
             continue
-        if not _is_prose_like(st):
+        if not _is_prose_like(st) or _ends_with_abbreviation(st):
             continue
         if _token_count(st, token) != 1:
             continue
@@ -1151,7 +1163,7 @@ def build_anchored_deterministic_rows(anchors: list[dict[str, Any]], cfg: dict[s
     anchor_lang = cfg["anchor_lang"]
     langs = cfg["languages"]
     det_ops = _deterministic_ops(cfg)
-    anchored_ops = list(cfg["perturbation"].get("anchored_ops") or [])
+    anchored_ops = [op for op in (cfg["perturbation"].get("anchored_ops") or []) if op in set(det_ops)]
     rows: list[dict[str, Any]] = []
     plan_status: dict[str, dict[str, dict[str, str]]] = {}
 
@@ -1502,10 +1514,13 @@ def build_anchored_dataset(config_path: str | Path, *, overrides: dict[str, Any]
 
     # -- 2. anchor plans + deterministic rows ------------------------------------------------
     anchored_ops = list(cfg["perturbation"].get("anchored_ops") or [])
+    # only build plans for anchored ops that are actually enabled in deterministic_ops
+    det_ops_enabled = set(_deterministic_ops(cfg))
+    active_anchored_ops = [op for op in anchored_ops if op in det_ops_enabled]
     plans_by_anchor: dict[str, dict[str, dict[str, Any]]] = {}
     all_plans: list[dict[str, Any]] = []
     for a in anchors:
-        plans = build_anchor_plans(a, anchored_ops, seed)
+        plans = build_anchor_plans(a, active_anchored_ops, seed)
         plans_by_anchor[a["anchor_id"]] = {p["op"]: p for p in plans}
         all_plans.extend(plans)
     det_rows, plan_status = build_anchored_deterministic_rows(anchors, cfg, seed, plans_by_anchor)

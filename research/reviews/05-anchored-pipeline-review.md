@@ -22,17 +22,31 @@ Reviewer: general subagent (`ses_d7e5a9998ffeFAqxmU6Fm4UDQ3`), 2026-12-16/17. Sc
 | 12 | P2 | **Fetched snapshot not propagated** to manifest/selection. | **Fixed**: `fetch_language_docs` writes `raw/cx/<lp>/snapshot.txt` with the actual download snapshot; `find_language_docs` detects a consistent snapshot across languages and reports it; manifest snapshot falls back to detected → config. |
 | 13 | P2 | **Target docs stats mixed CX source counts with canonical English source** (improve/untranslated_insert use canonical English text). | **Fixed**: target documents get canonical `source_text` + recomputed `stats.source_words`/`source_chars` while original CX counts are preserved as `stats.cx_source_words`/`cx_source_chars`. |
 | 14 | P2 | **LLM-perturbation span/sentence quality caveat not documented** (some negation spans are sub-word/prefix tokens such as Czech `ne`, German `nicht`). | **Documented** in `research/08` limitations (spans are mechanically exact diffs; pending audit; no MQM pass). |
-| 15 | P2 | **Test coverage gaps** (topics/auto/override-without-lookup/output.out_dir/collisions/validator negative cases). | **Fixed**: added/expanded tests in `tests/test_anchored.py`; suite now **45 passed**. |
+| 15 | P2 | **Test coverage gaps** (topics/auto/override-without-lookup/output.out_dir/collisions/validator negative cases). | **Fixed**: added/expanded tests in `tests/test_anchored.py`; suite then **45 passed**. |
 
-## Regenerated live anchored demo (after fixes)
+## First re-review: APPROVED
+
+Independent re-review by the same QC subagent at HEAD `ab20a91` returned **`QC VERDICT: APPROVED`**:
+
+- `pytest -q` → 45 passed; scoped ruff clean; `validate_dataset.py` OK (incl. secret scan via `uv run --env-file .env`); export zip 604,648 B sha256 `bd0e0601…` matches sidecar/re-export, `verify_zip` → `[]`; git status only foreign `?? synth_mqm/acquire.py`.
+- Deterministic `--no-llm` temp rebuild: `plans.jsonl`, `documents.jsonl`, `anchors.jsonl` byte-identical to live; all 198 non-LLM rows identical (0 diffs).
+- All six P1 findings independently verified fixed; P1-6/P2 docs numbers/hashes match artifacts. Remaining items: five P2 edge-case/quality/documentation polish findings (non-blocking), dispositioned below.
+
+### Post-approval P2 polish (commit after `ab20a91`)
+
+| # | Sev | Finding | Disposition |
+|---:|---|---|---|
+| 16 | P2 | **Validator false-positive when `deterministic_ops` is a supported subset**: `build_anchor_plans` still emitted plans for all `anchored_ops`, but disabled ops get no plan statuses → validator errors (`must be applied on anchor language 'en', got None`). | **Fixed** (`synth_mqm/anchored.py`): only anchored ops enabled in `deterministic_ops` get plans (main plan loop + deterministic row builder filter); test `test_deterministic_ops_subset_builds_only_active_anchored_plans_and_validates` (subset `["num_swap"]` → only `num_swap` plan/rows, validator passes). |
+| 17 | P2 | **German `St.` abbreviation split** produced partial-sentence anchored rows for `en:minin-and-pozharsky-square:de` (`sentence_delete/duplicate/untranslated_insert` acted on `"Nach dem Brand von 1768 … in der St."`). | **Fixed**: `_ends_with_abbreviation` rejects sentence pieces ending in abbreviations (`St.`, `Dr.`, `Nr.`, `bzw.`, `z.B.`, single-letter initials, …; Roman numerals like `II.` not matched) in `_plan_sentences` and `_find_aligned_sentence`; test asserts abbreviation fragments are rejected. Demo rebuilt: Minin anchored loci moved to complete sentences (`ne_swap` `Giprogor→Ulyanov`, `ne_swap`/delete/duplicate/insert token/locus 1779 sentence, `sentence_truncate` 1912 sentence); 3 German malformed partial rows eliminated; plan/row counts unchanged (17 plans / 234 rows). |
+| 18 | P2 | **Target `sections[].source` and `source_sentences_approx`/`target_source_length_ratio` still reflect the CX source revision** while top-level `source_text`/`source_words` are canonical English (with `cx_source_words`/`cx_source_chars` preserved). | **Documented** as a known limitation in `research/08` §6 (section source text remains the CX-revision source that section alignment was built against; reader tri-view shows it beside the canonical word badge). Not changed in the dataset. |
+| 19 | P2 | **Earlier-run spend arithmetic differed between docs** (`≈ $0.0207` vs `≈ $0.0227`). | **Fixed**: both docs now state total demo live spend = `0.01385 + 0.00396 + 0.00177 + 0.00111 + 0.0 ≈ $0.0207` (final refresh re-used cached responses, $0.0). |
+| 20 | P2 | **`ne_swap` semantics loose** (shape/token constraints met, no entity-type matching): `Alpha→BIBCOL`, `Lines→Petrov's`, `Giprogor→Ulyanov`. | **Documented** as a limitation in `research/08` §6 (valid entity-swap MQM errors; type-aware entity pool PER/ORG/LOC noted as future refinement). |
+
+## Final live demo artifact (after P2 polish)
 
 Command: `uv run synth-mqm build-anchored --config configs\anchored-en.json --backend openai --reasoning-effort low`.
 
-- Created `2026-12-17T01:51:47Z`; dataset `data/datasets/anchored-en-cs-de-v1` (9 documents, 234 candidates, 17 plans); export `data/exports/anchored-en-cs-de-v1.zip` sha256 `bd0e0601b1bcd953089ed26f30abfa5216082885016544d1ff3381cff2c759f8` (604,648 B, sidecar `anchored-en-cs-de-v1.zip.sha256`).
-- Backend `openai`, model `gpt-6-luna`: 36 requests logged, 36 accepted, 27 cached hits (6/6 improve from cache, 21/30 perturb from cache), 3,669 input / 1,484 output (619 reasoning) tokens, cost **$0.0011089** (`cost_complete: true`). Final-run spend across the development regenerations ≈ $0.0227 total (earlier builds were superseded).
-- BETTER: 6/6 accepted, edits per doc 7/8/11/4/14/7, `ignored_noop_edits` 0, char similarity 0.9777–0.9895, all `cached=True`.
-- `validate_dataset.py` (including secret scan with `OPENAI_API_KEY` loaded from `.env` via `uv run --env-file .env`) → OK; `ruff check` (our files) clean; `uv run pytest -q` → **45 passed**.
-
-## Re-review
-
-Pending independent re-review by the same QC subagent.
+- Created `2026-12-17T02:00:19Z`; dataset `data/datasets/anchored-en-cs-de-v1` (9 documents, 234 candidates, 17 plans); export `data/exports/anchored-en-cs-de-v1.zip` sha256 `21bfcfaad54db9bdd6cb8a99b3689dcd706e01ad9df9ff087e1aaf159d034972` (604,501 B, sidecar `anchored-en-cs-de-v1.zip.sha256`).
+- Backend `openai`, model `gpt-6-luna`: final build made 36 requests, all 36 cache hits (6/6 improve + 30/30 perturb), 0 input/output tokens, cost **$0.0** (`cost_complete: true`). Previous billed run (`01:51:47Z`): 36 requests, 27 cached hits, 3,669 input / 1,484 output (619 reasoning) tokens, cost **$0.0011089**. Total demo live spend ≈ **$0.0207**.
+- BETTER: 6/6 accepted, edits per doc 7/8/11/4/14/7, `ignored_noop_edits` 0, char similarity 0.9777–0.9895, all `cached=True`. File hashes: `documents.jsonl` `8ea95245…` (665,505 B), `candidates.jsonl` `c68fa28d…` (3,863,088 B), `plans.jsonl` `f22c42d5…` (8,271 B).
+- `validate_dataset.py` (including secret scan) → OK; scoped ruff clean; `uv run pytest -q` → **46 passed** (10 anchored tests).
