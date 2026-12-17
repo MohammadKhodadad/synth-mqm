@@ -6,7 +6,7 @@ Synthetic **long-text translation dataset** builder built on Wikipedia Content T
 
 - **Code:** Python 3.12 project managed by **[uv](https://docs.astral.sh/uv/)** (dev + test deps included).
 - **LLM backend:** OpenAI **`gpt-6-luna`** (model alias `luna`) via Chat Completions with Structured Outputs, prompt caching, retries, usage/cost accounting — synchronous (`--backend openai`) or **Batch API** (`--backend openai-batch`, 50% cheaper, separate queue, ≤ 24 h completion window, batch ids/artifacts recorded); plus an offline **`replay`** backend for deterministic tests/demos and for rebuilding a dataset from recorded LLM responses.
-- **Dataset scope:** 5 Wikipedia documents from 5 different topics; no MQM judge/annotation pass yet (construction labels, claimed improvements and pending-audit flags are explicit). See `research/06-production-pipeline-research.md` and `research/reviews/`.
+- **Dataset scope:** 5 Wikipedia documents from 5 different topics (plus a 3-anchor en/cs/de demo and a replay archive); construction labels, claimed improvements and pending-audit flags are explicit in the datasets, and a separate **blind MQM-judge evaluation** (`scripts/evaluate_datasets.py`, report `research/09-evaluation.md`) scores all rows without modifying the source datasets. See `research/06-production-pipeline-research.md` and `research/reviews/`.
 
 ## Quick start
 
@@ -88,7 +88,7 @@ uv run python scripts\export_dataset.py data\datasets\anchored-en-cs-de-v1
 2. **Base candidates:** `cx_pe` clean human post-edit (DEFAULT), `cx_mt` raw machine translation (unlabeled proxy), 15 deterministic perturbations (`perturbed`, gold-by-construction MQM errors) and 6 document-level stress variants (`doc_stress`).
 3. **BETTER (`agent_improved`):** one `gpt-6-luna` call per document (source + target with delimiter tags), edit-only Structured Outputs schema `{doc_id, edits[{original, improved, category, severity, reason}]}` (prompt version `improve-v2`). The improved text is reconstructed mechanically by applying the edits to the DEFAULT target; validator checks unique verbatim originals, allowed category/severity + non-empty reason, paragraph-break preservation, similarity ≥ 0.75 (no rewrites); harmless no-op entries (`original == improved` with valid metadata) are ignored and counted (`ignored_noop_edits`). Legacy responses that also include `improved_text` are still accepted if that text equals the reconstructed text. Semantic failures are retried with validator feedback then recorded in `failures.jsonl` (with a bounded `response_excerpt`).
 4. **WORSE LLM perturbations (`llm_perturbed`):** one call per (document, op) on a deterministically selected unique prose sentence; 15-op DEMETR/SMAUG-derived catalogue in `synth_mqm/llm_perturb.py` (this 5-doc build uses 10 ops: negation, antonym, tense, aspect, hypernym, gender_pronoun, preposition_article, pos_shift, mask_infill, interrogative). Output may be `skip: true` when the op has no locus. Spans are computed mechanically from the edited sentence (word-boundary diff region) and validated (single line, similarity ≥ 0.55, no newline, no new bracket/mask chars, sentence unique in doc). Rows are `llm_generated_pending_audit`.
-5. **Outputs:** `documents.jsonl`, `candidates.jsonl`, `manifest.json` (config, counts, usage, hashes, selection, wiki metadata), `usage.json` (per-request tokens/cost/status), `failures.jsonl`, `audit_sheet.csv`, `REPORT.md`, `LICENSE-DATA.md`, `reader.html`. No MQM judge/annotation pass is run in this iteration.
+5. **Outputs:** `documents.jsonl`, `candidates.jsonl`, `manifest.json` (config, counts, usage, hashes, selection, wiki metadata), `usage.json` (per-request tokens/cost/status), `failures.jsonl`, `audit_sheet.csv`, `REPORT.md`, `LICENSE-DATA.md`, `reader.html`. The build pipeline itself runs no MQM judge pass (labels are construction-based/claimed/pending-audit); evaluation is a separate step (`scripts/evaluate_datasets.py`, results under `data/evaluations/`, report `research/09-evaluation.md`).
 
 ### Label trust levels
 
@@ -118,7 +118,22 @@ Exports (via `scripts/export_dataset.py`, deterministic zip + sidecar with the r
 
 See `data/datasets/wiki-5docs-en2is-v1/REPORT.md` for counts, yield per op, LLM backend provenance and reproduction commands, `manifest.json` for hashes/config and `research/07-v1-build-report.md` for the full build report. A browsable `reader.html` is generated with every build.
 
-**Anchored multi-language demo dataset (live luna):** `data/datasets/anchored-en-cs-de-v1/` — 3 English anchors (`Covaxin`, `1983 Soviet nuclear false alarm incident`, `Minin and Pozharsky Square`) × target languages `cs` + `de` → **234 rows** (`anchor_clean` 3, `anchor_perturbed` 42, `anchor_doc_stress` 18, `cx_pe` 6, `cx_mt` 3, `agent_improved` 6, `perturbed` 90, `llm_perturbed` 30, `doc_stress` 36), 17 anchor plans, built live with `gpt-6-luna` (`openai`; final artifact refresh `2026-12-17T02:00:19Z` re-used cached responses for all 36 LLM calls at $0.0; last billed run $0.0011089; total demo spend ≈ $0.0207). Export `data/exports/anchored-en-cs-de-v1.zip` (`sha256 21bfcfaad54db9bdd6cb8a99b3689dcd706e01ad9df9ff087e1aaf159d034972`). QC review: `research/reviews/05-anchored-pipeline-review.md` (APPROVED after fixes). Full suite: 46 tests passing. See `research/08-anchored-multilang-pipeline.md`.
+**Anchored multi-language demo dataset (live luna):** `data/datasets/anchored-en-cs-de-v1/` — 3 English anchors (`Covaxin`, `1983 Soviet nuclear false alarm incident`, `Minin and Pozharsky Square`) × target languages `cs` + `de` → **234 rows** (`anchor_clean` 3, `anchor_perturbed` 42, `anchor_doc_stress` 18, `cx_pe` 6, `cx_mt` 3, `agent_improved` 6, `perturbed` 90, `llm_perturbed` 30, `doc_stress` 36), 17 anchor plans, built live with `gpt-6-luna` (`openai`; final artifact refresh `2026-12-17T02:00:19Z` re-used cached responses for all 36 LLM calls at $0.0; last billed run $0.0011089; total demo spend ≈ $0.0207). Export `data/exports/anchored-en-cs-de-v1.zip` (`sha256 21bfcfaad54db9bdd6cb8a99b3689dcd706e01ad9df9ff087e1aaf159d034972`). QC review: `research/reviews/05-anchored-pipeline-review.md` (APPROVED after fixes). Full suite: 60 tests passing. See `research/08-anchored-multilang-pipeline.md`.
+
+## Blind MQM-judge evaluation
+
+`synth_mqm/evaluate.py` + `scripts/evaluate_datasets.py` run a **blind, error-first MQM judge** (`gpt-6-luna`, prompt version `judge-v1`) over every row of the live 5-doc, anchored and replay datasets. The judge sees only SOURCE and TARGET + language names (no candidate kind/op/labels/gold); it returns JSON MQM errors (`type`, `severity`, `span_text`, `note`) and scores are derived algorithmically via `scoring.error_weight`/`score_errors` (critical 25 / major 5 / minor 1 / minor fluency-punctuation 0.1). Identical judge inputs are deduped across rows/datasets and cached in `data/cache/judge/` so reruns are free; results are written under `data/evaluations/` (git-ignored).
+
+```powershell
+uv run python scripts/evaluate_datasets.py --backend openai --model gpt-6-luna --reasoning-effort low --concurrency 6 --render-markdown data/evaluations/summary_tables.md
+```
+
+**Headline results (live run 2026-12-17, 559 rows → 423 unique judge inputs, 0 failures, 2,987,157 tokens, cost $0.51538512 `cost_complete: true`; cached rerun = 162/162 cache hits, $0):**
+- The blind judge scores **BETTER > DEFAULT**: live `cx_pe` 59.20 → `agent_improved` 28.04 penalty (paired mean delta **−31.16**, 5/5 docs improved); anchored `cx_pe` 52.33 → `agent_improved` 32.33 (delta **−20.00**, 5/6 rows); replay 59.20 → 24.80 (delta −34.40, 4/5).
+- Clean controls work: English `anchor_clean` 0.00 penalty / 0 errors (0% FPR) vs `anchor_perturbed` 2.19 (41/42 flagged, Spearman 0.77 with gold) and `anchor_doc_stress` 18.33; empty/gibberish/shuffled/unrelated doc-stress each flagged as one critical error (25). However, `cx_pe` "clean seeds" are flagged 100% (they contain real errors: 14.4 errors / 59.20 penalty live), so WORSE translated tiers do **not** score worse than DEFAULT in raw penalty (live `perturbed` 48.42, `llm_perturbed` 50.15, `doc_stress` 30.63; anchored `perturbed` 52.97, `llm_perturbed` 50.80) and judge–gold Spearman is negative/zero on mixed translated rows (live −0.30, anchored +0.05; severity within ±1 level 100%).
+- Replay shared rows have identical judge scores; BETTER differs on all 5 docs (replay−live mean −3.24).
+
+Limitations: single pass, same-model judge (self-preference risk), whole-document judging, no human audit, construction gold is not human MQM, no segment alignment. Full methodology, all per-tier/lang/scope/op tables and findings: **`research/09-evaluation.md`**.
 
 ## Repo layout
 
@@ -138,6 +153,7 @@ synth-mqm/
 │  ├─ perturb.py       # deterministic batch 1-2 perturbations (15 ops) with exact MQM spans
 │  ├─ doc_stress.py    # document-level stress variants (6 ops)
 │  ├─ scoring.py       # WMT-style MQM weights + length-normalised doc scores
+│  ├─ evaluate.py      # blind MQM-judge evaluation (error-first JSON, derived scores, metrics/effects)
 │  ├─ cx.py            # CX corpus download/reconstruct helpers (acquisition)
 │  ├─ reader.py        # HTML reader for dataset folders and legacy pilot folders
 │  └─ render.py        # draft "score at the end" rendering
@@ -147,6 +163,7 @@ synth-mqm/
 │  ├─ build_replay_fixture.py  # convert recorded agent outputs -> replay JSONL fixture
 │  ├─ validate_dataset.py      # dataset integrity validator (hashes, counts, spans, usage, prompt versions, batch provenance, secret scan)
 │  ├─ export_dataset.py        # deterministic dataset zip + sha256 sidecar (+ round-trip verification)
+│  ├─ evaluate_datasets.py     # blind MQM-judge evaluation CLI (dedupe + cache, summary.json / per-row results)
 │  ├─ agent_improve.py         # prepare/ingest workflow for subagent-driven BETTER outputs (legacy/fallback)
 │  ├─ agent_perturb.py         # prepare/ingest workflow for subagent-driven LLM perturbation outputs
 │  ├─ add_doc_stress.py        # doc-level stress rows for pilot folders
@@ -165,6 +182,8 @@ synth-mqm/
 - `research/05-perturbation-methods-and-prompts.md` — exact recipes, models, parameters, validators and verbatim prompts from the source papers + repos.
 - `research/06-production-pipeline-research.md` — gpt-6-luna facts, Structured Outputs practices, topic taxonomy, scope decisions.
 - `research/07-v1-build-report.md` — what was built/run in the v1 iteration, results, issues, reviews.
+- `research/08-anchored-multilang-pipeline.md` — anchored multi-language pipeline (English anchor + cs/de targets).
+- `research/09-evaluation.md` — blind MQM-judge evaluation over all datasets/tiers (methodology, results tables, judge–gold agreement, limitations).
 - `research/reviews/` — independent agent reviews (research/design, code, dataset, QC/guide audit) and how findings were addressed.
 
 ## Notes
