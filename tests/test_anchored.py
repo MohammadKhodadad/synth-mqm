@@ -247,6 +247,31 @@ def test_anchored_no_llm_and_fetch_missing_error(tmp_path):
     assert rc2 == 1
 
 
+def test_fetch_language_docs_from_wikimedia_wiring(tmp_path, monkeypatch):
+    calls: dict = {}
+
+    def fake_meta(src, tgt, cache_path=None):
+        calls["meta"] = (src, tgt, str(cache_path))
+        Path(cache_path).write_text("[]", encoding="utf-8")
+        return []
+
+    def fake_dump(src, tgt, out_dir, snapshot=None):
+        p = Path(out_dir) / f"cx-corpora.{src}2{tgt}.text.json.gz"
+        p.write_bytes(b"x")
+        calls["dump"] = snapshot
+        return p, "20261211"
+
+    monkeypatch.setattr(anchored.cx, "fetch_published_translations", fake_meta)
+    monkeypatch.setattr(anchored.cx, "download_dump", fake_dump)
+    monkeypatch.setattr(anchored.cx, "load_dump_records", lambda path, s, t: [{"id": "1"}])
+    monkeypatch.setattr(anchored.cx, "reconstruct_docs", lambda records: [_make_doc("x1", "zz", "Target text.", "Target text.")])
+    monkeypatch.setattr(anchored.cx, "attach_metadata", lambda docs, meta: None)
+    out = anchored.fetch_language_docs("zz", tmp_path / "data", snapshot="20261211", quiet=True)
+    assert out.exists() and out.name == "cx_en2zz_docs.jsonl"
+    assert calls["meta"][:2] == ("en", "zz") and calls["dump"] == "20261211"
+    assert json.loads(out.read_text(encoding="utf-8").splitlines()[0])["doc_id"] == "x1"
+
+
 def test_find_language_docs_prefers_processed_and_errors_helpfully(tmp_path):
     data_dir = _write_toy_data(tmp_path)
     pilot = data_dir / "pilot" / "en2cs"

@@ -118,6 +118,8 @@ Exports (via `scripts/export_dataset.py`, deterministic zip + sidecar with the r
 
 See `data/datasets/wiki-5docs-en2is-v1/REPORT.md` for counts, yield per op, LLM backend provenance and reproduction commands, `manifest.json` for hashes/config and `research/07-v1-build-report.md` for the full build report. A browsable `reader.html` is generated with every build.
 
+**Anchored multi-language demo dataset (live luna):** `data/datasets/anchored-en-cs-de-v1/` — 3 English anchors (`Covaxin`, `1983 Soviet nuclear false alarm incident`, `Minin and Pozharsky Square`) × target languages `cs` + `de` → **234 rows** (`anchor_clean` 3, `anchor_perturbed` 42, `anchor_doc_stress` 18, `cx_pe` 6, `cx_mt` 3, `agent_improved` 6, `perturbed` 90, `llm_perturbed` 30, `doc_stress` 36), 16 anchor plans, built live with `gpt-6-luna` (`openai`, 36 requests, 6 cached improve hits, cost $0.0039611 in final run; first live run $0.0139). Export `data/exports/anchored-en-cs-de-v1.zip` (`sha256 c506daf77d632b07c2b3ea9b5f38ff5a77307a335a9d67beaf14a88307e1ee91`). See `research/08-anchored-multilang-pipeline.md`.
+
 ## Repo layout
 
 ```
