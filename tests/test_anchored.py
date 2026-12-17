@@ -193,6 +193,22 @@ def test_anchored_build_e2e_replay(tmp_path, monkeypatch):
         fh.write("\n")
     bad_errs2 = val_spec_check.validate(bad_dir2)
     assert any("manifest sha256 mismatch for plans.jsonl" in e for e in bad_errs2)
+    # validator must detect a plan that is not applied on the anchor language (shared-plan contract)
+    bad_dir3 = tmp_path / "out_bad_plan_share"
+    _shutil.copytree(out, bad_dir3)
+    bad_plans = [json.loads(line) for line in (bad_dir3 / "plans.jsonl").open(encoding="utf-8")]
+    tampered_pid = None
+    for p in bad_plans:
+        if p["op"] != "untranslated_insert":
+            p["languages"]["en"]["status"] = "fallback_local:tampered"
+            tampered_pid = p["plan_id"]
+            break
+    assert tampered_pid is not None
+    with (bad_dir3 / "plans.jsonl").open("w", encoding="utf-8") as fh:
+        for p in bad_plans:
+            fh.write(json.dumps(p, ensure_ascii=False) + "\n")
+    bad_errs3 = val_spec_check.validate(bad_dir3)
+    assert any("must be applied on anchor language 'en'" in e for e in bad_errs3)
     clean = next(r for r in en_rows if r["candidate_kind"] == "anchor_clean")
     assert clean["annotations"]["label_status"] == "anchor_reference"
     assert clean["candidate_text"] == EN_TEXT
@@ -325,6 +341,17 @@ def test_output_out_dir_from_config_topics_mode_and_anchor_lang_validation(tmp_p
     assert m["selection"]["metadata_error"] is None
     # funnel stats are real counts, not fabricated totals
     assert m["funnel"]["docs_passing_filters"] <= m["funnel"]["docs_in_pilot"]
+    # auto mode also resolves topic_overrides without metadata lookups
+    raw_auto = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw_auto["anchors"].update({"mode": "auto", "topics": [], "titles": [], "count": 1})
+    raw_auto["output"]["out_dir"] = str(tmp_path / "from_auto_out")
+    cfg_path.write_text(json.dumps(raw_auto, ensure_ascii=False), encoding="utf-8")
+    rc_auto = cli.main(["build-anchored", "--config", str(cfg_path), "--data-dir", str(data_dir), "--no-llm"])
+    assert rc_auto == 0
+    m_auto = json.loads((tmp_path / "from_auto_out" / "manifest.json").read_text(encoding="utf-8"))
+    assert m_auto["anchors"][0]["topic"] == "Science & technology"
+    assert m_auto["selection"]["metadata_error"] is None
+    cfg_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
     # non-English anchor_lang is rejected
     bad = tmp_path / "bad_anchor_lang.json"
     raw2 = json.loads(cfg_path.read_text(encoding="utf-8"))

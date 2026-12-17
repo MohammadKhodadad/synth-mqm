@@ -289,6 +289,8 @@ def validate(dataset_dir: Path) -> list[str]:
                 if line.strip():
                     p = json.loads(line)
                     if p.get("plan_id"):
+                        if str(p["plan_id"]) in plans_by_id:
+                            errors.append(f"duplicate plan_id {p['plan_id']!r} in plans.jsonl")
                         plans_by_id[str(p["plan_id"])] = p
         for r in rows:
             rid = r.get("record_id")
@@ -325,11 +327,24 @@ def validate(dataset_dir: Path) -> list[str]:
         for r in rows:
             if r.get("plan_id"):
                 rows_by_plan.setdefault(str(r["plan_id"]), set()).add(str(r.get("lang")))
+        anchored_ops = {"num_swap", "ne_swap", "sentence_delete", "sentence_duplicate", "sentence_truncate",
+                        "untranslated_insert"}
+        allowed_langs = {anchor_lang, *languages}
         for pid2, plan in plans_by_id.items():
             if plan.get("anchor_id") not in anchor_by_id:
                 errors.append(f"plan {pid2!r}: unknown anchor_id {plan.get('anchor_id')!r}")
+            pop = plan.get("op")
+            if pop not in anchored_ops:
+                errors.append(f"plan {pid2!r}: unknown anchored op {pop!r}")
+            if plan.get("anchor_lang") != anchor_lang:
+                errors.append(f"plan {pid2!r}: anchor_lang {plan.get('anchor_lang')!r} != {anchor_lang!r}")
             langs_meta = plan.get("languages") or {}
             if isinstance(langs_meta, dict):
+                for lg2 in langs_meta:
+                    if lg2 not in allowed_langs:
+                        errors.append(f"plan {pid2!r}: unknown language {lg2!r}")
+                anchor_status = None
+                target_statuses = []
                 for lg2, info in langs_meta.items():
                     status = info.get("status") if isinstance(info, dict) else info
                     has_row = lg2 in rows_by_plan.get(pid2, set())
@@ -337,6 +352,21 @@ def validate(dataset_dir: Path) -> list[str]:
                         errors.append(f"plan {pid2!r}: language {lg2!r} status {status!r} but no row references the plan")
                     if isinstance(status, str) and status.startswith(("skipped", "fallback_local")) and has_row:
                         errors.append(f"plan {pid2!r}: language {lg2!r} status {status!r} but a row references the plan")
+                    if lg2 == anchor_lang:
+                        anchor_status = status
+                    else:
+                        target_statuses.append(status)
+                # shared plan contract: English anchors every non-insert plan; untranslated_insert is target-only
+                if pop in anchored_ops - {"untranslated_insert"}:
+                    if anchor_status != "applied":
+                        errors.append(f"plan {pid2!r}: op {pop!r} must be applied on anchor language {anchor_lang!r}, got {anchor_status!r}")
+                elif pop == "untranslated_insert":
+                    if anchor_status != "skipped_anchor_lang":
+                        errors.append(f"plan {pid2!r}: untranslated_insert must be skipped on anchor language {anchor_lang!r}, got {anchor_status!r}")
+                    if anchor_lang in rows_by_plan.get(pid2, set()):
+                        errors.append(f"plan {pid2!r}: untranslated_insert must not have an {anchor_lang!r} row")
+                    if not any(isinstance(s, str) and s in ("applied", "applied_fallback") for s in target_statuses):
+                        errors.append(f"plan {pid2!r}: untranslated_insert has no applied target language")
         for pid2 in rows_by_plan:
             if pid2 not in plans_by_id:
                 errors.append(f"rows reference unknown plan_id {pid2!r}")

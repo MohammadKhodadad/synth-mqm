@@ -923,7 +923,8 @@ def build_anchor_plans(anchor: dict[str, Any], ops: list[str], seed: int) -> lis
                          and e.strip().lower() not in _NON_ENTITY_WORDS]
             for sent in sents:
                 for tok in _candidate_tokens(sent.text):
-                    if not _SINGLE_ENTITY_RE.match(tok) or tok in _ENTITY_STOPWORDS or len(tok) < 4:
+                    if (not _SINGLE_ENTITY_RE.match(tok) or tok in _ENTITY_STOPWORDS or len(tok) < 4
+                            or tok.lower() in _NON_ENTITY_WORDS):
                         continue
                     if _token_count(en_text, tok) != 1:
                         continue
