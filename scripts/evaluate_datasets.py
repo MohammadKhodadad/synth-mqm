@@ -63,6 +63,14 @@ def main(argv: list[str] | None = None) -> int:
         if not (p / "candidates.jsonl").exists() or not (p / "documents.jsonl").exists():
             parser.error(f"dataset not found or incomplete: {item} ({p})")
         dataset_dirs.append(p)
+    from synth_mqm.evaluate_triplets import is_triplet_dataset
+
+    triplet_dirs = [d.name for d in dataset_dirs if is_triplet_dataset(d)]
+    if triplet_dirs:
+        parser.error(
+            f"triplet dataset(s) {triplet_dirs} are evaluated with scripts/evaluate_triplets.py "
+            "(blind SOURCE-vs-positive/negative triplet judge + direct human-vs-BETTER comparison), not evaluate_datasets.py"
+        )
 
     model = args.model or ("replay" if args.backend == "replay" else "gpt-6-luna")
     if args.backend == "openai":

@@ -1,0 +1,1190 @@
+"""Blind MQM-judge evaluation for multilingual triplet datasets.
+
+For every triplet in ``triplets.jsonl`` two candidate pairs are judged blind with ``judge-v1``:
+
+* SOURCE = ``source_text`` vs TARGET = ``positive_text`` -> positive judge score;
+* SOURCE = ``source_text`` vs TARGET = ``negative_text`` -> negative judge score.
+
+In addition, every non-English document with a ``better`` row is judged directly against the English
+anchor article: SOURCE = English anchor text vs TARGET = human translation and vs TARGET = BETTER
+translation (human-vs-BETTER quality comparison).
+
+Blindness: prompts are built with ``evaluate.build_judge_user_prompt`` (language names + SOURCE /
+TARGET text only); no triplet id, role, tier, op, gold label or record id is ever placed in a prompt.
+Scores are derived from returned errors via ``evaluate.score_judge_errors`` /
+``scoring.score_errors`` (CJK-aware ``perturb.word_count``). Identical judge inputs
+``(source_lang, target_lang, source_text, target_text)`` are deduplicated globally and cached in
+``data/cache/judge`` through ``OpenAIJSONBackend``; usage/cost is recorded per unique call, appended
+to ``judge_calls.jsonl`` and summarized with ``cost_complete``. Budget / failure guards stop new
+submissions if live spend exceeds ``max_cost_usd`` or too many consecutive calls fail; unexecuted
+inputs are reported honestly as failures (never silently dropped).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import Counter, defaultdict
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from .evaluate import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    JUDGE_PROMPT_VERSION,
+    JUDGE_SCHEMA_NAME,
+    SEVERITY_ORDER,
+    _add_usage,
+    _call_judge,
+    _ledger_summary,
+    _mean,
+    _median,
+    _read_ledger,
+    _zero_usage,
+    build_judge_system_prompt,
+    build_judge_user_prompt,
+    gold_agreement,
+    judge_input_key,
+    judge_request_id,
+    score_judge_errors,
+)
+from .llm import LLMAuthError, LLMConfigError
+
+SCORING_WEIGHTS = {
+    "critical": 25.0, "major": 5.0, "minor": 1.0, "minor_fluency_punctuation": 0.1, "neutral": 0.0,
+}
+
+
+# -------------------------------------------------------------------------------------------------
+# Dataset loading / judge input construction
+# -------------------------------------------------------------------------------------------------
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def is_triplet_dataset(dataset_dir: Path) -> bool:
+    """Auto-detect a triplet dataset via manifest.dataset_type == 'triplets' or triplets.jsonl."""
+    dataset_dir = Path(dataset_dir)
+    manifest_path = dataset_dir / "manifest.json"
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            manifest = {}
+        if manifest.get("dataset_type") == "triplets":
+            return True
+    return (dataset_dir / "triplets.jsonl").exists()
+
+
+def load_triplet_dataset(dataset_dir: Path) -> dict[str, Any]:
+    dataset_dir = Path(dataset_dir)
+    manifest_path = dataset_dir / "manifest.json"
+    triplets_path = dataset_dir / "triplets.jsonl"
+    if not manifest_path.exists() or not triplets_path.exists():
+        raise ValueError(
+            f"not a triplet dataset folder (manifest.json/triplets.jsonl missing): {dataset_dir}"
+        )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("dataset_type") not in (None, "triplets"):
+        raise ValueError(f"{dataset_dir}: manifest.dataset_type is {manifest.get('dataset_type')!r}, expected 'triplets'")
+    triplets = _read_jsonl(triplets_path)
+    candidates_path = dataset_dir / "candidates.jsonl"
+    docs_path = dataset_dir / "documents.jsonl"
+    if not candidates_path.exists() or not docs_path.exists():
+        raise ValueError(f"{dataset_dir}: candidates.jsonl and documents.jsonl are required")
+    rows = {r["record_id"]: r for r in _read_jsonl(candidates_path)}
+    docs = {d["doc_id"]: d for d in _read_jsonl(docs_path)}
+    anchors_path = dataset_dir / "anchors.jsonl"
+    anchors = _read_jsonl(anchors_path) if anchors_path.exists() else []
+    return {"dataset_dir": dataset_dir, "manifest": manifest, "triplets": triplets, "candidates": rows,
+            "docs": docs, "anchors": anchors}
+
+
+def direction_of(source_lang: str, target_lang: str) -> str:
+    if source_lang == "en" and target_lang != "en":
+        return "en->non_en"
+    if target_lang == "en" and source_lang != "en":
+        return "non_en->en"
+    if source_lang != "en" and target_lang != "en":
+        return "non_en->non_en"
+    return "en->en"
+
+
+def build_blind_judge_input(
+    source_lang: str, target_lang: str, source_text: str, target_text: str, *, kind: str, occurrence_id: str,
+) -> dict[str, Any]:
+    """One blind judge input (language names + SOURCE/TARGET text only; no dataset metadata)."""
+    key = judge_input_key(source_lang, target_lang, source_text, target_text)
+    return {
+        "kind": kind, "occurrence_id": occurrence_id,
+        "judge_key": key, "request_id": judge_request_id(key),
+        "source_lang": source_lang, "target_lang": target_lang,
+        "source_text": source_text, "target_text": target_text,
+        "user_prompt": build_judge_user_prompt(source_text, target_text, source_lang, target_lang),
+    }
+
+
+def prepare_triplet_evaluation(data: dict[str, Any]) -> dict[str, Any]:
+    """Build all blind judge inputs (triplets + direct human-vs-better), dedupe them, return metadata."""
+    manifest = data["manifest"]
+    triplets = data["triplets"]
+    rows_by_id = data["candidates"]
+    docs = data["docs"]
+    unique: dict[str, dict[str, Any]] = {}
+
+    def register(sub: dict[str, Any]) -> dict[str, Any]:
+        k = sub["judge_key"]
+        entry = unique.get(k)
+        if entry is None:
+            entry = {
+                "key": k, "request_id": sub["request_id"], "user_prompt": sub["user_prompt"],
+                "source_lang": sub["source_lang"], "target_lang": sub["target_lang"],
+                "target_text": sub["target_text"], "source_chars": len(sub["source_text"]),
+                "target_chars": len(sub["target_text"]), "kind": sub["kind"],
+                "first_occurrence_id": sub["occurrence_id"], "occurrences": 0, "occurrence_ids": [],
+            }
+            unique[k] = entry
+        entry["occurrences"] += 1
+        entry["occurrence_ids"].append(sub["occurrence_id"])
+        return {kk: sub[kk] for kk in ("kind", "occurrence_id", "judge_key", "request_id", "source_lang", "target_lang")}
+
+    triplet_entries: list[dict[str, Any]] = []
+    for t in triplets:
+        tid = str(t["triplet_id"])
+        s, g = str(t["source_lang"]), str(t["target_lang"])
+        pos_sub = register(build_blind_judge_input(
+            s, g, str(t["source_text"]), str(t["positive_text"]),
+            kind="triplet_positive", occurrence_id=f"{tid}|positive",
+        ))
+        neg_sub = register(build_blind_judge_input(
+            s, g, str(t["source_text"]), str(t["negative_text"]),
+            kind="triplet_negative", occurrence_id=f"{tid}|negative",
+        ))
+        triplet_entries.append({"triplet": t, "positive_sub": pos_sub, "negative_sub": neg_sub, "direction": direction_of(s, g)})
+
+    langs = list(manifest.get("languages") or sorted({d.get("lang") for d in docs.values()}))
+    non_en_langs = [lg for lg in langs if lg != "en"]
+    if data.get("anchors"):
+        anchor_ids = [str(a["anchor_id"]) for a in data["anchors"]]
+    else:
+        anchor_ids = list(dict.fromkeys(str(t["anchor_id"]) for t in triplets))
+    direct_entries: list[dict[str, Any]] = []
+    for aid in anchor_ids:
+        en_doc = docs.get(f"{aid}:en")
+        if en_doc is None:
+            continue
+        en_text = str(en_doc.get("text") or "")
+        for lang in non_en_langs:
+            h = rows_by_id.get(f"{aid}:{lang}:human")
+            b = rows_by_id.get(f"{aid}:{lang}:better")
+            if h is None or b is None:
+                continue
+            human_text, better_text = str(h["candidate_text"]), str(b["candidate_text"])
+            hs = register(build_blind_judge_input(
+                "en", lang, en_text, human_text, kind="direct_human", occurrence_id=f"{aid}:{lang}|human",
+            ))
+            bs = register(build_blind_judge_input(
+                "en", lang, en_text, better_text, kind="direct_better", occurrence_id=f"{aid}:{lang}|better",
+            ))
+            direct_entries.append({
+                "anchor_id": aid, "lang": lang, "topic": h.get("topic") or en_doc.get("topic"),
+                "human_record_id": str(h["record_id"]), "better_record_id": str(b["record_id"]),
+                "same_text": human_text == better_text, "human_sub": hs, "better_sub": bs,
+            })
+
+    triplet_keys = {sub["judge_key"] for e in triplet_entries for sub in (e["positive_sub"], e["negative_sub"])}
+    direct_keys = {sub["judge_key"] for e in direct_entries for sub in (e["human_sub"], e["better_sub"])}
+    triplet_occ = len(triplet_entries) * 2
+    direct_occ = len(direct_entries) * 2
+    total_occ = sum(u["occurrences"] for u in unique.values())
+    triplet_pos_keys = {e["positive_sub"]["judge_key"] for e in triplet_entries}
+    triplet_neg_keys = {e["negative_sub"]["judge_key"] for e in triplet_entries}
+    inputs_meta = {
+        "triplets": len(triplet_entries),
+        "triplet_positive_occurrences": len(triplet_entries),
+        "triplet_negative_occurrences": len(triplet_entries),
+        "direct_human_occurrences": len(direct_entries),
+        "direct_better_occurrences": len(direct_entries),
+        "total_occurrences": total_occ,
+        "unique_judge_inputs": len(unique),
+        "duplicates_collapsed": total_occ - len(unique),
+        "unique_triplet_inputs": len(triplet_keys),
+        "unique_triplet_positive_inputs": len(triplet_pos_keys),
+        "unique_triplet_negative_inputs": len(triplet_neg_keys),
+        "unique_direct_inputs": len(direct_keys),
+        "unique_shared_between_triplet_and_direct": len(triplet_keys & direct_keys),
+        "triplet_occurrences_collapsed_within": triplet_occ - len(triplet_keys),
+        "direct_occurrences_collapsed_within": direct_occ - len(direct_keys),
+        "direct_docs": len(direct_entries),
+        "direct_identical_text_pairs": sum(1 for e in direct_entries if e["same_text"]),
+        "direct_identical_text_collapsed_inputs": sum(1 for e in direct_entries if e["human_sub"]["judge_key"] == e["better_sub"]["judge_key"]),
+        "prompt_char_total_unique": sum(len(u["user_prompt"]) for u in unique.values()),
+        "prompt_char_max_unique": max((len(u["user_prompt"]) for u in unique.values()), default=0),
+        "blind": True,
+        "blind_note": "judge prompts use build_judge_user_prompt (language names + SOURCE/TARGET text only); "
+                      "no triplet id, role, tier, op, gold label or record metadata is passed to the judge.",
+    }
+    return {"triplet_entries": triplet_entries, "direct_entries": direct_entries,
+            "unique_inputs": unique, "inputs_meta": inputs_meta}
+
+
+# -------------------------------------------------------------------------------------------------
+# Judge calls (concurrent, budget/failure guarded, ledgered)
+# -------------------------------------------------------------------------------------------------
+
+
+def run_judge_inputs(
+    unique_inputs: dict[str, dict[str, Any]],
+    backend: Any,
+    *,
+    system_prompt: str,
+    max_output_tokens: int,
+    concurrency: int,
+    ledger_path: Path | None,
+    max_attempts: int = 2,
+    max_cost_usd: float | None = 2.0,
+    max_consecutive_failures: int | None = 5,
+    progress: Callable[[str], None] | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Run all unique judge inputs concurrently; never silently drop inputs."""
+    keys = list(unique_inputs.keys())
+    calls: dict[str, dict[str, Any]] = {}
+    budget: dict[str, Any] = {
+        "max_cost_usd": float(max_cost_usd) if max_cost_usd is not None else None,
+        "max_consecutive_failures": int(max_consecutive_failures) if max_consecutive_failures else None,
+        "live_cost_usd": 0.0, "stopped": False, "stopped_reason": None,
+        "executed_keys": 0, "unexecuted_keys": 0,
+    }
+    if not keys:
+        return calls, budget
+    if ledger_path is not None:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    live_cost = 0.0
+    consecutive_failures = 0
+    done = 0
+    total = len(keys)
+    provider_name = str(getattr(backend, "name", type(backend).__name__))
+    model_label = getattr(backend, "model", None)
+
+    def _record_ledger(k: str, call: dict[str, Any]) -> None:
+        if ledger_path is None or call.get("cached") or call.get("provider") == "replay":
+            return
+        usage = call.get("usage") or {}
+        if not (usage.get("total_tokens", 0) or (call.get("cost_usd") or 0) > 0 or not call["ok"]):
+            return
+        u = unique_inputs[k]
+        entry = {
+            "timestamp_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "request_id": u["request_id"], "judge_key": k, "kind": u["kind"],
+            "source_lang": u["source_lang"], "target_lang": u["target_lang"],
+            "first_occurrence_id": u["first_occurrence_id"],
+            "provider": call.get("provider"), "model": call.get("model") or model_label,
+            "status": "accepted" if call["ok"] else "failed", "cached": False,
+            "attempts": call.get("attempts"), "usage": usage, "cost_usd": call.get("cost_usd"),
+            "error": call.get("error"),
+        }
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    with ThreadPoolExecutor(max_workers=max(1, int(concurrency))) as pool:
+        running: dict[Any, str] = {}
+        idx = 0
+
+        def _submit_next() -> None:
+            nonlocal idx
+            k = keys[idx]
+            idx += 1
+            fut = pool.submit(
+                _call_judge, backend, unique_inputs[k]["request_id"], system_prompt, unique_inputs[k]["user_prompt"],
+                max_output_tokens=max_output_tokens, max_attempts=max_attempts,
+            )
+            running[fut] = k
+
+        while len(running) < max(1, int(concurrency)) and idx < total and not budget["stopped"]:
+            _submit_next()
+        while running:
+            done_futs, _ = wait(list(running.keys()), return_when=FIRST_COMPLETED)
+            for fut in done_futs:
+                k = running.pop(fut)
+                try:
+                    call = fut.result()
+                except (LLMConfigError, LLMAuthError):
+                    raise
+                except Exception as exc:  # noqa: BLE001 - record unexpected failures, do not drop inputs
+                    call = {
+                        "ok": False, "response": None, "error": f"{type(exc).__name__}: {exc}",
+                        "usage": _zero_usage(), "cost_usd": 0.0, "cost_complete": True, "attempts": 0,
+                        "cached": False, "provider": provider_name, "model": model_label, "response_excerpt": None,
+                    }
+                calls[k] = call
+                done += 1
+                if call["ok"]:
+                    consecutive_failures = 0
+                else:
+                    consecutive_failures += 1
+                if not call.get("cached"):
+                    live_cost += float(call.get("cost_usd") or 0.0)
+                _record_ledger(k, call)
+                if progress and (done % 10 == 0 or done == total):
+                    failed_so_far = sum(1 for c in calls.values() if not c["ok"])
+                    progress(f"[judge] {done}/{total} unique inputs done (failed={failed_so_far}, live_cost=${live_cost:.5f})")
+            if not budget["stopped"]:
+                if max_cost_usd is not None and live_cost > float(max_cost_usd):
+                    budget["stopped"] = True
+                    budget["stopped_reason"] = f"live cost ${live_cost:.8f} exceeded cap ${float(max_cost_usd):.2f}"
+                elif max_consecutive_failures and consecutive_failures >= int(max_consecutive_failures):
+                    budget["stopped"] = True
+                    budget["stopped_reason"] = f"{consecutive_failures} consecutive failed judge calls"
+            while not budget["stopped"] and len(running) < max(1, int(concurrency)) and idx < total:
+                _submit_next()
+        remaining = keys[idx:]
+        for k in remaining:
+            calls[k] = {
+                "ok": False, "response": None,
+                "error": f"not executed: {budget['stopped_reason']}",
+                "usage": _zero_usage(), "cost_usd": 0.0, "cost_complete": True, "attempts": 0,
+                "cached": False, "provider": provider_name, "model": model_label, "response_excerpt": None,
+                "stopped": True,
+            }
+        budget["unexecuted_keys"] = len(remaining)
+        budget["executed_keys"] = total - len(remaining)
+        budget["live_cost_usd"] = round(live_cost, 8)
+    return calls, budget
+
+
+def _assemble_sub(sub: dict[str, Any], call: dict[str, Any], unique_inputs: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    u = unique_inputs[sub["judge_key"]]
+    out: dict[str, Any] = {
+        "judge_key": sub["judge_key"], "request_id": sub["request_id"],
+        "judged": bool(call["ok"]), "failure": call.get("error"), "stopped": bool(call.get("stopped")),
+        "judge_errors": [], "judge_score": None,
+        "provenance": {
+            "provider": call.get("provider"), "model": call.get("model"),
+            "cached": bool(call.get("cached")), "attempts": int(call.get("attempts") or 0),
+            "cost_usd": call.get("cost_usd"), "usage": call.get("usage") or _zero_usage(),
+            "note": "provenance of the unique judge call for judge_key; usage/cost counted once globally",
+        },
+    }
+    if call["ok"]:
+        resp = call["response"]
+        parsed = resp.parsed or {}
+        raw_errors = parsed.get("errors") if isinstance(parsed.get("errors"), list) else []
+        errors, scores = score_judge_errors(raw_errors, str(u["target_text"]))
+        out["judge_errors"] = errors
+        out["judge_score"] = scores
+    return out
+
+
+# -------------------------------------------------------------------------------------------------
+# Metrics
+# -------------------------------------------------------------------------------------------------
+
+
+def summarize_triplet_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Win/tie/loss + penalty/margin/error metrics over judged triplet rows."""
+    n = len(rows)
+    judged = [r for r in rows if r.get("judged")]
+    nj = len(judged)
+    if nj == 0:
+        return {
+            "n": n, "judged": 0, "failed": n, "positive_wins": 0, "ties": 0, "positive_worse": 0,
+            "positive_win_rate_pct": None, "tie_pct": None, "positive_worse_pct": None,
+            "mean_positive_penalty_total": None, "median_positive_penalty_total": None,
+            "mean_negative_penalty_total": None, "median_negative_penalty_total": None,
+            "mean_margin": None, "median_margin": None,
+            "mean_positive_error_count": None, "mean_negative_error_count": None,
+            "positive_flagged": 0, "positive_flagged_pct": None,
+            "negative_flagged": 0, "negative_detection_rate_pct": None,
+        }
+    pos_pen = [float(r["positive_penalty_total"]) for r in judged]
+    neg_pen = [float(r["negative_penalty_total"]) for r in judged]
+    margins = [float(r["margin"]) for r in judged]
+    wins = sum(1 for r in judged if r["outcome"] == "positive_win")
+    ties = sum(1 for r in judged if r["outcome"] == "tie")
+    worse = sum(1 for r in judged if r["outcome"] == "positive_worse")
+    pos_err = [int(r["positive_error_count"]) for r in judged]
+    neg_err = [int(r["negative_error_count"]) for r in judged]
+    pos_flagged = sum(1 for c in pos_err if c >= 1)
+    neg_flagged = sum(1 for c in neg_err if c >= 1)
+    return {
+        "n": n, "judged": nj, "failed": n - nj,
+        "positive_wins": wins, "ties": ties, "positive_worse": worse,
+        "positive_win_rate_pct": round(100.0 * wins / nj, 2),
+        "tie_pct": round(100.0 * ties / nj, 2),
+        "positive_worse_pct": round(100.0 * worse / nj, 2),
+        "mean_positive_penalty_total": _mean(pos_pen),
+        "median_positive_penalty_total": _median(pos_pen),
+        "mean_negative_penalty_total": _mean(neg_pen),
+        "median_negative_penalty_total": _median(neg_pen),
+        "mean_margin": _mean(margins),
+        "median_margin": _median(margins),
+        "mean_positive_error_count": _mean([float(c) for c in pos_err]),
+        "mean_negative_error_count": _mean([float(c) for c in neg_err]),
+        "positive_flagged": pos_flagged, "positive_flagged_pct": round(100.0 * pos_flagged / nj, 2),
+        "negative_flagged": neg_flagged, "negative_detection_rate_pct": round(100.0 * neg_flagged / nj, 2),
+    }
+
+
+def group_triplet_table(rows: list[dict[str, Any]], fields: list[str]) -> list[dict[str, Any]]:
+    groups: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        groups[tuple(r.get(f) for f in fields)].append(r)
+    out: list[dict[str, Any]] = []
+    for key in sorted(groups, key=lambda k: tuple("" if x is None else str(x) for x in k)):
+        entry: dict[str, Any] = {f: v for f, v in zip(fields, key, strict=True)}
+        entry.update(summarize_triplet_rows(groups[key]))
+        out.append(entry)
+    return out
+
+
+def _role_pair_metrics(pairs: list[tuple[tuple[Any, ...], dict[str, Any], dict[str, Any]]]) -> dict[str, Any]:
+    """Paired human-source vs better-source comparison over matched triplet combos."""
+    empty = {
+        "n_pairs": 0, "human_source_win_rate_pct": None, "better_source_win_rate_pct": None,
+        "both_win": 0, "human_only_win": 0, "better_only_win": 0, "neither_win": 0,
+        "mean_margin_human_source": None, "median_margin_human_source": None,
+        "mean_margin_better_source": None, "median_margin_better_source": None,
+        "mean_margin_diff_better_minus_human": None, "median_margin_diff_better_minus_human": None,
+        "better_margin_higher": 0, "human_margin_higher": 0, "equal_margin": 0,
+        "mean_positive_penalty_human_source": None, "mean_positive_penalty_better_source": None,
+        "mean_negative_penalty_human_source": None, "mean_negative_penalty_better_source": None,
+    }
+    if not pairs:
+        return empty
+    hm = [float(h["margin"]) for _, h, _ in pairs]
+    bm = [float(b["margin"]) for _, _, b in pairs]
+    hwin = [h["outcome"] == "positive_win" for _, h, _ in pairs]
+    bwin = [b["outcome"] == "positive_win" for _, _, b in pairs]
+    diffs = [b - h for h, b in zip(hm, bm, strict=True)]
+    n = len(pairs)
+    out = {
+        "n_pairs": n,
+        "human_source_win_rate_pct": round(100.0 * sum(hwin) / n, 2),
+        "better_source_win_rate_pct": round(100.0 * sum(bwin) / n, 2),
+        "both_win": sum(1 for h, b in zip(hwin, bwin, strict=True) if h and b),
+        "human_only_win": sum(1 for h, b in zip(hwin, bwin, strict=True) if h and not b),
+        "better_only_win": sum(1 for h, b in zip(hwin, bwin, strict=True) if b and not h),
+        "neither_win": sum(1 for h, b in zip(hwin, bwin, strict=True) if not h and not b),
+        "mean_margin_human_source": _mean(hm), "median_margin_human_source": _median(hm),
+        "mean_margin_better_source": _mean(bm), "median_margin_better_source": _median(bm),
+        "mean_margin_diff_better_minus_human": _mean(diffs),
+        "median_margin_diff_better_minus_human": _median(diffs),
+        "better_margin_higher": sum(1 for d in diffs if d > 0),
+        "human_margin_higher": sum(1 for d in diffs if d < 0),
+        "equal_margin": sum(1 for d in diffs if d == 0),
+        "mean_positive_penalty_human_source": _mean([float(h["positive_penalty_total"]) for _, h, _ in pairs]),
+        "mean_positive_penalty_better_source": _mean([float(b["positive_penalty_total"]) for _, _, b in pairs]),
+        "mean_negative_penalty_human_source": _mean([float(h["negative_penalty_total"]) for _, h, _ in pairs]),
+        "mean_negative_penalty_better_source": _mean([float(b["negative_penalty_total"]) for _, _, b in pairs]),
+    }
+    return out
+
+
+def source_role_comparison(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compare triplets sharing anchor, s->t, positive tier and negative record across source_role human vs better."""
+    groups: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = defaultdict(dict)
+    excluded_anchor = 0
+    for r in rows:
+        role = r.get("source_role")
+        if role == "anchor":
+            excluded_anchor += 1
+            continue
+        if role not in ("human", "better"):
+            continue
+        key = (r.get("anchor_id"), r.get("source_lang"), r.get("target_lang"),
+               r.get("positive_tier"), r.get("negative_record_id"))
+        groups[key][role] = r
+    pairs: list[tuple[tuple[Any, ...], dict[str, Any], dict[str, Any]]] = []
+    unmatched_human = 0
+    unmatched_better = 0
+    unjudged_groups = 0
+    for key in sorted(groups, key=lambda k: tuple(str(x) for x in k)):
+        g = groups[key]
+        if "human" in g and "better" in g:
+            if g["human"].get("judged") and g["better"].get("judged"):
+                pairs.append((key, g["human"], g["better"]))
+            else:
+                unjudged_groups += 1
+        elif "human" in g:
+            unmatched_human += 1
+        elif "better" in g:
+            unmatched_better += 1
+    overall = _role_pair_metrics(pairs)
+    overall["sign_convention"] = (
+        "margin = negative penalty - positive penalty (higher = positive better); diff = better-source margin - "
+        "human-source margin (positive = BETTER source yields a larger margin)"
+    )
+    by_lang: dict[str, Any] = {}
+    langs = sorted({str(k[1]) for k, _, _ in pairs})
+    for lg in langs:
+        lp = [p for p in pairs if p[0][1] == lg]
+        by_lang[lg] = _role_pair_metrics(lp)
+    return {
+        "overall": overall, "by_source_lang": by_lang,
+        "excluded_anchor_rows": excluded_anchor,
+        "unmatched_human_only_groups": unmatched_human,
+        "unmatched_better_only_groups": unmatched_better,
+        "unjudged_pair_groups": unjudged_groups,
+    }
+
+
+def summarize_direct_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Direct human-vs-BETTER quality comparison (SOURCE = English anchor, TARGET = human / better)."""
+    n = len(rows)
+    judged = [r for r in rows if r.get("judged")]
+    nj = len(judged)
+    if nj == 0:
+        return {
+            "n": n, "judged": 0, "failed": n,
+            "mean_human_penalty_total": None, "median_human_penalty_total": None,
+            "mean_better_penalty_total": None, "median_better_penalty_total": None,
+            "mean_delta_better_minus_human": None, "median_delta_better_minus_human": None,
+            "better_wins": 0, "ties": 0, "better_losses": 0, "human_wins": 0,
+            "better_win_rate_pct": None, "tie_pct": None, "better_loss_pct": None,
+            "mean_human_error_count": None, "mean_better_error_count": None,
+            "human_flagged": 0, "human_flagged_pct": None, "better_flagged": 0, "better_flagged_pct": None,
+            "identical_text_pairs": 0, "identical_text_ties": 0,
+            "non_identical_pairs": 0, "non_identical_ties": 0,
+        }
+    hp = [float(r["human_penalty_total"]) for r in judged]
+    bp = [float(r["better_penalty_total"]) for r in judged]
+    deltas = [float(r["delta_better_minus_human"]) for r in judged]
+    wins = sum(1 for d in deltas if d < 0)
+    ties = sum(1 for d in deltas if d == 0)
+    losses = sum(1 for d in deltas if d > 0)
+    ident = [r for r in judged if r.get("same_text")]
+    h_err = [int(r["human_error_count"]) for r in judged]
+    b_err = [int(r["better_error_count"]) for r in judged]
+    h_flag = sum(1 for c in h_err if c >= 1)
+    b_flag = sum(1 for c in b_err if c >= 1)
+    return {
+        "n": n, "judged": nj, "failed": n - nj,
+        "mean_human_penalty_total": _mean(hp), "median_human_penalty_total": _median(hp),
+        "mean_better_penalty_total": _mean(bp), "median_better_penalty_total": _median(bp),
+        "mean_delta_better_minus_human": _mean(deltas), "median_delta_better_minus_human": _median(deltas),
+        "better_wins": wins, "ties": ties, "better_losses": losses, "human_wins": losses,
+        "better_win_rate_pct": round(100.0 * wins / nj, 2),
+        "tie_pct": round(100.0 * ties / nj, 2),
+        "better_loss_pct": round(100.0 * losses / nj, 2),
+        "mean_human_error_count": _mean([float(c) for c in h_err]),
+        "mean_better_error_count": _mean([float(c) for c in b_err]),
+        "human_flagged": h_flag, "human_flagged_pct": round(100.0 * h_flag / nj, 2),
+        "better_flagged": b_flag, "better_flagged_pct": round(100.0 * b_flag / nj, 2),
+        "identical_text_pairs": len(ident),
+        "identical_text_ties": sum(1 for r in ident if float(r["delta_better_minus_human"]) == 0),
+        "non_identical_pairs": nj - len(ident),
+        "non_identical_ties": sum(1 for r in judged if not r.get("same_text") and float(r["delta_better_minus_human"]) == 0),
+    }
+
+
+def _negative_gold_records(trip_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for r in trip_rows:
+        out.append({
+            "record_id": r["triplet_id"],
+            "judged": bool(r.get("negative_judged")) and r.get("negative_judge_score") is not None,
+            "label_status": "gold_by_construction",
+            "gold_scores": r.get("gold_scores"), "gold_penalty_total": r.get("gold_penalty_total"),
+            "gold_error_count": r.get("gold_error_count"), "gold_max_severity": r.get("gold_max_severity"),
+            "judge_score": r.get("negative_judge_score"), "judge_errors": r.get("negative_judge_errors") or [],
+        })
+    return out
+
+
+def triplet_gold_agreement(trip_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Judge vs construction-gold agreement on perturbed negatives (overall + by op + by target lang)."""
+    negs = _negative_gold_records(trip_rows)
+    overall = gold_agreement(negs)
+    by_op = []
+    for op in sorted({str(r.get("negative_op")) for r in trip_rows if r.get("negative_op")}):
+        by_op.append({"negative_op": op, **gold_agreement([
+            n for n, r in zip(negs, trip_rows, strict=True) if r.get("negative_op") == op
+        ])})
+    by_lang = []
+    for lg in sorted({str(r.get("target_lang")) for r in trip_rows if r.get("target_lang")}):
+        by_lang.append({"target_lang": lg, **gold_agreement([
+            n for n, r in zip(negs, trip_rows, strict=True) if r.get("target_lang") == lg
+        ])})
+    return {"overall": overall, "by_negative_op": by_op, "by_target_lang": by_lang,
+            "n_occurrences": len(negs), "n_judged": sum(1 for n in negs if n["judged"])}
+
+
+# -------------------------------------------------------------------------------------------------
+# Orchestration
+# -------------------------------------------------------------------------------------------------
+
+
+def evaluate_triplet_dataset(
+    dataset_dir: Path,
+    backend: Any,
+    *,
+    model: str | None = None,
+    reasoning_effort: str | None = "low",
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    concurrency: int = 6,
+    out_dir: Path | None = None,
+    max_attempts: int = 2,
+    max_cost_usd: float | None = 2.0,
+    max_consecutive_failures: int | None = 5,
+    cache_dir: Path | None = None,
+    progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Evaluate all triplets + direct human-vs-BETTER pairs of a triplet dataset; write artifacts."""
+    dataset_dir = Path(dataset_dir)
+    generated_utc = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    system_prompt = build_judge_system_prompt()
+    system_prompt_sha256 = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()
+    backend_name = str(getattr(backend, "name", type(backend).__name__))
+    model_label = model or getattr(backend, "model", None)
+
+    def log(msg: str) -> None:
+        if progress:
+            progress(msg)
+
+    data = load_triplet_dataset(dataset_dir)
+    prepared = prepare_triplet_evaluation(data)
+    unique_inputs = prepared["unique_inputs"]
+    inputs_meta = prepared["inputs_meta"]
+    log(f"[load] dataset={dataset_dir.name} triplets={len(prepared['triplet_entries'])} direct_docs={len(prepared['direct_entries'])} "
+        f"judge_occurrences={inputs_meta['total_occurrences']} unique_inputs={len(unique_inputs)} "
+        f"duplicates_collapsed={inputs_meta['duplicates_collapsed']}")
+
+    ledger_path = (Path(out_dir) / "judge_calls.jsonl") if out_dir is not None else None
+    calls, budget = run_judge_inputs(
+        unique_inputs, backend, system_prompt=system_prompt, max_output_tokens=max_output_tokens,
+        concurrency=concurrency, ledger_path=ledger_path, max_attempts=max_attempts,
+        max_cost_usd=max_cost_usd, max_consecutive_failures=max_consecutive_failures, progress=progress,
+    )
+
+    # ---- assemble per-triplet results ---------------------------------------------------------
+    seen_keys: set[str] = set()
+    trip_rows: list[dict[str, Any]] = []
+    for entry in prepared["triplet_entries"]:
+        t = entry["triplet"]
+        tid = str(t["triplet_id"])
+        pk, nk = entry["positive_sub"]["judge_key"], entry["negative_sub"]["judge_key"]
+        pos = _assemble_sub(entry["positive_sub"], calls[pk], unique_inputs)
+        neg = _assemble_sub(entry["negative_sub"], calls[nk], unique_inputs)
+        pos_reused = pk in seen_keys
+        seen_keys.add(pk)
+        neg_reused = nk in seen_keys
+        seen_keys.add(nk)
+        pos_score, neg_score = pos["judge_score"], neg["judge_score"]
+        pos_ok, neg_ok = pos["judged"], neg["judged"]
+        both = pos_ok and neg_ok
+        pos_pen = float(pos_score["penalty_total"]) if pos_ok else None
+        neg_pen = float(neg_score["penalty_total"]) if neg_ok else None
+        margin = round(neg_pen - pos_pen, 4) if both else None
+        if both:
+            outcome = "positive_win" if pos_pen < neg_pen else ("tie" if pos_pen == neg_pen else "positive_worse")
+        else:
+            outcome = None
+        gold = t.get("gold_negative") if isinstance(t.get("gold_negative"), dict) else {}
+        gscores = gold.get("scores") if isinstance(gold.get("scores"), dict) else {}
+        gerrs = gold.get("errors") if isinstance(gold.get("errors"), list) else []
+        gsevs = [str(e.get("severity")) for e in gerrs if isinstance(e, dict) and e.get("severity")]
+        gmax = max(gsevs, key=lambda s: SEVERITY_ORDER.get(s, 0)) if gsevs else None
+        trip_rows.append({
+            "triplet_id": tid, "anchor_id": t.get("anchor_id"), "topic": t.get("topic"),
+            "source_lang": t.get("source_lang"), "target_lang": t.get("target_lang"),
+            "source_role": t.get("source_role"), "positive_tier": t.get("positive_tier"),
+            "negative_op": t.get("negative_op"), "negative_record_id": t.get("negative_record_id"),
+            "direction": entry["direction"],
+            "source_record_id": t.get("source_record_id"), "positive_record_id": t.get("positive_record_id"),
+            "source_doc_id": t.get("source_doc_id"), "target_doc_id": t.get("target_doc_id"),
+            "judged": both, "positive_judged": pos_ok, "negative_judged": neg_ok,
+            "positive_failure": pos["failure"], "negative_failure": neg["failure"],
+            "positive_judge_key": pk, "negative_judge_key": nk,
+            "positive_request_id": pos["request_id"], "negative_request_id": neg["request_id"],
+            "positive_reused_in_run": pos_reused, "negative_reused_in_run": neg_reused,
+            "positive_penalty_total": pos_pen, "negative_penalty_total": neg_pen, "margin": margin,
+            "positive_wins": bool(both and pos_pen < neg_pen), "tie": bool(both and pos_pen == neg_pen),
+            "positive_worse": bool(both and pos_pen > neg_pen), "outcome": outcome,
+            "positive_error_count": int(pos_score["error_count"]) if pos_ok else None,
+            "negative_error_count": int(neg_score["error_count"]) if neg_ok else None,
+            "positive_flagged": bool(pos_score["error_count"] >= 1) if pos_ok else None,
+            "negative_flagged": bool(neg_score["error_count"] >= 1) if neg_ok else None,
+            "positive_judge_score": pos_score, "negative_judge_score": neg_score,
+            "positive_judge_errors": pos["judge_errors"], "negative_judge_errors": neg["judge_errors"],
+            "positive_provenance": pos["provenance"], "negative_provenance": neg["provenance"],
+            "gold_scores": gscores or None, "gold_penalty_total": float(gscores["penalty_total"]) if "penalty_total" in gscores else None,
+            "gold_error_count": int(gscores["error_count"]) if "error_count" in gscores else (len(gerrs) if gerrs else None),
+            "gold_max_severity": gmax, "gold_errors": gerrs, "label_status": "gold_by_construction",
+        })
+
+    # ---- assemble direct human-vs-better results ----------------------------------------------
+    direct_rows: list[dict[str, Any]] = []
+    for entry in prepared["direct_entries"]:
+        hk, bk = entry["human_sub"]["judge_key"], entry["better_sub"]["judge_key"]
+        h = _assemble_sub(entry["human_sub"], calls[hk], unique_inputs)
+        b = _assemble_sub(entry["better_sub"], calls[bk], unique_inputs)
+        both = h["judged"] and b["judged"]
+        hs, bs = h["judge_score"], b["judge_score"]
+        hp = float(hs["penalty_total"]) if h["judged"] else None
+        bp = float(bs["penalty_total"]) if b["judged"] else None
+        delta = round(bp - hp, 4) if both else None
+        outcome = None if not both else ("better_win" if delta < 0 else ("tie" if delta == 0 else "better_loss"))
+        direct_rows.append({
+            "anchor_id": entry["anchor_id"], "lang": entry["lang"], "topic": entry["topic"],
+            "human_record_id": entry["human_record_id"], "better_record_id": entry["better_record_id"],
+            "same_text": bool(entry["same_text"]),
+            "judged": both, "human_judged": h["judged"], "better_judged": b["judged"],
+            "human_failure": h["failure"], "better_failure": b["failure"],
+            "human_judge_key": hk, "better_judge_key": bk,
+            "human_request_id": h["request_id"], "better_request_id": b["request_id"],
+            "same_judge_key": hk == bk,
+            "human_penalty_total": hp, "better_penalty_total": bp, "delta_better_minus_human": delta,
+            "better_wins": bool(both and bp < hp), "tie": bool(both and bp == hp), "better_losses": bool(both and bp > hp),
+            "outcome": outcome,
+            "human_error_count": int(hs["error_count"]) if h["judged"] else None,
+            "better_error_count": int(bs["error_count"]) if b["judged"] else None,
+            "human_flagged": bool(hs["error_count"] >= 1) if h["judged"] else None,
+            "better_flagged": bool(bs["error_count"] >= 1) if b["judged"] else None,
+            "human_judge_score": hs, "better_judge_score": bs,
+            "human_judge_errors": h["judge_errors"], "better_judge_errors": b["judge_errors"],
+            "human_provenance": h["provenance"], "better_provenance": b["provenance"],
+        })
+
+    # ---- usage / failures / ledger ------------------------------------------------------------
+    usage_total = _zero_usage()
+    cost_total = 0.0
+    cost_complete = True
+    cached_hits = 0
+    accepted = 0
+    failed = 0
+    failures: list[dict[str, Any]] = []
+    providers: set[str] = set()
+    models: set[str] = set()
+    failure_kinds: Counter[str] = Counter()
+    for key, call in calls.items():
+        u = unique_inputs[key]
+        ok = bool(call["ok"])
+        if ok:
+            accepted += 1
+            if call["cached"]:
+                cached_hits += 1
+        else:
+            failed += 1
+            failure_kinds[str(call.get("error") or "unknown")[:120]] += 1
+            failures.append({
+                "request_id": u["request_id"], "judge_key": key, "kind": u["kind"],
+                "source_lang": u["source_lang"], "target_lang": u["target_lang"],
+                "first_occurrence_id": u["first_occurrence_id"],
+                "error": call.get("error"), "attempts": call.get("attempts"),
+                "usage": call.get("usage") or _zero_usage(), "cost_usd": call.get("cost_usd"),
+                "response_excerpt": call.get("response_excerpt"), "stopped": bool(call.get("stopped")),
+            })
+        _add_usage(usage_total, call.get("usage"))
+        if call.get("cost_usd") is None:
+            if (call.get("usage") or {}).get("total_tokens", 0):
+                cost_complete = False
+        else:
+            cost_total += float(call["cost_usd"])
+        if not call.get("cost_complete", True):
+            cost_complete = False
+        if call.get("provider"):
+            providers.add(str(call["provider"]))
+        if call.get("model"):
+            models.add(str(call["model"]))
+    usage_summary = {
+        "requests": len(calls), "accepted": accepted, "failed": failed, "cached_hits": cached_hits,
+        "live_requests": len(calls) - cached_hits,
+        "input_tokens": usage_total["input_tokens"], "cached_input_tokens": usage_total["cached_input_tokens"],
+        "cache_write_tokens": usage_total["cache_write_tokens"], "output_tokens": usage_total["output_tokens"],
+        "reasoning_tokens": usage_total["reasoning_tokens"], "total_tokens": usage_total["total_tokens"],
+        "cost_usd": round(cost_total, 8), "cost_complete": cost_complete,
+        "providers": sorted(providers), "models": sorted(models),
+    }
+    if ledger_path is not None:
+        ledger_entries = _read_ledger(ledger_path)
+        cumulative = _ledger_summary(ledger_entries)
+    else:
+        cumulative = None
+    budget["live_cost_usd"] = round(float(budget.get("live_cost_usd") or 0.0), 8)
+    budget["failure_kinds"] = dict(failure_kinds)
+
+    # ---- metric tables ------------------------------------------------------------------------
+    judged_rows = [r for r in trip_rows if r["judged"]]
+    by_role = group_triplet_table(trip_rows, ["source_role"])
+    by_tier = group_triplet_table(trip_rows, ["positive_tier"])
+    by_op = group_triplet_table([r for r in trip_rows if r.get("negative_op")], ["negative_op"])
+    by_src = group_triplet_table(trip_rows, ["source_lang"])
+    by_tgt = group_triplet_table(trip_rows, ["target_lang"])
+    by_dir = group_triplet_table(trip_rows, ["direction"])
+    by_role_tier = group_triplet_table(trip_rows, ["source_role", "positive_tier"])
+    by_pair = group_triplet_table(trip_rows, ["source_lang", "target_lang"])
+    by_anchor = group_triplet_table(trip_rows, ["anchor_id"])
+    by_tier_dir = group_triplet_table(trip_rows, ["positive_tier", "direction"])
+    role_cmp = source_role_comparison(trip_rows)
+
+    langs_order = list(dict.fromkeys(str(r["lang"]) for r in direct_rows))
+    direct_overall = summarize_direct_rows(direct_rows)
+    direct_overall["sign_convention"] = (
+        "delta = better penalty - human penalty (negative = BETTER judged better; 0 = tie; positive = human judged better)"
+    )
+    direct_by_lang = [{"lang": lg, **summarize_direct_rows([r for r in direct_rows if r["lang"] == lg])} for lg in langs_order]
+    direct_by_anchor = []
+    for aid in dict.fromkeys(str(r["anchor_id"]) for r in direct_rows):
+        direct_by_anchor.append({"anchor_id": aid, **summarize_direct_rows([r for r in direct_rows if r["anchor_id"] == aid])})
+
+    gold_neg = triplet_gold_agreement(trip_rows)
+    pos_judged = [r for r in trip_rows if r["positive_judged"]]
+    pos_flagged = sum(1 for r in pos_judged if r["positive_flagged"])
+    positive_clean = {
+        "n": len(pos_judged), "flagged": pos_flagged,
+        "flagged_pct": round(100.0 * pos_flagged / len(pos_judged), 2) if pos_judged else None,
+        "by_positive_tier": [
+            {"positive_tier": tier,
+             "n": len([r for r in pos_judged if r["positive_tier"] == tier]),
+             "flagged": len([r for r in pos_judged if r["positive_tier"] == tier and r["positive_flagged"]]),
+             "flagged_pct": round(100.0 * len([r for r in pos_judged if r["positive_tier"] == tier and r["positive_flagged"]]) /
+                                  max(1, len([r for r in pos_judged if r["positive_tier"] == tier])), 2),
+             "mean_penalty_total": _mean([float(r["positive_penalty_total"]) for r in pos_judged if r["positive_tier"] == tier]),
+             "mean_error_count": _mean([float(r["positive_error_count"]) for r in pos_judged if r["positive_tier"] == tier])}
+            for tier in sorted({str(r["positive_tier"]) for r in pos_judged})
+        ],
+    }
+
+    summary: dict[str, Any] = {
+        "generated_utc": generated_utc,
+        "dataset": dataset_dir.name, "dataset_dir": str(dataset_dir), "dataset_type": "triplets",
+        "judge_prompt_version": JUDGE_PROMPT_VERSION, "judge_schema_name": JUDGE_SCHEMA_NAME,
+        "judge_system_prompt_sha256": system_prompt_sha256,
+        "blind": True,
+        "blind_note": inputs_meta["blind_note"],
+        "backend": backend_name, "model": model_label, "reasoning_effort": reasoning_effort,
+        "max_output_tokens": max_output_tokens, "concurrency": concurrency, "max_attempts": max_attempts,
+        "cache_dir": str(cache_dir) if cache_dir is not None else None,
+        "out_dir": str(out_dir) if out_dir is not None else None,
+        "scoring": {
+            "weights": SCORING_WEIGHTS,
+            "words": "CJK-aware word_count (whitespace tokens; CJK characters counted individually)",
+            "score_source": "derived from judge errors by evaluate.score_judge_errors/scoring.score_errors; model scores are never trusted",
+        },
+        "inputs": inputs_meta,
+        "usage": usage_summary, "cumulative_usage": cumulative, "budget": budget, "failures": failures,
+        "triplets": {
+            "rows": len(trip_rows), "judged": len(judged_rows), "failed": len(trip_rows) - len(judged_rows),
+            "unique_judge_inputs": len({r["positive_judge_key"] for r in trip_rows} | {r["negative_judge_key"] for r in trip_rows}),
+            "overall": summarize_triplet_rows(trip_rows),
+            "by_source_role": by_role,
+            "by_positive_tier": by_tier,
+            "by_negative_op": by_op,
+            "by_source_lang": by_src,
+            "by_target_lang": by_tgt,
+            "by_direction": by_dir,
+            "by_source_role_x_positive_tier": by_role_tier,
+            "by_positive_tier_x_direction": by_tier_dir,
+            "by_pair": by_pair,
+            "by_anchor": by_anchor,
+            "source_role_comparison": role_cmp,
+            "human_positive_vs_all": _by_tier_pick(by_tier, "human"),
+            "better_positive_vs_all": _by_tier_pick(by_tier, "better"),
+            "gold_agreement": gold_neg,
+            "positive_clean_fpr": positive_clean,
+        },
+        "human_vs_better": {
+            "rows": len(direct_rows), "judged": direct_overall["judged"], "failed": len(direct_rows) - direct_overall["judged"],
+            "unique_judge_inputs": len({r["human_judge_key"] for r in direct_rows} | {r["better_judge_key"] for r in direct_rows}),
+            "overall": direct_overall,
+            "by_lang": direct_by_lang,
+            "by_anchor": direct_by_anchor,
+            "identical_text_docs": [f"{r['anchor_id']}:{r['lang']}" for r in direct_rows if r.get("same_text")],
+        },
+        "limitations": [
+            "Single judge pass per judge input (no repeated sampling / aggregation); temperature is fixed by reasoning_effort.",
+            "The judge model (gpt-6-luna) is the same model family that generated the BETTER translations: self-preference and self-consistency bias are possible.",
+            "Whole-document judging on very long articles (up to ~184k chars per prompt): localized errors in long texts can be under-detected; no segment alignment or sentence-level FSP loop.",
+            "Human translations are current Wikipedia article revisions (plain-text extracts), not CX raw-MT pairs, and are assumed clean seeds ('clean_seed_assumed'); the MQM judge nevertheless finds real errors in them.",
+            "No human audit of judge errors or of BETTER rows; construction-gold negatives are single deterministic perturbations, not independent human MQM labels.",
+            "CJK length normalisation counts CJK characters individually via perturb.word_count; penalties are raw additive weighted counts, so length affects per-1k metrics more than raw penalty totals.",
+            "5 accepted BETTER docs claimed 0 edits (identical text to the human translation): their direct human-vs-BETTER judge inputs collapse to one deduplicated call and are ties by construction.",
+            "Triplet rows are treated as independent samples in aggregate metrics even when they share sources/targets; the paired source_role comparison controls for anchor, language pair, positive tier and negative record.",
+            "Per-row provenance and judge keys refer to the unique deduplicated judge call; usage/cost is counted once per unique call.",
+        ],
+    }
+
+    # ---- write artifacts ---------------------------------------------------------------------
+    if out_dir is not None:
+        out_dir = Path(out_dir)
+        results_dir = out_dir / "results"
+        results_dir.mkdir(parents=True, exist_ok=True)
+        with (results_dir / "triplets.jsonl").open("w", encoding="utf-8") as fh:
+            for r in trip_rows:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        with (results_dir / "direct_human_vs_better.jsonl").open("w", encoding="utf-8") as fh:
+            for r in direct_rows:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        usage_doc = {
+            "generated_utc": generated_utc, "dataset": dataset_dir.name,
+            "judge_prompt_version": JUDGE_PROMPT_VERSION, "judge_system_prompt_sha256": system_prompt_sha256,
+            "backend": backend_name, "model": model_label, "reasoning_effort": reasoning_effort,
+            "usage": usage_summary, "cumulative_usage": cumulative, "budget": budget,
+            "inputs": inputs_meta, "failures": failures,
+        }
+        (out_dir / "usage.json").write_text(json.dumps(usage_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        (out_dir / "summary_tables.md").write_text(triplet_summary_to_markdown(summary), encoding="utf-8")
+    return summary
+
+
+def _by_tier_pick(by_tier: list[dict[str, Any]], tier: str) -> dict[str, Any] | None:
+    for row in by_tier:
+        if row.get("positive_tier") == tier:
+            return row
+    return None
+
+
+# -------------------------------------------------------------------------------------------------
+# Markdown rendering
+# -------------------------------------------------------------------------------------------------
+
+
+def _fmt(x: Any, nd: int = 2) -> str:
+    if x is None:
+        return "–"
+    if isinstance(x, bool):
+        return "yes" if x else "no"
+    if isinstance(x, float):
+        return f"{x:.{nd}f}"
+    return str(x)
+
+
+def _md_table(headers: list[str], rows: list[list[Any]]) -> str:
+    out = ["| " + " | ".join(headers) + " |", "|" + "|".join("---" for _ in headers) + "|"]
+    for r in rows:
+        out.append("| " + " | ".join(str(c).replace("|", "\\|").replace("\n", " ") for c in r) + " |")
+    return "\n".join(out)
+
+
+TRIPLET_COLS = [
+    ("n", "n"), ("judged", "judged"), ("positive_wins", "pos_wins"), ("positive_win_rate_pct", "pos_win%"),
+    ("ties", "ties"), ("positive_worse", "pos_worse"), ("mean_positive_penalty_total", "mean_pos_pen"),
+    ("mean_negative_penalty_total", "mean_neg_pen"), ("mean_margin", "mean_margin"),
+    ("median_margin", "median_margin"), ("mean_positive_error_count", "mean_pos_err"),
+    ("mean_negative_error_count", "mean_neg_err"), ("positive_flagged_pct", "pos_flagged%"),
+    ("negative_detection_rate_pct", "neg_detect%"),
+]
+
+
+def _triplet_table(rows: list[dict[str, Any]], key_fields: list[str], key_headers: list[str]) -> str:
+    headers = list(key_headers) + [label for _, label in TRIPLET_COLS]
+    body = []
+    for r in rows:
+        body.append([_fmt(r.get(k)) for k in key_fields] + [_fmt(r.get(k)) for k, _ in TRIPLET_COLS])
+    return _md_table(headers, body)
+
+
+def _role_cmp_row(label_values: list[Any], m: dict[str, Any]) -> list[Any]:
+    return [*label_values, m["n_pairs"], _fmt(m["human_source_win_rate_pct"]), _fmt(m["better_source_win_rate_pct"]),
+            m["both_win"], m["human_only_win"], m["better_only_win"], m["neither_win"],
+            _fmt(m["mean_margin_human_source"]), _fmt(m["mean_margin_better_source"]),
+            _fmt(m["mean_margin_diff_better_minus_human"]), _fmt(m["median_margin_diff_better_minus_human"]),
+            m["better_margin_higher"], m["human_margin_higher"], m["equal_margin"]]
+
+
+ROLE_CMP_HEADERS = ["n_pairs", "human_src_win%", "better_src_win%", "both_win", "human_only_win", "better_only_win",
+                    "neither_win", "mean_margin_human_src", "mean_margin_better_src", "mean_diff_better-human",
+                    "median_diff_better-human", "better_margin_higher", "human_margin_higher", "equal_margin"]
+
+
+def _direct_table(rows: list[dict[str, Any]], key_fields: list[str], key_headers: list[str]) -> str:
+    cols = [
+        ("n", "n"), ("judged", "judged"), ("mean_human_penalty_total", "mean_human_pen"),
+        ("median_human_penalty_total", "med_human_pen"), ("mean_better_penalty_total", "mean_better_pen"),
+        ("median_better_penalty_total", "med_better_pen"), ("mean_delta_better_minus_human", "mean_delta_b-h"),
+        ("median_delta_better_minus_human", "med_delta_b-h"), ("better_wins", "better_wins"), ("ties", "ties"),
+        ("better_losses", "better_losses"), ("better_win_rate_pct", "better_win%"),
+        ("mean_human_error_count", "mean_h_err"), ("mean_better_error_count", "mean_b_err"),
+        ("human_flagged_pct", "human_flagged%"), ("better_flagged_pct", "better_flagged%"),
+        ("identical_text_pairs", "identical_text"),
+    ]
+    headers = list(key_headers) + [label for _, label in cols]
+    body = [[_fmt(r.get(k)) for k in key_fields] + [_fmt(r.get(k)) for k, _ in cols] for r in rows]
+    return _md_table(headers, body)
+
+
+def _gold_table(rows: list[dict[str, Any]], key_fields: list[str], key_headers: list[str]) -> str:
+    cols = [
+        ("n_gold_error", "n_gold"), ("n_flagged", "judge_flagged"), ("detection_rate_pct", "detect%"),
+        ("spearman_penalty", "spearman_pen"), ("mean_gold_penalty_total", "mean_gold_pen"),
+        ("mean_judge_penalty_total", "mean_judge_pen"), ("mean_delta_judge_minus_gold", "mean_delta_j-g"),
+        ("mean_judge_error_count", "mean_judge_errs"), ("severity_exact_agreement_pct", "sev_exact%"),
+        ("severity_within_one_level_pct", "sev_within1%"),
+    ]
+    headers = list(key_headers) + [label for _, label in cols]
+    body = [[_fmt(r.get(k)) for k in key_fields] + [_fmt(r.get(k)) for k, _ in cols] for r in rows]
+    return _md_table(headers, body)
+
+
+def triplet_summary_to_markdown(summary: dict[str, Any]) -> str:
+    u = summary["usage"]
+    inp = summary["inputs"]
+    tr = summary["triplets"]
+    hv = summary["human_vs_better"]
+    lines: list[str] = []
+    lines.append(f"# Triplet MQM-judge evaluation — {summary['dataset']}")
+    lines.append("")
+    lines.append(f"- Generated: {summary['generated_utc']} · judge prompt `{summary['judge_prompt_version']}` "
+                 f"(system sha256 `{summary['judge_system_prompt_sha256']}`) · **blind** (language names + SOURCE/TARGET only)")
+    lines.append(f"- Backend: **{summary['backend']}** · model: **{summary['model']}** · reasoning effort: `{summary['reasoning_effort']}` · "
+                 f"max_output_tokens {summary['max_output_tokens']} · concurrency {summary['concurrency']} · max_attempts {summary['max_attempts']}")
+    lines.append("- Scoring: `score_judge_errors`/`score_errors` weights critical 25 / major 5 / minor 1 / minor fluency-punctuation 0.1; "
+                 "words = CJK-aware `word_count`.")
+    lines.append("")
+    lines.append("## Inputs, dedupe, usage and cost")
+    lines.append("")
+    lines.append(_md_table(["metric", "value"], [
+        ["triplet positive occurrences", inp["triplet_positive_occurrences"]],
+        ["triplet negative occurrences", inp["triplet_negative_occurrences"]],
+        ["direct human-vs-BETTER occurrences", inp["direct_human_occurrences"] + inp["direct_better_occurrences"]],
+        ["total judge occurrences", inp["total_occurrences"]],
+        ["unique judge inputs", inp["unique_judge_inputs"]],
+        ["duplicates collapsed", inp["duplicates_collapsed"]],
+        ["unique triplet inputs", inp["unique_triplet_inputs"]],
+        ["unique direct inputs", inp["unique_direct_inputs"]],
+        ["shared between triplet and direct", inp["unique_shared_between_triplet_and_direct"]],
+        ["direct identical-text pairs (0-edit BETTER)", inp["direct_identical_text_pairs"]],
+    ]))
+    lines.append("")
+    lines.append(_md_table(["usage", "value"], [
+        ["requests (unique inputs)", u["requests"]], ["accepted", u["accepted"]], ["failed", u["failed"]],
+        ["cached hits", u["cached_hits"]], ["live requests", u["live_requests"]],
+        ["input tokens", u["input_tokens"]], ["cached input tokens", u["cached_input_tokens"]],
+        ["cache write tokens", u["cache_write_tokens"]], ["output tokens", u["output_tokens"]],
+        ["reasoning tokens", u["reasoning_tokens"]], ["total tokens", u["total_tokens"]],
+        ["cost USD", f"{u['cost_usd']:.8f}"], ["cost_complete", u["cost_complete"]],
+        ["providers", ", ".join(u["providers"])], ["models", ", ".join(u["models"])],
+    ]))
+    cum = summary.get("cumulative_usage")
+    if cum:
+        lines.append("")
+        lines.append(f"- Cumulative ledger (`judge_calls.jsonl`): {cum['billed_calls']} billed calls, {cum['total_tokens']} tokens, "
+                     f"cost USD {cum['cost_usd']:.8f} (cost_complete={cum['cost_complete']}).")
+    b = summary.get("budget") or {}
+    if b:
+        lines.append(f"- Budget guard: live cost USD {b.get('live_cost_usd')} of cap {b.get('max_cost_usd')}; stopped={b.get('stopped')}"
+                     + (f" ({b.get('stopped_reason')})" if b.get("stopped_reason") else "")
+                     + f"; executed {b.get('executed_keys')} keys, unexecuted {b.get('unexecuted_keys')}.")
+    if summary["failures"]:
+        lines.append("")
+        lines.append(f"**Failures: {len(summary['failures'])}** (recorded in `summary.json`/`usage.json`; affected pairs marked `judged=false`):")
+        lines.append("")
+        lines.append(_md_table(["kind", "source_lang", "target_lang", "first occurrence", "error"], [
+            [f.get("kind"), f.get("source_lang"), f.get("target_lang"), f.get("first_occurrence_id"), str(f.get("error"))[:140]]
+            for f in summary["failures"][:20]
+        ]))
+    else:
+        lines.append("")
+        lines.append("**Failures:** 0.")
+    lines.append("")
+    lines.append("## Triplet evaluation (SOURCE vs positive / SOURCE vs negative)")
+    lines.append("")
+    o = tr["overall"]
+    lines.append(_md_table(["metric", "value"], [
+        ["triplets", tr["rows"]], ["judged", tr["judged"]], ["failed", tr["failed"]],
+        ["positive wins", o["positive_wins"]], ["ties", o["ties"]], ["positive worse (negative wins)", o["positive_worse"]],
+        ["positive win rate %", o["positive_win_rate_pct"]], ["tie %", o["tie_pct"]], ["positive worse %", o["positive_worse_pct"]],
+        ["mean positive penalty", o["mean_positive_penalty_total"]], ["median positive penalty", o["median_positive_penalty_total"]],
+        ["mean negative penalty", o["mean_negative_penalty_total"]], ["median negative penalty", o["median_negative_penalty_total"]],
+        ["mean margin (negative − positive)", o["mean_margin"]], ["median margin", o["median_margin"]],
+        ["mean positive errors", o["mean_positive_error_count"]], ["mean negative errors", o["mean_negative_error_count"]],
+        ["positive flagged % (clean FPR)", o["positive_flagged_pct"]], ["negative gold detection rate %", o["negative_detection_rate_pct"]],
+    ]))
+    lines.append("")
+    lines.append("### By source role")
+    lines.append("")
+    lines.append(_triplet_table(tr["by_source_role"], ["source_role"], ["source_role"]))
+    lines.append("")
+    lines.append("### By positive tier")
+    lines.append("")
+    lines.append(_triplet_table(tr["by_positive_tier"], ["positive_tier"], ["positive_tier"]))
+    lines.append("")
+    lines.append("### By source role × positive tier")
+    lines.append("")
+    lines.append(_triplet_table(tr["by_source_role_x_positive_tier"], ["source_role", "positive_tier"], ["source_role", "positive_tier"]))
+    lines.append("")
+    lines.append("### By direction")
+    lines.append("")
+    lines.append(_triplet_table(tr["by_direction"], ["direction"], ["direction"]))
+    lines.append("")
+    lines.append("### By positive tier × direction")
+    lines.append("")
+    lines.append(_triplet_table(tr["by_positive_tier_x_direction"], ["positive_tier", "direction"], ["positive_tier", "direction"]))
+    lines.append("")
+    lines.append("### By negative op")
+    lines.append("")
+    lines.append(_triplet_table(tr["by_negative_op"], ["negative_op"], ["negative_op"]))
+    lines.append("")
+    lines.append("### By source language")
+    lines.append("")
+    lines.append(_triplet_table(tr["by_source_lang"], ["source_lang"], ["source_lang"]))
+    lines.append("")
+    lines.append("### By target language")
+    lines.append("")
+    lines.append(_triplet_table(tr["by_target_lang"], ["target_lang"], ["target_lang"]))
+    lines.append("")
+    lines.append("### By anchor")
+    lines.append("")
+    lines.append(_triplet_table(tr["by_anchor"], ["anchor_id"], ["anchor_id"]))
+    lines.append("")
+    lines.append("## Source-role comparison: human translation vs BETTER as non-English source")
+    lines.append("")
+    rc = tr["source_role_comparison"]
+    lines.append("Matched triplet combos share anchor, ordered pair (s→t), positive tier and negative record; only the SOURCE text differs "
+                 "(human translation vs BETTER translation of the same source article). margin = negative penalty − positive penalty; "
+                 "diff = better-source margin − human-source margin (positive = BETTER source gives a larger margin).")
+    lines.append("")
+    hdr = ["scope"] + ROLE_CMP_HEADERS
+    body = [["overall"] + _role_cmp_row([], rc["overall"])[1:]]
+    for lg, m in rc["by_source_lang"].items():
+        body.append([f"src={lg}"] + _role_cmp_row([], m)[1:])
+    lines.append(_md_table(hdr, body))
+    lines.append("")
+    lines.append(f"- Excluded `anchor` rows (English source): {rc['excluded_anchor_rows']} · unmatched human-only groups: "
+                 f"{rc['unmatched_human_only_groups']} · better-only groups: {rc['unmatched_better_only_groups']} · unjudged matched groups: {rc['unjudged_pair_groups']}.")
+    lines.append("")
+    lines.append("## Direct human vs BETTER translation quality (SOURCE = English anchor)")
+    lines.append("")
+    lines.append("delta = BETTER penalty − human penalty (negative = BETTER judged better; 0 = tie; positive = human judged better).")
+    lines.append("")
+    lines.append(_direct_table([hv["overall"]], [], []))
+    lines.append("")
+    lines.append("### By language")
+    lines.append("")
+    lines.append(_direct_table(hv["by_lang"], ["lang"], ["lang"]))
+    lines.append("")
+    lines.append("### By anchor")
+    lines.append("")
+    lines.append(_direct_table(hv["by_anchor"], ["anchor_id"], ["anchor_id"]))
+    lines.append("")
+    lines.append("## Judge vs construction gold on perturbed negatives")
+    lines.append("")
+    g = tr["gold_agreement"]
+    lines.append(_gold_table([g["overall"]], [], []))
+    lines.append("")
+    lines.append("### By negative op")
+    lines.append("")
+    lines.append(_gold_table(g["by_negative_op"], ["negative_op"], ["negative_op"]))
+    lines.append("")
+    lines.append("### By target language")
+    lines.append("")
+    lines.append(_gold_table(g["by_target_lang"], ["target_lang"], ["target_lang"]))
+    lines.append("")
+    lines.append("### Positive clean FPR by positive tier")
+    lines.append("")
+    lines.append(_md_table(["positive_tier", "n", "flagged", "flagged%", "mean_penalty", "mean_errors"], [
+        [r["positive_tier"], r["n"], r["flagged"], _fmt(r["flagged_pct"]), _fmt(r["mean_penalty_total"]), _fmt(r["mean_error_count"])]
+        for r in tr["positive_clean_fpr"]["by_positive_tier"]
+    ]))
+    lines.append("")
+    lines.append("## Limitations")
+    lines.append("")
+    for lim in summary.get("limitations") or []:
+        lines.append(f"- {lim}")
+    lines.append("")
+    return "\n".join(lines) + "\n"

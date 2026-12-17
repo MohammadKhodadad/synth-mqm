@@ -34,6 +34,7 @@ from .llm import (
     LLMValidationError,
     estimate_cost_usd,
 )
+from .perturb import word_count
 from .scoring import error_weight, score_errors
 
 JUDGE_PROMPT_VERSION = "judge-v1"
@@ -41,7 +42,8 @@ JUDGE_SCHEMA_NAME = "mqm_judge"
 DEFAULT_MAX_OUTPUT_TOKENS = 4096
 
 LANG_NAMES: dict[str, str] = {
-    "en": "English", "is": "Icelandic", "cs": "Czech", "de": "German", "da": "Danish",
+    "en": "English", "fr": "French", "de": "German", "pt": "Portuguese", "es": "Spanish",
+    "zh": "Chinese", "ja": "Japanese", "ru": "Russian", "is": "Icelandic", "cs": "Czech", "da": "Danish",
     "sv": "Swedish", "nb": "Norwegian", "fi": "Finnish",
 }
 
@@ -203,9 +205,13 @@ def normalize_judge_errors(raw_errors: list[dict[str, Any]]) -> list[dict[str, A
 
 
 def score_judge_errors(raw_errors: list[dict[str, Any]], target_text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Normalize errors and derive document-level MQM metrics (never trust a model-given score)."""
+    """Normalize errors and derive document-level MQM metrics (never trust a model-given score).
+
+    ``words`` uses the pipeline's CJK-aware ``word_count`` (whitespace tokens with CJK characters
+    counted individually); for non-CJK texts it equals ``len(target_text.split())``.
+    """
     errors = normalize_judge_errors(raw_errors)
-    words = len(target_text.split())
+    words = word_count(target_text)
     return errors, score_errors(errors, words)
 
 
