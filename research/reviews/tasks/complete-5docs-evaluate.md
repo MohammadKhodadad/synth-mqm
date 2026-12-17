@@ -38,7 +38,16 @@
 - Caveats flagged for QC: single-pass whole-document judge, same model family as generator (self-preference risk), no human audit, construction gold not independent human MQM; `cx_pe` assumed clean but judge flags genuine errors so raw WORSE-vs-DEFAULT separation fails on translated tiers while English-anchor control works; evaluation cost slightly above informal ~$0.5 note; `failures.jsonl` has 5 entries (not 6 as guessed in task text).
 
 ## Independent review (quality-controller)
-- Pending.
+- Round 1 — `QC VERDICT: CHANGES_REQUESTED` (independent subagent `ses_d7cf3d82bffeGCZG7ipczNFFqa`, HEAD `95a57ce`). **P0: none. P1: none.** All code, dataset, exports, evaluation computations/artifacts independently verified correct; 4 localized P2 documentation-accuracy findings:
+  1. `research/09-evaluation.md` misattributed anchored cs BETTER regression (actual only regression: `en:minin-and-pozharsky-square:cs` 35.0→37.0, +2.0; 1983 cs improved 98.0→75.0, −23.0).
+  2. `research/07-v1-build-report.md` quoted edit `'gosflöskanna'→'skónna'` does not exist; actual edit 9 is `'gosflaskanna'→'skónna'`.
+  3. `research/07-v1-build-report.md` TL;DR still said 46 tests; current suite 60 passed.
+  4. `research/09-evaluation.md`: doc-stress judge type precision (`doc_empty` → critical `accuracy/omission`; `doc_gibberish`/`doc_shuffle`/`doc_unrelated` → critical `accuracy/mistranslation`) and cache-write wording (2,607,162 of 2,608,431 input tokens = 99.95%, 1,269 regular, 0 cached).
+- Fix: docs-only commit `179e69d` (no code/dataset/export/evaluation artifacts changed); all four verified against raw artifacts.
+- Round 2 (delta) — `QC VERDICT: APPROVED` (same reviewer, `179e69d`; no remaining P0/P1/P2 findings). Reviewer evidence: commit scope docs-only (+3/−3 `research/07`, +9/−9 `research/09`); raw anchored results match all per-doc values; edit quote matches edit 9 and `gosflöskanna` absent; TL;DR says "60 tests (46 build/anchored + 14 evaluation)", actual 60 passed, 36-test mention clearly historical; doc-stress types/mean 25.83 and token split match raw results/usage; scoped ruff clean; `git status --short` only foreign `?? synth_mqm/acquire.py`; no secrets.
 
 ## Final verification
-- Pending.
+- Commands + results: `uv run pytest -q` → **60 passed** (14 new offline evaluation tests); scoped ruff → All checks passed; validators OK for live (plain + `--env-file .env` secret scan; 5 docs/162 candidates), anchored (plain + secret scan; 9 docs/234), replay (plain; 5 docs/163); export zip verified byte-identical to folder/sidecar; evaluation cached rerun 162/162 cache hits $0.
+- Final artifacts: `data/datasets/wiki-5docs-en2is-v1` (created `2026-12-17T07:42:25Z`, backend `openai`, model `gpt-6-luna`, 162 rows, BETTER 5/5 with 60 edits, LLM-perturbed 45 accepted/5 skipped, cost this run $0.00090643, cumulative sync build spend $0.01580376); export `data/exports/wiki-5docs-en2is-v1.zip` sha256 `d8ea33809d50294e29449a8d88a5c03742a8cd85242bfcf65b85ed97d994e883` (192,521 B); replay archive/export and anchored dataset/export unchanged. Evaluation: 559 rows / 423 unique judge inputs / 0 failures, cost **$0.51538512** (cumulative live API spend Part A + Part B = **$0.53118888**); raw outputs under `data/evaluations/` + judge cache `data/cache/judge/`; report `research/09-evaluation.md`.
+- Commits: docs `eee3505`; evaluation code/tests `c2582fd`; evaluation report/docs `68c3e6a`; task record `95a57ce`, `179e69d` doc fixes, and this QC/final update.
+- QC approval (final artifact/commit): `QC VERDICT: APPROVED` at `179e69d` (delta verified) for the dataset/export/evaluation/report state described above.
