@@ -245,11 +245,11 @@ def render_reader(lp: str, out_dir: Path) -> Path:
         parts.append(st_card(str(len(summary.get("anchors") or [])), "anchors"))
     parts.append(st_card(str(funnel.get("docs_in_pilot", len(docs))), "docs in pilot pool"))
     parts.append(st_card(str(len(rows)), "candidate rows"))
-    parts.append(st_card(str(kind_counts.get("perturbed", 0)), "gold deterministic perturbed"))
+    parts.append(st_card(str(kind_counts.get("perturbed", 0) + kind_counts.get("anchor_perturbed", 0)), "gold deterministic perturbed"))
     if kind_counts.get("llm_perturbed"):
         parts.append(st_card(str(kind_counts.get("llm_perturbed", 0)), "LLM-perturbed (pending audit)"))
-    if kind_counts.get("doc_stress"):
-        parts.append(st_card(str(kind_counts.get("doc_stress", 0)), "doc-level stress variants"))
+    if kind_counts.get("doc_stress") or kind_counts.get("anchor_doc_stress"):
+        parts.append(st_card(str(kind_counts.get("doc_stress", 0) + kind_counts.get("anchor_doc_stress", 0)), "doc-level stress variants"))
     sw = sel["source_words"]
     parts.append(st_card(f"{sw['median']:g} / {sw['max']:g}", "source words median / max"))
     parts.append(st_card(f"{sel['pe_edit_rate_mt_to_target']['median']:g}", "PE edit-rate median (proxy)"))
@@ -315,13 +315,19 @@ def render_reader(lp: str, out_dir: Path) -> Path:
         n_gold = len(det_rows) + len(stress_rows)
         imp_desc = f"{imp['validation']['n_edits']} claimed edits" if imp else "agent-improver not run on this doc"
         worse_desc = f"{n_pert} candidates · {n_gold} gold, {len(llm_rows)} LLM (pending audit)" if llm_rows else f"{n_pert} candidates · exact gold MQM labels"
-        parts.append(
-            "<div class='ladder'>"
-            f"<div class='tier better'><div class='tier-h'>BETTER</div><div class='tier-t'>agent-improved translation</div><div class='tier-d'>{esc(imp_desc)}</div></div>"
-            "<div class='tier default'><div class='tier-h'>DEFAULT</div><div class='tier-t'>human post-edited translation (CX)</div><div class='tier-d'>assumed clean seed</div></div>"
-            f"<div class='tier worse'><div class='tier-h'>WORSE</div><div class='tier-t'>perturbed copies of DEFAULT</div><div class='tier-d'>{esc(worse_desc)}</div></div>"
-            "</div>"
-        )
+        if d.get("is_anchor"):
+            parts.append(
+                "<div class='note' style='margin-top:6px'><b>ANCHOR LANGUAGE (English source text):</b> clean reference text "
+                "(no BETTER/improvement tier and no translation DEFAULT for the anchor language); perturbed English and "
+                "English doc-stress variants are listed below.</div>")
+        else:
+            parts.append(
+                "<div class='ladder'>"
+                f"<div class='tier better'><div class='tier-h'>BETTER</div><div class='tier-t'>agent-improved translation</div><div class='tier-d'>{esc(imp_desc)}</div></div>"
+                "<div class='tier default'><div class='tier-h'>DEFAULT</div><div class='tier-t'>human post-edited translation (CX)</div><div class='tier-d'>assumed clean seed</div></div>"
+                f"<div class='tier worse'><div class='tier-h'>WORSE</div><div class='tier-t'>perturbed copies of DEFAULT</div><div class='tier-d'>{esc(worse_desc)}</div></div>"
+                "</div>"
+            )
         if imp:
             v = imp["validation"]
             edits = imp.get("edits") or []
@@ -353,26 +359,30 @@ def render_reader(lp: str, out_dir: Path) -> Path:
             )
             parts.append("</div>")
 
-        # section-by-section tri-view
-        parts.append("<h3 class='sec-title'>DEFAULT — source · raw MT · human post-edited translation (section by section)</h3>")
-        for sec in d["sections"]:
-            src_t = sec.get("source") or ""
-            mt_t = sec.get("mt")
-            tgt_t = sec.get("target") or ""
-            if not (src_t or mt_t or tgt_t):
-                continue
-            mt_html = f"<div class='txt'>{esc(mt_t)}</div>" if mt_t else "<div class='txt empty'>— no MT used in this section —</div>"
-            eng = f" <span style='text-transform:none'>· {esc(sec.get('mt_engine'))}</span>" if sec.get("mt_engine") else ""
-            parts.append(
-                "<div class='sec'>"
-                f"<div class='sec-h'>§{sec['seq'] + 1} · {esc(sec.get('section_id'))} · "
-                f"{len(src_t.split())} src words / {len((mt_t or '').split())} MT words / {len(tgt_t.split())} target words</div>"
-                "<div class='tri'>"
-                f"<div class='col src'><div class='col-h'>Source ({esc(src_lang)})</div><div class='txt'>{esc(src_t) or '<span class=empty>—</span>'}</div></div>"
-                f"<div class='col mt'><div class='col-h'>Raw MT{eng}</div>{mt_html}</div>"
-                f"<div class='col pe'><div class='col-h'>Human post-edited translation ({esc(tgt_lang)})</div><div class='txt'>{esc(tgt_t) or '<span class=empty>—</span>'}</div></div>"
-                "</div></div>"
-            )
+        # section-by-section tri-view (anchor docs: single clean English reference block)
+        if d.get("is_anchor"):
+            parts.append("<h3 class='sec-title'>ANCHOR (en) — clean English source text (reference)</h3>")
+            parts.append("<div class='sec'><div class='col'><div class='txt'>" + esc(d.get("target_text") or "") + "</div></div></div>")
+        else:
+            parts.append("<h3 class='sec-title'>DEFAULT — source · raw MT · human post-edited translation (section by section)</h3>")
+            for sec in d["sections"]:
+                src_t = sec.get("source") or ""
+                mt_t = sec.get("mt")
+                tgt_t = sec.get("target") or ""
+                if not (src_t or mt_t or tgt_t):
+                    continue
+                mt_html = f"<div class='txt'>{esc(mt_t)}</div>" if mt_t else "<div class='txt empty'>— no MT used in this section —</div>"
+                eng = f" <span style='text-transform:none'>· {esc(sec.get('mt_engine'))}</span>" if sec.get("mt_engine") else ""
+                parts.append(
+                    "<div class='sec'>"
+                    f"<div class='sec-h'>§{sec['seq'] + 1} · {esc(sec.get('section_id'))} · "
+                    f"{len(src_t.split())} src words / {len((mt_t or '').split())} MT words / {len(tgt_t.split())} target words</div>"
+                    "<div class='tri'>"
+                    f"<div class='col src'><div class='col-h'>Source ({esc(src_lang)})</div><div class='txt'>{esc(src_t) or '<span class=empty>—</span>'}</div></div>"
+                    f"<div class='col mt'><div class='col-h'>Raw MT{eng}</div>{mt_html}</div>"
+                    f"<div class='col pe'><div class='col-h'>Human post-edited translation ({esc(tgt_lang)})</div><div class='txt'>{esc(tgt_t) or '<span class=empty>—</span>'}</div></div>"
+                    "</div></div>"
+                )
 
         # perturbations: deterministic (batch 1-2), LLM (batch 3), doc-level stress
         def render_card(op_name: str, r: dict[str, Any], origin: str, description: str = "") -> str:

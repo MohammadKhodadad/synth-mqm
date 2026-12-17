@@ -60,9 +60,12 @@ def validate(dataset_dir: Path) -> list[str]:
             if _bad_url(meta.get(key)):
                 errors.append(f"doc {d.get('doc_id')}: malformed {key} {meta.get(key)!r}")
 
-    # manifest file hashes
-    for fname in ("documents.jsonl", "candidates.jsonl"):
+    # manifest file hashes (documents, candidates and plans when present)
+    for fname in sorted(set(manifest.get("files") or {}) | {"documents.jsonl", "candidates.jsonl"}):
         p = dataset_dir / fname
+        if not p.exists():
+            errors.append(f"manifest lists missing file {fname}")
+            continue
         h = hashlib.sha256(p.read_bytes()).hexdigest()
         info = (manifest.get("files") or {}).get(fname) or {}
         if info.get("sha256") != h:
@@ -299,12 +302,11 @@ def validate(dataset_dir: Path) -> list[str]:
             if r.get("topic") != anchor_by_id[aid].get("topic"):
                 errors.append(f"{rid}: topic {r.get('topic')!r} != anchor topic {anchor_by_id[aid].get('topic')!r}")
             kind = r.get("candidate_kind")
-            if kind in ("anchor_clean", "anchor_perturbed", "anchor_doc_stress") and lang != anchor_lang:
+            anchor_kinds = {"anchor_clean", "anchor_perturbed", "anchor_doc_stress"}
+            if lang == anchor_lang and kind not in anchor_kinds:
+                errors.append(f"{rid}: {kind} row must not exist for the anchor language {anchor_lang!r} (only {sorted(anchor_kinds)} allowed)")
+            if lang != anchor_lang and kind in anchor_kinds:
                 errors.append(f"{rid}: {kind} row must be in anchor language {anchor_lang!r}, got {lang!r}")
-            if kind in ("cx_pe", "cx_mt", "agent_improved", "llm_perturbed", "doc_stress") and lang == anchor_lang:
-                errors.append(f"{rid}: {kind} row must not exist for the anchor language (no improvement/translation tiers for {anchor_lang!r})")
-            if kind == "agent_improved" and lang == anchor_lang:
-                errors.append(f"{rid}: improvement rows are forbidden for the anchor language")
             pid = r.get("plan_id")
             if pid:
                 plan = plans_by_id.get(str(pid))
@@ -318,6 +320,28 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append(f"{rid}: anchor_scope=anchored without plan_id")
             if kind in ("agent_improved", "llm_perturbed") and lang == anchor_lang:
                 errors.append(f"{rid}: LLM tier rows are forbidden for the anchor language")
+        # plan <-> row consistency and plan statuses
+        rows_by_plan: dict[str, set[str]] = {}
+        for r in rows:
+            if r.get("plan_id"):
+                rows_by_plan.setdefault(str(r["plan_id"]), set()).add(str(r.get("lang")))
+        for pid2, plan in plans_by_id.items():
+            if plan.get("anchor_id") not in anchor_by_id:
+                errors.append(f"plan {pid2!r}: unknown anchor_id {plan.get('anchor_id')!r}")
+            langs_meta = plan.get("languages") or {}
+            if isinstance(langs_meta, dict):
+                for lg2, info in langs_meta.items():
+                    status = info.get("status") if isinstance(info, dict) else info
+                    has_row = lg2 in rows_by_plan.get(pid2, set())
+                    if isinstance(status, str) and status in ("applied", "applied_fallback") and not has_row:
+                        errors.append(f"plan {pid2!r}: language {lg2!r} status {status!r} but no row references the plan")
+                    if isinstance(status, str) and status.startswith(("skipped", "fallback_local")) and has_row:
+                        errors.append(f"plan {pid2!r}: language {lg2!r} status {status!r} but a row references the plan")
+        for pid2 in rows_by_plan:
+            if pid2 not in plans_by_id:
+                errors.append(f"rows reference unknown plan_id {pid2!r}")
+        if "anchor_plans" in manifest and manifest.get("anchor_plans") != list(plans_by_id.values()):
+            errors.append("manifest anchor_plans != plans.jsonl content")
         # batch provenance etc. handled generically below; manifest llm checks use rows above ids
     # required files
     for fname in ("manifest.json", "documents.jsonl", "candidates.jsonl", "usage.json", "failures.jsonl",

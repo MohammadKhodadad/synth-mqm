@@ -34,6 +34,7 @@ documents automatically before selecting anchors.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import re
@@ -66,7 +67,6 @@ from .llm_perturb import (
     build_llm_perturb_row,
     build_perturb_system_prompt,
     build_perturb_user_prompt,
-    select_op_sentences,
     validate_llm_perturb_payload,
 )
 from .perturb import (
@@ -188,6 +188,8 @@ def load_anchored_config(path: str | Path) -> dict[str, Any]:
     cfg["_config_path"] = str(p)
     anchor_lang = str(cfg.get("anchor_lang") or "en").strip().lower()
     cfg["anchor_lang"] = anchor_lang
+    if anchor_lang != "en":
+        raise ValueError("only anchor_lang='en' is supported (anchored plans and the anchor document assume English source text)")
     langs = [str(x).strip().lower() for x in (cfg.get("languages") or []) if str(x).strip()]
     langs = list(dict.fromkeys(langs))
     if not langs:
@@ -253,8 +255,12 @@ def fetch_language_docs(lang: str, data_dir: Path, *, src: str = "en", snapshot:
     with processed.open("w", encoding="utf-8") as fh:
         for d in docs:
             fh.write(json.dumps(d, ensure_ascii=False) + "\n")
+    try:
+        (raw_dir / "snapshot.txt").write_text(str(_snap), encoding="utf-8")
+    except Exception:  # pragma: no cover
+        pass
     if not quiet:
-        print(f"[acquisition] {len(docs)} documents -> {processed}", flush=True)
+        print(f"[acquisition] {len(docs)} documents -> {processed} (snapshot {_snap})", flush=True)
     return processed
 
 
@@ -290,6 +296,22 @@ def _norm_title(title: Any) -> str:
 def _slug(title: str) -> str:
     s = re.sub(r"[^a-z0-9]+", "-", str(title).lower()).strip("-")
     return s or "anchor"
+
+
+def _unique_anchor_id(title: str, anchor_lang: str, used: set[str]) -> str:
+    """Deterministic anchor id; adds a short hash suffix on slug collisions / generic slugs."""
+    base = f"{anchor_lang}:{_slug(title)}"
+    if base not in used and _slug(title) != "anchor":
+        used.add(base)
+        return base
+    h = hashlib.sha1(_norm_title(title).encode("utf-8")).hexdigest()[:6]
+    cand = f"{base}-{h}"
+    i = 2
+    while cand in used:
+        cand = f"{base}-{h}-{i}"
+        i += 1
+    used.add(cand)
+    return cand
 
 
 def _classify_anchor(data_dir: Path, title: str) -> dict[str, Any]:
@@ -338,13 +360,24 @@ def select_anchors(data_dir: Path, cfg: dict[str, Any]) -> tuple[list[dict[str, 
     min_tw = int(acfg.get("min_target_words", 150))
     min_sec = int(acfg.get("min_target_sections", 3))
     cands = []
+    passing_docs = 0
     for nt, by in index.items():
         ok = {lg: e for lg, e in by.items() if e["source_words"] >= min_sw and e["target_words"] >= min_tw and e["sections"] >= min_sec}
+        passing_docs += len(ok)
         if len(ok) >= min_langs:
             title = next(iter(ok.values()))["title"]
             cands.append({"norm_title": nt, "title": title, "langs": ok,
                           "source_words": max(e["source_words"] for e in ok.values())})
     cands.sort(key=lambda c: (-c["source_words"], c["title"]))
+    snapshots: set[str] = set()
+    for lg in paths:
+        side = data_dir / "raw" / "cx" / f"{src}2{lg}" / "snapshot.txt"
+        if side.exists():
+            try:
+                snapshots.add(side.read_text(encoding="utf-8").strip())
+            except Exception:
+                pass
+    detected_snapshot = next(iter(snapshots)) if len(snapshots) == 1 else None
     mode = str(acfg.get("mode", "topics")).lower()
     count = int(acfg.get("count") or 3)
     selected: list[dict[str, Any]] = []
@@ -370,9 +403,28 @@ def select_anchors(data_dir: Path, cfg: dict[str, Any]) -> tuple[list[dict[str, 
                 metadata_error = f"{type(exc).__name__}: {exc}"[:300]
                 cls = {"title": c["title"], "description": None, "categories": [], "primary_topic": "Other", "topics": [], "scores": {}, "error": metadata_error}
         cls_cache[nt] = cls
+        if cls.get("error") and metadata_error is None:
+            metadata_error = str(cls["error"])[:300]
         return cls
 
     topic_overrides = {_norm_title(k): v for k, v in (acfg.get("topic_overrides") or {}).items()}
+
+    def topic_for(c: dict[str, Any]) -> str:
+        ov = topic_overrides.get(c["norm_title"])
+        if ov:
+            return ov
+        return get_cls(c).get("primary_topic") or "Other"
+
+    def matched_topics_for(c: dict[str, Any]) -> list[str]:
+        ov = topic_overrides.get(c["norm_title"])
+        if ov:
+            return [ov]
+        cls = get_cls(c)
+        out = [x["topic"] for x in (cls.get("topics") or [])]
+        pt = cls.get("primary_topic")
+        if pt and pt not in out:
+            out.append(pt)
+        return out
 
     def add(c: dict[str, Any], topic: str) -> None:
         nt = c["norm_title"]
@@ -401,8 +453,7 @@ def select_anchors(data_dir: Path, cfg: dict[str, Any]) -> tuple[list[dict[str, 
                 continue
             if any(s["norm_title"] == c["norm_title"] for s in selected):
                 continue
-            cls = get_cls(c)
-            add(c, cls.get("primary_topic") or "Other")
+            add(c, topic_for(c))
         # extra count beyond explicit titles: fill with remaining auto candidates
         if len(selected) < count:
             used_topics = {s["topic"] for s in selected}
@@ -411,18 +462,17 @@ def select_anchors(data_dir: Path, cfg: dict[str, Any]) -> tuple[list[dict[str, 
                     break
                 if any(s["norm_title"] == c["norm_title"] for s in selected):
                     continue
-                cls = get_cls(c)
-                if cls.get("primary_topic") in (None, "Other") or cls["primary_topic"] in used_topics:
+                pt = topic_for(c)
+                if pt in (None, "Other") or pt in used_topics:
                     continue
-                used_topics.add(cls["primary_topic"])
-                add(c, cls["primary_topic"])
+                used_topics.add(pt)
+                add(c, pt)
     elif mode == "auto":
         used_topics: set[str] = set()
         for c in cands:
             if len(selected) >= count:
                 break
-            cls = get_cls(c)
-            pt = cls.get("primary_topic") or "Other"
+            pt = topic_for(c)
             if pt == "Other" or pt in used_topics:
                 continue
             used_topics.add(pt)
@@ -432,8 +482,7 @@ def select_anchors(data_dir: Path, cfg: dict[str, Any]) -> tuple[list[dict[str, 
                 break
             if any(s["norm_title"] == c["norm_title"] for s in selected):
                 continue
-            cls = get_cls(c)
-            add(c, cls.get("primary_topic") or "Other")
+            add(c, topic_for(c))
     else:  # topics
         requested = [t for t in (acfg.get("topics") or topics.DEFAULT_TOPICS)]
         if count < len(requested):
@@ -443,9 +492,7 @@ def select_anchors(data_dir: Path, cfg: dict[str, Any]) -> tuple[list[dict[str, 
             for c in cands:
                 if any(s["norm_title"] == c["norm_title"] for s in selected):
                     continue
-                cls = get_cls(c)
-                matched = [x["topic"] for x in (cls.get("topics") or [])]
-                if cls.get("primary_topic") == topic or topic in matched:
+                if topic in matched_topics_for(c):
                     found = (c, topic)
                     break
             if found is None:
@@ -459,8 +506,7 @@ def select_anchors(data_dir: Path, cfg: dict[str, Any]) -> tuple[list[dict[str, 
                 break
             if any(s["norm_title"] == c["norm_title"] for s in selected):
                 continue
-            cls = get_cls(c)
-            pt = cls.get("primary_topic") or "Other"
+            pt = topic_for(c)
             if pt != "Other" and pt not in used_topics:
                 used_topics.add(pt)
                 add(c, pt)
@@ -469,13 +515,11 @@ def select_anchors(data_dir: Path, cfg: dict[str, Any]) -> tuple[list[dict[str, 
                 break
             if any(s["norm_title"] == c["norm_title"] for s in selected):
                 continue
-            cls = get_cls(c)
-            add(c, cls.get("primary_topic") or "Other")
+            add(c, topic_for(c))
 
     if not selected and cands:
         fc = cands[0]
-        cls = get_cls(fc)
-        add(fc, cls.get("primary_topic") or "Other")
+        add(fc, topic_for(fc))
 
     # Load full docs for selected anchors and build anchor records
     want = {c["norm_title"]: c for c in selected}
@@ -494,6 +538,7 @@ def select_anchors(data_dir: Path, cfg: dict[str, Any]) -> tuple[list[dict[str, 
 
     anchors: list[dict[str, Any]] = []
     dropped: dict[str, str] = {}
+    used_anchor_ids: set[str] = set()
     for c in selected:
         nt = c["norm_title"]
         raw = collected.get(nt) or {}
@@ -501,7 +546,8 @@ def select_anchors(data_dir: Path, cfg: dict[str, Any]) -> tuple[list[dict[str, 
         if len(tdocs_raw) < min_langs:
             dropped[c["title"]] = f"only {len(tdocs_raw)} language document(s) available after loading"
             continue
-        rec = build_anchor_record(c, tdocs_raw, cfg)
+        aid = _unique_anchor_id(c["title"], cfg["anchor_lang"], used_anchor_ids)
+        rec = build_anchor_record(c, tdocs_raw, cfg, anchor_id=aid)
         if rec is None:
             dropped[c["title"]] = "empty English source text"
             continue
@@ -509,7 +555,9 @@ def select_anchors(data_dir: Path, cfg: dict[str, Any]) -> tuple[list[dict[str, 
     info = {
         "mode": mode,
         "languages_indexed": totals,
+        "docs_passing_filters": passing_docs,
         "candidates_considered": len(cands),
+        "snapshot": detected_snapshot,
         "requested_topics": acfg.get("topics") if mode == "topics" else [],
         "unfilled_topics": unfilled,
         "dropped": dropped,
@@ -550,7 +598,8 @@ def _anchor_english_doc(anchor_id: str, source_title: str, source_url: str, sour
     }
 
 
-def build_anchor_record(c: dict[str, Any], tdocs_raw: dict[str, dict[str, Any]], cfg: dict[str, Any]) -> dict[str, Any] | None:
+def build_anchor_record(c: dict[str, Any], tdocs_raw: dict[str, dict[str, Any]], cfg: dict[str, Any],
+                        *, anchor_id: str | None = None) -> dict[str, Any] | None:
     anchor_lang = cfg["anchor_lang"]
     topic = c.get("topic") or "Other"
     ref = max(tdocs_raw.values(), key=lambda d: len((d.get("source_text") or "").split()))
@@ -559,7 +608,7 @@ def build_anchor_record(c: dict[str, Any], tdocs_raw: dict[str, dict[str, Any]],
         return None
     ref_meta = ref.get("meta") or {}
     source_title = c["title"]
-    anchor_id = f"{anchor_lang}:{_slug(source_title)}"
+    anchor_id = anchor_id or f"{anchor_lang}:{_slug(source_title)}"
     source_url = clean_doc_url(ref_meta.get("sourceURL")) or f"https://en.wikipedia.org/wiki/{source_title.replace(' ', '_')}"
     en_doc = _anchor_english_doc(anchor_id, source_title, source_url, en_text, ref_meta, topic)
     target_docs: dict[str, dict[str, Any]] = {}
@@ -575,8 +624,15 @@ def build_anchor_record(c: dict[str, Any], tdocs_raw: dict[str, dict[str, Any]],
             meta["sourceURL"] = source_url
         if not (isinstance(meta.get("targetURL"), str) and meta["targetURL"].startswith(("http://", "https://"))):
             meta["targetURL"] = source_url
-        # canonical English source for the anchor (used by improve / untranslated_insert)
+        # canonical English source for the anchor (used by improve / untranslated_insert);
+        # keep the original CX source-word stats alongside the canonical numbers
         d["source_text"] = en_text
+        st = d.setdefault("stats", {})
+        if "cx_source_words" not in st:
+            st["cx_source_words"] = st.get("source_words")
+            st["cx_source_chars"] = st.get("source_chars")
+        st["source_words"] = len(en_text.split())
+        st["source_chars"] = len(en_text)
         d["doc_id"] = f"{anchor_id}:{lang}"
         d["source_doc_id"] = orig_id
         d["anchor_id"] = anchor_id
@@ -614,20 +670,73 @@ def build_anchor_record(c: dict[str, Any], tdocs_raw: dict[str, dict[str, Any]],
 _NUM_RE = re.compile(r"\d[\d.,]*\d|\d")
 _TOKEN_RE = re.compile(r"\d[\d.,]*\d|\d|[A-ZÀ-ÖØ-Þ][\w'’-]{2,}")
 _FRAG_STRIP = "\"'“”„«»,;:()[]"
+_SINGLE_ENTITY_RE = re.compile(r"^[A-ZÀ-ÖØ-Þ][\w'’-]{2,}$")
+_TEMPLATE_RE = re.compile(
+    r"\|\s*[\w-]+\s*=|↑|\b(?:Vorlage|Cite\s+\w+|Fehler bei Vorlage|Abgerufen|Webarchive|Internetquelle|"
+    r"ISBN|doi|JSTOR|PMID|PMC|archived from|Retrieved|Externí odkazy|Reference[s]?|Originally|"
+    r"News Network|Baltimore Sun|Press Release|Associated Press|Parameter|link is dead|dead link)\b",
+    re.IGNORECASE,
+)
+# Capitalised non-entities that should not be used as ne_swap replacements.
+_NON_ENTITY_WORDS = {
+    "january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+    "november", "december", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "the", "this", "that", "these", "those", "he", "she", "it", "they", "we", "you", "his", "her", "its",
+    "their", "there", "here", "when", "while", "also", "only", "even", "many", "most", "some", "all", "one",
+    "two", "three", "four", "five", "however", "meanwhile", "later", "earlier", "today", "yesterday",
+    "tomorrow", "north", "south", "east", "west", "new", "old", "first", "second", "third", "after", "before",
+    "during", "following", "in", "on", "at", "by", "for", "from", "with", "as", "but", "and", "or", "if",
+    "english", "french", "german", "indian", "american", "russian", "soviet", "czech", "chinese", "israeli",
+    "african", "european", "asian", "british", "japanese", "italian", "spanish", "polish", "ukrainian",
+    "government", "police", "army", "navy", "war", "world", "state", "university", "institute", "committee",
+    "company", "ministry", "court", "party", "union", "council", "bureau", "department", "society",
+    "association", "organization", "organisation",
+}
+
+
+def _token_pattern(token: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<!\w){re.escape(token)}(?!\w)")
+
+
+def _token_count(text: str, token: str) -> int:
+    return len(_token_pattern(token).findall(text)) if token else 0
+
+
+def _token_span(text: str, token: str) -> tuple[int, int] | None:
+    """Position of a whole-token (word-boundary) match, or None if not exactly one match."""
+    matches = list(_token_pattern(token).finditer(text)) if token else []
+    if len(matches) != 1:
+        return None
+    return matches[0].start(), matches[0].end()
+
+
+def _is_prose_like(sent_text: str) -> bool:
+    """Reject citation/template lines and other non-prose units (used for anchored alignment)."""
+    t = (sent_text or "").strip()
+    if not t or "\n" in t:
+        return False
+    if is_junk_sentence(t):
+        return False
+    if _TEMPLATE_RE.search(t):
+        return False
+    if not (t[0].isupper() or t[0] in "\"'«“„"):
+        return False
+    # list/template-ish: too many pipes/equals or no sentence-final punctuation
+    if t.count("|") >= 1 or t.count("=") >= 2:
+        return False
+    return True
 
 
 def _plan_sentences(text: str, *, min_words: int = 10, max_words: int = 45) -> list[Any]:
     out = []
     for s in split_sentences(text):
         t = s.text.strip()
-        if "\n" in t:
-            continue
         w = len(t.split())
         if not (min_words <= w <= max_words):
             continue
         if text.count(t) != 1:
             continue
-        if is_junk_sentence(t):
+        if not _is_prose_like(t):
             continue
         out.append(s)
     return out
@@ -649,12 +758,17 @@ def _candidate_tokens(sentence_text: str) -> list[str]:
 
 
 def _find_aligned_sentence(text: str, token: str) -> Any | None:
+    """Find the unique prose-like sentence containing `token` as a whole token."""
+    if not token or _token_count(text, token) != 1:
+        return None
     cands = []
     for s in split_sentences(text):
         st = s.text.strip()
-        if "\n" in st or token not in st or len(st.split()) < 4:
+        if len(st.split()) < 4 or text.count(st) != 1:
             continue
-        if text.count(st) != 1:
+        if not _is_prose_like(st):
+            continue
+        if _token_count(st, token) != 1:
             continue
         cands.append(s)
     return cands[0] if len(cands) == 1 else None
@@ -720,14 +834,32 @@ def _mutate_number_token(tok: str, rng: random.Random) -> str | None:
 
 
 def _pick_fragment(sent_text: str, rng: random.Random) -> str | None:
-    words = [w for w in sent_text.split() if any(ch.isalpha() for ch in w)]
-    if len(words) < 4:
+    """Pick a contiguous 3-7 word English phrase from the sentence (keeps internal function words)."""
+    tokens = sent_text.split()
+    if len(tokens) < 4:
         return None
-    k = rng.randint(3, min(7, len(words)))
-    piece = " ".join(words[:k]).strip(_FRAG_STRIP)
-    if len(piece.split()) < 3 or not any(ch.isalpha() for ch in piece):
-        return None
-    return piece
+    for _ in range(12):
+        start = rng.randint(0, max(0, len(tokens) - 3))
+        max_k = min(7, len(tokens) - start)
+        k = rng.randint(3, max_k)
+        piece = " ".join(tokens[start:start + k]).strip(_FRAG_STRIP)
+        if len(piece.split()) >= 3 and any(ch.isalpha() for ch in piece) and piece[0].isalpha():
+            return piece
+    return None
+
+
+def _select_llm_sentences(target_text: str, ops: list[str], seed: int, doc_id: str, *, min_words: int = 10, max_words: int = 40) -> dict[str, str | None]:
+    """Like llm_perturb.select_op_sentences but restricted to prose-like (non-template) sentences."""
+    rng = random.Random(f"{seed}:{doc_id}:llm_perturb")
+    sents = [s for s in prose_sentences(target_text, min_words=8) if _is_prose_like(s.text)]
+    seen = Counter(s.text for s in sents)
+    uniq = [s for s in sents if seen[s.text] == 1 and target_text.count(s.text) == 1
+            and min_words <= len(s.text.split()) <= max_words]
+    order = uniq[:]
+    rng.shuffle(order)
+    if not order:
+        return {op: None for op in ops}
+    return {op: order[i % len(order)].text for i, op in enumerate(ops)}
 
 
 def build_anchor_plans(anchor: dict[str, Any], ops: list[str], seed: int) -> list[dict[str, Any]]:
@@ -745,7 +877,8 @@ def build_anchor_plans(anchor: dict[str, Any], ops: list[str], seed: int) -> lis
         if op in ("sentence_delete", "sentence_duplicate", "sentence_truncate", "untranslated_insert"):
             for sent in sents:
                 toks = [t for t in _candidate_tokens(sent.text)
-                        if all(_find_aligned_sentence(tdocs[lg]["target_text"], t) is not None for lg in langs)]
+                        if _token_count(sent.text, t) == 1 and _token_count(en_text, t) == 1
+                        and all(_find_aligned_sentence(tdocs[lg]["target_text"], t) is not None for lg in langs)]
                 if not toks:
                     continue
                 tok = toks[0]
@@ -771,7 +904,9 @@ def build_anchor_plans(anchor: dict[str, Any], ops: list[str], seed: int) -> lis
                 for tok in _candidate_tokens(sent.text):
                     if not re.fullmatch(r"\d[\d.,]*\d|\d", tok):
                         continue
-                    if en_text.count(tok) != 1 or not all(tdocs[lg]["target_text"].count(tok) == 1 for lg in langs):
+                    if en_text.count(tok) != 1 or _token_count(en_text, tok) != 1:
+                        continue
+                    if not all(_token_count(tdocs[lg]["target_text"], tok) == 1 for lg in langs):
                         continue
                     new_tok = _mutate_number_token(tok, op_rng)
                     if not new_tok:
@@ -782,13 +917,19 @@ def build_anchor_plans(anchor: dict[str, Any], ops: list[str], seed: int) -> lis
                     break
         elif op == "ne_swap":
             en_ents = extract_entities(en_text)
+            # only standalone, single-token, capitalised names as source token and replacement
+            repl_pool = [e.strip() for e in en_ents
+                         if _SINGLE_ENTITY_RE.match(e.strip()) and e.strip() not in _ENTITY_STOPWORDS
+                         and e.strip().lower() not in _NON_ENTITY_WORDS]
             for sent in sents:
                 for tok in _candidate_tokens(sent.text):
-                    if not re.match(r"^[A-ZÀ-ÖØ-Þ]", tok) or tok in _ENTITY_STOPWORDS or len(tok) < 4:
+                    if not _SINGLE_ENTITY_RE.match(tok) or tok in _ENTITY_STOPWORDS or len(tok) < 4:
                         continue
-                    if en_text.count(tok) != 1 or not all(tdocs[lg]["target_text"].count(tok) == 1 for lg in langs):
+                    if _token_count(en_text, tok) != 1:
                         continue
-                    pool = [e for e in en_ents if e.strip() and e.strip() != tok and e.strip().lower() != tok.lower()]
+                    if not all(_token_count(tdocs[lg]["target_text"], tok) == 1 for lg in langs):
+                        continue
+                    pool = [e for e in repl_pool if e != tok and e.lower() != tok.lower()]
                     if not pool:
                         continue
                     repl = op_rng.choice(pool)
@@ -927,10 +1068,11 @@ def _instantiate_plan_perturbation(plan: dict[str, Any], anchor: dict[str, Any],
     if op in ("num_swap", "ne_swap"):
         tok = plan.get("token") or ""
         repl = plan.get("new_token") or ""
-        if not tok or not repl or text.count(tok) != 1:
+        span = _token_span(text, tok) if tok and repl else None
+        if span is None:
             return None, "anchor_token_not_unique"
-        pos = text.find(tok)
-        new_text = text[:pos] + repl + text[pos + len(tok):]
+        pos, end = span
+        new_text = text[:pos] + repl + text[end:]
         if op == "num_swap":
             err = make_error("accuracy", "mistranslation", "major", pos, pos + len(repl), repl, perturbation=op,
                              original_span_text=tok, note=f"one digit of a number changed ({src_note})",
@@ -967,6 +1109,38 @@ def _doc_stress_ops(cfg: dict[str, Any]) -> list[str]:
         return list(DOC_STRESS_OPS)
     from .doc_stress import DOC_STRESS_OPS
     return [op for op in ds if op in DOC_STRESS_OPS]
+
+
+def _error_sentence_ok(target_text: str, op: str, err: dict[str, Any]) -> bool:
+    """Check that the sentence affected by a language-local deterministic op is prose-like."""
+    if op == "sentence_delete":
+        return _is_prose_like(str(err.get("removed_text") or ""))
+    if op == "sentence_duplicate":
+        return _is_prose_like(str(err.get("span_text") or ""))
+    if op == "sentence_truncate":
+        return _is_prose_like(str(err.get("original_span_text") or ""))
+    if op == "unrelated_insert":
+        return _is_prose_like(str(err.get("span_text") or ""))
+    if op == "untranslated_insert":
+        return True
+    pos = int(err.get("span_start") or 0)
+    for s in split_sentences(target_text):
+        if s.start <= pos <= s.end:
+            return _is_prose_like(s.text)
+    return True
+
+
+def _apply_local_prose_op(target_text: str, op: str, seed_key: str, ctx: dict[str, Any], *, attempts: int = 8) -> dict[str, Any] | None:
+    """Apply a language-local deterministic op, retrying with derived rng seeds if it lands on a
+    citation/template/non-prose sentence (first attempt uses the original seed for determinism)."""
+    for attempt in range(attempts):
+        rng = random.Random(seed_key if attempt == 0 else f"{seed_key}:retry{attempt}")
+        res = apply_perturbation(target_text, op, rng, dict(ctx))
+        if res is None:
+            return None
+        if _error_sentence_ok(target_text, op, res["error"]):
+            return res
+    return None
 
 
 def build_anchored_deterministic_rows(anchors: list[dict[str, Any]], cfg: dict[str, Any], seed: int,
@@ -1024,7 +1198,7 @@ def build_anchored_deterministic_rows(anchors: list[dict[str, Any]], cfg: dict[s
                 plan_status[aid][plan["plan_id"]][anchor_lang] = f"fallback_local:{status}"
             elif op == "untranslated_insert":
                 continue  # does not make sense for the anchor language
-            res = apply_perturbation(en_text, op, random.Random(kind_seeds[op]), dict(en_ctx_base))
+            res = _apply_local_prose_op(en_text, op, str(kind_seeds[op]), en_ctx_base)
             if res is None:
                 continue
             err = res["error"]
@@ -1077,7 +1251,7 @@ def build_anchored_deterministic_rows(anchors: list[dict[str, Any]], cfg: dict[s
                         rows.append(row)
                         continue
                     plan_status[aid][plan["plan_id"]][lang] = f"fallback_local:{status}"
-                res = apply_perturbation(target_text, op, random.Random(kind_seeds[op]), dict(ctx_base))
+                res = _apply_local_prose_op(target_text, op, str(kind_seeds[op]), ctx_base)
                 if res is None:
                     continue
                 err = res["error"]
@@ -1196,7 +1370,7 @@ def run_anchored_llm_perturbations(backend, anchors: list[dict[str, Any]], cfg: 
             if lang == anchor_lang:
                 continue
             lp = f"{anchor_lang}2{lang}"
-            sentence_map = select_op_sentences(doc["target_text"], ops, seed, doc["doc_id"])
+            sentence_map = _select_llm_sentences(doc["target_text"], ops, seed, doc["doc_id"])
             system = build_perturb_system_prompt(anchor_lang, lang)
             for op in ops:
                 sentence = sentence_map.get(op)
@@ -1312,7 +1486,9 @@ def build_anchored_dataset(config_path: str | Path, *, overrides: dict[str, Any]
     anchor_lang = cfg["anchor_lang"]
     langs = cfg["languages"]
     name = cfg["name"]
-    out_dir = Path(overrides["out_dir"]) if overrides.get("out_dir") else (data_dir / "datasets" / name)
+    out_dir = (Path(overrides["out_dir"]) if overrides.get("out_dir") else
+               (Path(cfg["output"]["out_dir"]) if (cfg.get("output") or {}).get("out_dir") else
+                data_dir / "datasets" / name))
 
     print(f"[anchored] {name}: anchor_lang={anchor_lang} languages={langs} config={config_path}", flush=True)
     # -- 1. acquisition + anchor selection ----------------------------------------------------
@@ -1545,14 +1721,16 @@ def _write_anchored_outputs(out_dir: Path, final_out_dir: Path, *, cfg: dict[str
     replay_source = getattr(backend, "source", None) if backend.name == "replay" else None
     target_docs_for_stats = [d for a in anchors for d in a["target_docs"].values()]
     all_docs_seen = sum(sel_info.get("languages_indexed", {}).values()) or len(docs_out_list)
-    funnel = {"docs_in_pilot": all_docs_seen, "docs_passing_filters": all_docs_seen, "docs_reconstructed": all_docs_seen,
+    funnel = {"docs_in_pilot": all_docs_seen,
+              "docs_passing_filters": int(sel_info.get("docs_passing_filters", all_docs_seen)),
+              "docs_reconstructed": all_docs_seen,
               "docs_selected": len(docs_out_list)}
     by_kind = dict(Counter(r.get("candidate_kind") for r in rows))
     by_status = dict(Counter((r.get("annotations") or {}).get("label_status", "?") for r in rows))
     by_topic = dict(Counter(r.get("topic") for r in rows))
     by_lang = dict(Counter(r.get("lang") for r in rows))
     by_anchor = dict(Counter(r.get("anchor_id") for r in rows))
-    snapshot = cfg["acquisition"].get("snapshot")
+    snapshot = sel_info.get("snapshot") or cfg["acquisition"].get("snapshot")
     llm_cfg = cfg["llm"]
     ov = overrides
     manifest: dict[str, Any] = {
@@ -1649,6 +1827,14 @@ def _anchored_reproduce_args(cfg: dict[str, Any], cfg_path: str, overrides: dict
         parts.append(f'--data-dir "{overrides["data_dir"]}"')
     if overrides.get("no_llm"):
         parts.append("--no-llm")
+    if overrides.get("seed") is not None and int(overrides["seed"]) != int(cfg.get("seed", 13)):
+        parts.append(f"--seed {overrides['seed']}")
+    if overrides.get("num_anchors") is not None:
+        parts.append(f"--num-anchors {overrides['num_anchors']}")
+    if overrides.get("titles"):
+        parts.append(f'--titles "{overrides["titles"]}"')
+    if overrides.get("fetch_missing"):
+        parts.append("--fetch-missing")
     if replay:
         rf = overrides.get("replay_file") or cfg["llm"].get("replay_file")
         if rf:
@@ -1678,7 +1864,7 @@ def _write_anchored_report(out_dir: Path, manifest: dict[str, Any], anchors: lis
     lines.append("")
     lines.append(f"- Created: {manifest['created_utc']} · pipeline v{manifest['pipeline_version']} · schema v{manifest['schema_version']} · seed {manifest['seed']}")
     lines.append(f"- **Anchor language:** `{manifest['anchor_lang']}` (clean English source article + perturbed English + English doc stress; **no improvement tier for the anchor language**)")
-    lines.append(f"- **Target languages:** {', '.join(f'`{lg}`' for lg in manifest['languages'])} (each: DEFAULT human PE, raw MT, BETTER improve against the English source, deterministic anchored/local perturbations, LLM perturbations, doc stress)")
+    lines.append(f"- **Target languages:** {', '.join(f'`{lg}`' for lg in manifest['languages'])} (per target-language document: DEFAULT human PE, raw MT when the CX document includes it, BETTER improve against the English source, deterministic anchored/local perturbations, LLM perturbations, doc stress)")
     lines.append(f"- **Anchors:** {len(anchors)} · **documents (incl. English anchors):** {manifest['funnel']['docs_selected']} · **candidate rows:** {len(rows)}")
     lines.append("- Labels: deterministic/anchor perturbations + doc-level stress = gold by construction; BETTER = claimed minimal-edit improvement (pending audit); LLM-perturbed = pending audit; raw MT = unlabeled; English anchor = clean reference (`anchor_reference`). **No MQM judge/annotation pass was run.**")
     lines.append(f"- License: {manifest['license']} — see `LICENSE-DATA.md` and per-record URLs.")
