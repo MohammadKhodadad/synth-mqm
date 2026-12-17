@@ -77,6 +77,7 @@ from .perturb import (
     extract_entities,
     is_junk_sentence,
     prose_sentences,
+    sentence_start_ok,
     split_sentences,
 )
 from .pipeline import (
@@ -731,7 +732,7 @@ def _is_prose_like(sent_text: str) -> bool:
         return False
     if _TEMPLATE_RE.search(t):
         return False
-    if not (t[0].isupper() or t[0] in "\"'«“„"):
+    if not sentence_start_ok(t[0]):
         return False
     # list/template-ish: too many pipes/equals or no sentence-final punctuation
     if t.count("|") >= 1 or t.count("=") >= 2:

@@ -1,0 +1,75 @@
+{
+  "name": "triplets-8lang-5docs-v1",
+  "languages": ["en", "fr", "de", "pt", "es", "zh", "ja", "ru"],
+  "seed": 13,
+  "acquisition": {
+    "source": "wikipedia_pages",
+    "titles": [
+      "Marginal cost",
+      "Timothy Snyder",
+      "Mount Everest",
+      "Poetry",
+      "Vaccine"
+    ],
+    "topics": {
+      "Marginal cost": "Business & economics",
+      "Timothy Snyder": "History",
+      "Mount Everest": "Geography & environment",
+      "Poetry": "Literature & writing",
+      "Vaccine": "Medicine & Health",
+      "Coffee": "Food & culture",
+      "Marie Curie": "Science & technology",
+      "William Shakespeare": "Literature & writing",
+      "Malaria": "Medicine & Health",
+      "Association football": "Sports",
+      "World War II": "History"
+    },
+    "fallback_titles": [
+      "Coffee",
+      "Marie Curie",
+      "William Shakespeare",
+      "Malaria",
+      "Association football",
+      "World War II"
+    ],
+    "fetch_missing": true,
+    "min_interval_sec": 2.0,
+    "min_words": 100,
+    "max_words": 26000
+  },
+  "triplets": {
+    "source_roles": ["human", "better"],
+    "positive_tiers": ["human", "better"],
+    "pairs_per_anchor": 4,
+    "negatives_per_positive": 2,
+    "negative_ops": [
+      "char_typo",
+      "word_drop",
+      "word_swap",
+      "punct_delete",
+      "sentence_delete",
+      "sentence_duplicate",
+      "sentence_truncate",
+      "span_repeat",
+      "num_swap",
+      "case_error",
+      "ne_swap",
+      "parenthetical_delete",
+      "unrelated_insert"
+    ]
+  },
+  "llm": {
+    "backend": "openai",
+    "model": "gpt-6-luna",
+    "reasoning_effort": "low",
+    "concurrency": 4,
+    "replay_file": null,
+    "replay_provider": "replay",
+    "replay_model": "replay",
+    "improve_max_output_tokens": 8000,
+    "max_semantic_retries": 2
+  },
+  "output": {
+    "out_dir": null
+  }
+}

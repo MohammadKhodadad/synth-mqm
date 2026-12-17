@@ -29,15 +29,43 @@ from typing import Any
 
 from .scoring import make_error
 
+# CJK scripts (kana, han, hangul, compatibility ideographs) are written without word spaces and use
+# full-width sentence punctuation; count each CJK character as one word unit and split on 。！？.
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+_CJK_TERMINALS = "。！？"
+_SENT_TERMINALS = ".!?…。！？"
+_CLOSERS = "\"'»”’)]」』】）》〉"
+_SENT_STARTS = "\"'«“„¿¡（「『【"
+
 # Sentence end: terminal punctuation, optional inline citation markers like ".[1][2]", optional closers.
-_SENT_END_RE = re.compile(r'[.!?…]+(?:\s*\[\d+\])*["»”’\')\]]*')
+_SENT_END_RE = re.compile(r'[.!?…。！？]+(?:\s*\[\d+\])*["»”’\')\]」』】）》〉]*')
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
 _WORD_RE = re.compile(r"\S+")
 _ALPHA_RE = re.compile(r"^[^\W\d_]+$", re.UNICODE)
 _LATIN_UPPER = "A-ZÀ-ÖØ-Þ"
+_UPPER = "A-ZÀ-ÖØ-ÞА-ЯЁ"
 _ENTITY_RE = re.compile(
-    rf"[{_LATIN_UPPER}][\w'’\-]+(?:\s+(?:[{_LATIN_UPPER}][\w'’\-]+|of|the|and|de|van|von|der|da|del|la)){{0,3}}"
+    rf"[{_UPPER}][\w'’\-]+(?:\s+(?:[{_UPPER}][\w'’\-]+|of|the|and|de|van|von|der|da|del|la)){{0,3}}"
 )
+
+
+def has_cjk(text: str) -> bool:
+    """True if the text contains CJK (kana / han / hangul) characters."""
+    return bool(_CJK_RE.search(text or ""))
+
+
+def word_count(text: str) -> int:
+    """Whitespace-token count, with CJK characters counted individually (zh/ja have no word spaces)."""
+    n = 0
+    for tok in (text or "").split():
+        cjk = len(_CJK_RE.findall(tok))
+        n += (cjk + len(_CJK_RE.sub(" ", tok).split())) if cjk else 1
+    return n
+
+
+def sentence_start_ok(ch: str) -> bool:
+    """Whether a character can start a prose sentence (uppercase letter, digit, quote, inverted mark, CJK)."""
+    return bool(ch) and (ch.isupper() or ch.isdigit() or ch in _SENT_STARTS or bool(_CJK_RE.match(ch)))
 
 
 @dataclass
@@ -92,7 +120,10 @@ def split_sentences(text: str) -> list[Sent]:
 
     for m in _SENT_END_RE.finditer(text):
         end = m.end()
-        if end < n and not text[end].isspace():
+        seg = m.group()
+        cjk_term = any(ch in seg for ch in _CJK_TERMINALS)
+        # CJK sentences are not followed by whitespace: always allow a split after 。！？
+        if end < n and not text[end].isspace() and not cjk_term:
             continue
         if _false_sentence_boundary(text, m):
             continue
@@ -106,6 +137,8 @@ _JUNK_MARKERS = (
     "http", "www.", "archived from", "from the original on", "retrieved ", "↑", "isbn", "doi:",
     "pmid", "bibcode", "arxiv", "citace", "externí odkazy", "external links", "references",
     "reference list", "související články", "afrit af", "geymt þann", "sótt ",
+    "参考文献", "參考文獻", "参考资料", "外部リンク", "関連項目", "脚注", "примечания",
+    "литература", "внешние ссылки", "см. также",
 )
 
 
@@ -122,15 +155,15 @@ def is_junk_sentence(text: str) -> bool:
 def _eligible_sents(text: str, min_words: int = 8) -> list[Sent]:
     out: list[Sent] = []
     for s in split_sentences(text):
-        if len(s.text.split()) < min_words:
+        if word_count(s.text) < min_words:
             continue
         if "\n" in s.text:
             continue
-        if s.text[-1] not in ".!?…" and s.text[-1] not in "\"'»”’)]":
+        if s.text[-1] not in _SENT_TERMINALS and s.text[-1] not in _CLOSERS:
             continue
-        # Real sentence starts are capitalised (or quoted); lowercase fragments appear when an
+        # Real sentence starts are capitalised (or quoted / CJK); lowercase fragments appear when an
         # abbreviation (e.g. "t.d." / "e.g.") tricks the splitter - skip them.
-        if not (s.text[0].isupper() or s.text[0] in "\"'«“„"):
+        if not sentence_start_ok(s.text[0]):
             continue
         if is_junk_sentence(s.text):
             continue
@@ -150,9 +183,9 @@ def prose_ratio(text: str) -> float:
     for s in split_sentences(text):
         if "\n" in s.text:
             continue
-        if len(s.text.split()) < 8:
+        if word_count(s.text) < 8:
             continue
-        if s.text[-1] not in ".!?…\"'»”’)]":
+        if s.text[-1] not in _SENT_TERMINALS and s.text[-1] not in _CLOSERS:
             continue
         total += 1
         if not is_junk_sentence(s.text):
@@ -309,30 +342,40 @@ _ABBREV = {
 
 
 def op_punct_delete(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
-    cands = []
+    cands: list[tuple[int, str, str]] = []
     for sent in _eligible_sents(text, min_words=8):
         t = sent.text.rstrip()
-        if len(t) < 25 or not t.endswith(".") or t.endswith(".."):
+        if len(t) < 25:
             continue
-        words = t[:-1].split()
-        if not words:
+        if t.endswith(".") and not t.endswith(".."):
+            terminal = "."
+        elif t.endswith("。"):
+            terminal = "。"
+        else:
             continue
-        last = words[-1].strip("\"'»“”()[]").lower()
-        if len(last) < 4 or not _ALPHA_RE.match(last) or last in _ABBREV:
+        body = t[:-1]
+        if terminal == ".":
+            words = body.split()
+            if not words:
+                continue
+            last = words[-1].strip("\"'»“”()[]").lower()
+            if len(last) < 4 or not _ALPHA_RE.match(last) or last in _ABBREV:
+                continue
+            # Filter list fragments / table rows: need several words of reasonable length.
+            if sum(1 for w in body.split() if len(w) >= 4) < 4:
+                continue
+        elif word_count(body) < 8:
             continue
-        # Filter list fragments / table rows: need several words of reasonable length.
-        if sum(1 for w in t.split() if len(w) >= 4) < 4:
-            continue
-        cands.append((sent.start, t))
+        cands.append((sent.start, t, terminal))
     if not cands:
         return None
-    start, t = rng.choice(cands)
+    start, t, terminal = rng.choice(cands)
     dot = start + len(t) - 1
     new_text = text[:dot] + text[dot + 1 :]
     err = make_error(
         "fluency", "punctuation", "minor", dot, dot, "",
         perturbation="punct_delete",
-        removed_text=".",
+        removed_text=terminal,
         note="sentence-final period removed",
         source_inspiration="DEMETR 27 omitted final punctuation (minor); SMAUG transf-del-punct-span",
     )
@@ -667,6 +710,13 @@ _CLAUSE_STARTERS = {
     "aber", "und", "that", "which", "who", "because", "when", "if", "and", "but", "or", "que", "qui",
     "car", "parce", "quand", "si", "mais", "et", "ou", "dat", "omdat", "als", "maar", "of", "om",
     "att", "som", "men", "fordi", "når", "hvis", "ett", "och", "eller", "där", "när",
+    # Spanish / Portuguese
+    "porque", "cuando", "pero", "donde", "quien", "quienes", "mientras", "aunque", "pues",
+    "embora", "porém", "entretanto", "enquanto", "conforme", "pois", "mas", "onde", "quem", "cujo",
+    # Russian
+    "который", "которая", "которое", "которые", "которого", "которой", "которых", "котором", "которым",
+    "что", "чтобы", "потому", "так", "когда", "если", "но", "или", "где", "пока", "хотя", "поскольку",
+    "однако", "которую", "которыми", "чей", "чья", "чьи", "кем", "чем",
 }
 
 

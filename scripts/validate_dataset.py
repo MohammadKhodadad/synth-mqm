@@ -43,6 +43,14 @@ KNOWN_STATUS = {"gold_by_construction", "clean_seed_assumed", "agent_claimed_imp
 def validate(dataset_dir: Path) -> list[str]:
     errors: list[str] = []
     manifest = json.loads((dataset_dir / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("dataset_type") == "triplets":
+        # Triplet datasets have their own schema/checks; delegate to the dedicated validator.
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from validate_triplets import validate as validate_triplets
+
+        return validate_triplets(dataset_dir)
     docs = [json.loads(line) for line in (dataset_dir / "documents.jsonl").open(encoding="utf-8")]
     rows = [json.loads(line) for line in (dataset_dir / "candidates.jsonl").open(encoding="utf-8")]
     usage = json.loads((dataset_dir / "usage.json").read_text(encoding="utf-8"))
@@ -409,6 +417,10 @@ def main() -> int:
         return 1
     rows = sum(1 for _ in (d / "candidates.jsonl").open(encoding="utf-8"))
     docs = sum(1 for _ in (d / "documents.jsonl").open(encoding="utf-8"))
+    if (d / "triplets.jsonl").exists():
+        trips = sum(1 for _ in (d / "triplets.jsonl").open(encoding="utf-8"))
+        print(f"OK: {d} — {docs} documents, {rows} candidates, {trips} triplets; all integrity checks passed.")
+        return 0
     print(f"OK: {d} — {docs} documents, {rows} candidates; all integrity checks passed.")
     return 0
 

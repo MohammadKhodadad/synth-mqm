@@ -1,0 +1,891 @@
+"""Offline tests for the 8-language all-to-all triplet pipeline (no network, no live LLM calls)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import random
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+from synth_mqm import cli, triplets, wikipages
+from synth_mqm.improve import _lang_name, build_improve_system_prompt
+from synth_mqm.perturb import apply_perturbation, split_sentences, word_count
+from synth_mqm.pipeline import IMPROVE_PROMPT_VERSION
+
+REPO = Path(__file__).resolve().parents[1]
+LANGS = ["en", "fr", "de", "pt", "es", "zh", "ja", "ru"]
+ANCHOR_TITLES = ["Test Article", "Second Article", "Third Article"]
+
+TEXTS: dict[str, dict[str, str]] = {
+    "Test Article": {
+        "en": "Marginal cost is the change in total cost that arises when the quantity produced changes by one unit. "
+              "In 1998 the Oxford committee published a detailed report about production costs, but it did not mention the older factory. "
+              "The average cost includes fixed expenses (such as buildings and machinery) while marginal cost ignores them. "
+              "Economists often use this concept when they compare long-run decisions with short-run decisions.",
+        "fr": "Le coût marginal est la variation du coût total qui résulte d'une augmentation d'une unité de la production. "
+              "En 1998, le comité de Paris a publié un rapport détaillé sur les coûts de production, mais il n'a pas mentionné l'ancienne usine. "
+              "Le coût moyen comprend les dépenses fixes (comme les bâtiments et les machines) tandis que le coût marginal les ignore. "
+              "Les économistes utilisent souvent ce concept lorsqu'ils comparent les décisions de longue durée avec les décisions de courte durée.",
+        "de": "Die Grenzkosten sind die Änderung der Gesamtkosten, die entsteht, wenn die produzierte Menge um eine Einheit steigt. "
+              "Im Jahr 1998 veröffentlichte das Komitee in Berlin einen ausführlichen Bericht über die Produktionskosten, aber es erwähnte die ältere Fabrik nicht. "
+              "Die Durchschnittskosten enthalten feste Ausgaben (wie Gebäude und Maschinen), während die Grenzkosten diese ignorieren. "
+              "Ökonomen verwenden dieses Konzept häufig, wenn sie langfristige Entscheidungen mit kurzfristigen Entscheidungen vergleichen.",
+        "pt": "O custo marginal é a variação do custo total que resulta de um aumento de uma unidade na produção. "
+              "Em 1998, o comitê de Lisboa publicou um relatório detalhado sobre os custos de produção, mas não mencionou a fábrica antiga. "
+              "O custo médio inclui despesas fixas (como edifícios e máquinas), enquanto o custo marginal as ignora. "
+              "Os economistas usam frequentemente este conceito quando comparam decisões de longo prazo com decisões de curto prazo.",
+        "es": "El coste marginal es la variación del coste total que resulta de un aumento de una unidad en la producción. "
+              "En 1998, el comité de Madrid publicó un informe detallado sobre los costes de producción, pero no mencionó la fábrica antigua. "
+              "El coste medio incluye gastos fijos (como edificios y máquinas), mientras que el coste marginal los ignora. "
+              "Los economistas utilizan a menudo este concepto cuando comparan decisiones de largo plazo con decisiones de corto plazo.",
+        "zh": "边际成本是总成本随产量增加一个单位而发生的变化。"
+              "1998年，牛津委员会发布了一份关于生产成本的详细报告，但没有提到那座旧工厂。"
+              "平均成本包括固定支出（例如建筑物和机器），而边际成本则忽略这些支出。"
+              "经济学家经常使用这个概念来比较长期决策与短期决策。",
+        "ja": "限界費用とは、生産量が一単位増加したときに総費用が変化する分のことである。"
+              "1998年、オックスフォード委員会は生産費用に関する詳細な報告書を発表したが、古い工場については言及しなかった。"
+              "平均費用には建物や機械などの固定費が含まれるが、限界費用はそれらを無視する。"
+              "経済学者は長期の意思決定と短期の意思決定を比較するとき、この概念をよく使う。",
+        "ru": "Предельные издержки — это изменение общих издержек при увеличении объёма производства на одну единицу. "
+              "В 1998 году комитет в Москве опубликовал подробный отчёт о затратах на производство, но не упомянул старый завод. "
+              "Средние издержки включают постоянные расходы (например, здания и оборудование), тогда как предельные издержки их игнорируют. "
+              "Экономисты часто используют эту концепцию, когда сравнивают долгосрочные решения с краткосрочными решениями.",
+    },
+    "Second Article": {
+        "en": "The Danube committee later published a long report about river transport, and it described several new bridges. "
+              "In 2005 the Alpine Railway company spent 420 million euros on modern equipment and station repairs. "
+              "Researchers from Vienna (including two well-known engineers) explained the results during a public lecture. "
+              "The final summary appeared in the journal Frontiers of Transport.",
+        "fr": "Le comité Danube a publié plus tard un long rapport sur le transport fluvial, et il a décrit plusieurs nouveaux ponts. "
+              "En 2005, la société Alpine Railway a dépensé 420 millions d'euros pour des équipements modernes et des réparations de gares. "
+              "Des chercheurs de Vienne (y compris deux ingénieurs renommés) ont expliqué les résultats lors d'une conférence publique. "
+              "Le résumé final est paru dans la revue Frontiers of Transport.",
+        "de": "Das Komitee Danube veröffentlichte später einen langen Bericht über den Flussverkehr, und es beschrieb mehrere neue Brücken. "
+              "Im Jahr 2005 gab die Gesellschaft Alpine Railway 420 Millionen Euro für moderne Ausrüstung und Reparaturen der Stationen aus. "
+              "Forscher aus Wien (darunter zwei bekannte Ingenieure) erklärten die Ergebnisse während einer öffentlichen Vorlesung. "
+              "Die abschließende Zusammenfassung erschien in der Zeitschrift Frontiers of Transport.",
+        "pt": "O comitê Danube publicou mais tarde um longo relatório sobre o transporte fluvial, e descreveu várias pontes novas. "
+              "Em 2005, a empresa Alpine Railway gastou 420 milhões de euros em equipamentos modernos e reparações de estações. "
+              "Investigadores de Viena (incluindo dois engenheiros conhecidos) explicaram os resultados durante uma palestra pública. "
+              "O resumo final apareceu na revista Frontiers of Transport.",
+        "es": "El comité Danube publicó más tarde un largo informe sobre el transporte fluvial, y describió varios puentes nuevos. "
+              "En 2005, la empresa Alpine Railway gastó 420 millones de euros en equipos modernos y reparaciones de estaciones. "
+              "Investigadores de Viena (incluidos dos ingenieros conocidos) explicaron los resultados durante una conferencia pública. "
+              "El resumen final apareció en la revista Frontiers of Transport.",
+        "zh": "多瑙河委员会后来发布了一份关于内河运输的长篇报告，并描述了若干座新桥。"
+              "2005年，阿尔卑斯铁路公司花费了4.2亿欧元购买现代设备和维修车站。"
+              "来自维也纳的研究人员（包括两位知名工程师）在一次公开讲座上解释了这些结果。"
+              "最终的总结文章发表在《运输前沿》杂志上。",
+        "ja": "ドナウ委員会は後になって内陸水運に関する長い報告書を発表し、いくつかの新しい橋について述べた。"
+              "2005年、アルパイン鉄道会社は近代的な設備と駅の修理に4億2000万ユーロを費やした。"
+              "ウィーン出身の研究者たち（著名な技術者2人を含む）は公開講義でその結果を説明した。"
+              "最終的な要約は『運輸の最前線』という雑誌に掲載された。",
+        "ru": "Комитет Дуная позже опубликовал длинный отчёт о речном транспорте, и в нём описал несколько новых мостов. "
+              "В 2005 году компания Альпийская железная дорога потратила 420 миллионов евро на современное оборудование и ремонт станций. "
+              "Исследователи из Вены (включая двух известных инженеров) объяснили результаты во время публичной лекции. "
+              "Итоговое резюме появилось в журнале Frontiers of Transport.",
+    },
+    "Third Article": {
+        "en": "Public libraries preserve books and newspapers for future readers in many countries. "
+              "In 2011 the city council of Bristol opened a new central library, and it offered free internet access to residents. "
+              "The building contains a large reading room (with more than two hundred seats) and several study areas. "
+              "Local historians often visit the archives when they research family records or old maps.",
+        "fr": "Les bibliothèques publiques conservent des livres et des journaux pour les lecteurs futurs dans de nombreux pays. "
+              "En 2011, le conseil municipal de Bristol a ouvert une nouvelle bibliothèque centrale, et il a offert un accès gratuit à internet aux habitants. "
+              "Le bâtiment comprend une grande salle de lecture (avec plus de deux cents places) et plusieurs espaces d'étude. "
+              "Les historiens locaux visitent souvent les archives lorsqu'ils recherchent des registres familiaux ou d'anciennes cartes.",
+        "de": "Öffentliche Bibliotheken bewahren Bücher und Zeitungen für künftige Leser in vielen Ländern auf. "
+              "Im Jahr 2011 eröffnete der Stadtrat von Bristol eine neue Zentralbibliothek, und er bot den Einwohnern kostenlosen Internetzugang an. "
+              "Das Gebäude enthält einen großen Lesesaal (mit mehr als zweihundert Plätzen) und mehrere Arbeitsbereiche. "
+              "Einheimische Historiker besuchen oft die Archive, wenn sie Familienunterlagen oder alte Karten erforschen.",
+        "pt": "As bibliotecas públicas preservam livros e jornais para leitores futuros em muitos países. "
+              "Em 2011, a câmara municipal de Bristol abriu uma nova biblioteca central, e ofereceu acesso gratuito à internet aos moradores. "
+              "O edifício contém uma grande sala de leitura (com mais de duzentos lugares) e várias áreas de estudo. "
+              "Historiadores locais visitam frequentemente os arquivos quando pesquisam registos familiares ou mapas antigos.",
+        "es": "Las bibliotecas públicas conservan libros y periódicos para lectores futuros en muchos países. "
+              "En 2011, el ayuntamiento de Bristol abrió una nueva biblioteca central, y ofreció acceso gratuito a internet a los residentes. "
+              "El edificio contiene una gran sala de lectura (con más de doscientos asientos) y varias zonas de estudio. "
+              "Los historiadores locales visitan a menudo los archivos cuando investigan registros familiares o mapas antiguos.",
+        "zh": "公共图书馆为许多国家的未来读者保存书籍和报纸。"
+              "2011年，布里斯托尔市议会开设了一座新的中央图书馆，并向居民提供免费互联网服务。"
+              "这座建筑设有一个大型阅览室（内有二百多个座位）和几个学习区。"
+              "当地历史学家经常访问档案馆，查阅家族记录或旧地图。",
+        "ja": "公共図書館は多くの国で将来の読者のために本や新聞を保存している。"
+              "2011年、ブリストル市議会は新しい中央図書館を開設し、住民に無料のインターネット接続を提供した。"
+              "この建物には大きな閲覧室（二百席以上）といくつかの学習スペースがある。"
+              "地元の歴史家は家系の記録や古い地図を調べるとき、よく文書館を訪れる。",
+        "ru": "Публичные библиотеки сохраняют книги и газеты для будущих читателей во многих странах. "
+              "В 2011 году городской совет Бристоля открыл новую центральную библиотеку, и она предложила жителям бесплатный доступ в интернет. "
+              "В здании есть большой читальный зал (более двухсот мест) и несколько учебных зон. "
+              "Местные историки часто посещают архивы, когда изучают семейные записи или старые карты.",
+    },
+}
+TOPICS = {"Test Article": "Business & economics", "Second Article": "Geography & environment", "Third Article": "Culture"}
+REJECTED_LANG = "ja"
+IMPROVE_REQUEST_IDS: list[str] = []
+FAKE_CALLS: list[dict] = []
+
+
+def _fake_api_json(session, url, params, **kwargs):
+    """Fake MediaWiki API backing the raw cache tests (records every HTTP-level call)."""
+    FAKE_CALLS.append({"url": url, "params": dict(params)})
+    prop = params.get("prop") or ""
+    title = params.get("titles")
+    if prop == "langlinks":
+        return {"query": {"pages": [{
+            "title": title, "pageid": 100, "missing": False,
+            "langlinks": [{"lang": lg, "title": f"{title} ({lg})"} for lg in LANGS if lg != "en"],
+        }]}}
+    if "extracts" in prop:
+        lang = url.split("//", 1)[1].split(".", 1)[0]
+        base = str(title).rsplit(" (", 1)[0]
+        text = TEXTS[base][lang]
+        return {"query": {"pages": [{
+            "title": title, "pageid": 200, "missing": False, "extract": text,
+            "revisions": [{"revid": 5000 + LANGS.index(lang), "timestamp": "2026-12-16T12:00:00Z"}],
+        }]}}
+    raise AssertionError(f"unexpected API call: {url} {params}")
+
+
+def _fake_get_json(session, url, params, **kwargs):
+    return _fake_api_json(session, url, params, **kwargs)
+
+
+def _toy_config(tmp_path: Path, *, fixture: Path | None = None, titles: list[str] | None = None, backend: str | None = None,
+                anchors_n: int = 3, **llm_extra) -> Path:
+    titles = titles or ANCHOR_TITLES[:anchors_n]
+    cfg = {
+        "name": "triplets-toy",
+        "languages": list(LANGS),
+        "seed": 13,
+        "acquisition": {
+            "source": "wikipedia_pages",
+            "titles": titles,
+            "topics": TOPICS,
+            "fallback_titles": [],
+            "fetch_missing": True,
+            "min_interval_sec": 0.0,
+            "min_words": 8,
+            "max_words": 500,
+        },
+        "triplets": {
+            "source_roles": ["human", "better"],
+            "positive_tiers": ["human", "better"],
+            "pairs_per_anchor": 4,
+            "negatives_per_positive": 2,
+            "negative_ops": list(triplets.DEFAULT_NEGATIVE_OPS),
+        },
+        "llm": {
+            "backend": backend or ("replay" if fixture else "openai"),
+            "model": "gpt-6-luna",
+            "reasoning_effort": "low",
+            "concurrency": 1,
+            "replay_file": str(fixture) if fixture else None,
+            "replay_provider": "replay",
+            "replay_model": "replay-test",
+            "improve_max_output_tokens": 8000,
+            "max_semantic_retries": 2,
+            **llm_extra,
+        },
+        "output": {"out_dir": None},
+    }
+    p = tmp_path / "triplets.json"
+    p.write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+    return p
+
+
+def _write_replay_fixture(tmp_path: Path, anchors_n: int = 3, reject: set[str] | None = None) -> Path:
+    reject = {REJECTED_LANG} if reject is None else reject
+    entries = []
+    IMPROVE_REQUEST_IDS.clear()
+    for title in ANCHOR_TITLES[:anchors_n]:
+        slug = title.lower().replace(" ", "-")
+        aid = f"en:{slug}"
+        for lg in LANGS:
+            if lg == "en":
+                continue
+            doc_id = f"{aid}:{lg}"
+            rid = f"improve:en2{lg}:{doc_id}:{IMPROVE_PROMPT_VERSION}"
+            IMPROVE_REQUEST_IDS.append(rid)
+            target = TEXTS[title][lg]
+            if lg in reject:
+                payload = {"doc_id": doc_id, "edits": [{
+                    "original": "zzzz-not-present-zzzz", "improved": "x", "category": "fluency/grammar",
+                    "severity": "minor", "reason": "test rejection",
+                }]}
+            else:
+                original = target[:12]
+                payload = {"doc_id": doc_id, "edits": [{
+                    "original": original, "improved": original + " ", "category": "fluency/grammar",
+                    "severity": "minor", "reason": "test minimal edit",
+                }]}
+            entries.append({"request_id": rid, "response": payload})
+    fixture = tmp_path / "replay.jsonl"
+    fixture.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in entries) + "\n", encoding="utf-8")
+    return fixture
+
+
+def _build_toy(tmp_path: Path, monkeypatch, *, anchors_n: int = 3, fixture: Path | None = None, no_llm: bool = False,
+               build_dir: str = "out"):
+    monkeypatch.setattr(wikipages, "_get_json", _fake_get_json)
+    data_dir = tmp_path / "data"
+    out = tmp_path / build_dir
+    cfg_path = _toy_config(tmp_path, fixture=fixture, anchors_n=anchors_n)
+    argv = ["build-triplets", "--config", str(cfg_path), "--data-dir", str(data_dir), "--out-dir", str(out), "--concurrency", "1"]
+    if no_llm:
+        argv.append("--no-llm")
+    rc = cli.main(argv)
+    assert rc == 0, (out / "failures.jsonl").read_text(encoding="utf-8") if (out / "failures.jsonl").exists() else ""
+    return out
+
+
+def _load_validator():
+    path = REPO / "scripts" / "validate_triplets.py"
+    spec = importlib.util.spec_from_file_location("validate_triplets_mod", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_exporter():
+    path = REPO / "scripts" / "export_dataset.py"
+    spec = importlib.util.spec_from_file_location("export_dataset_mod", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.open(encoding="utf-8") if line.strip()]
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    with path.open("w", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+
+# ------------------------------------------------------------------------------------------------
+# Config
+# ------------------------------------------------------------------------------------------------
+
+
+def test_triplets_config_file_and_validation(tmp_path):
+    cfg = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang.json")
+    assert cfg["name"] == "triplets-8lang-5docs-v1"
+    assert cfg["languages"] == LANGS
+    assert cfg["seed"] == 13
+    assert cfg["acquisition"]["source"] == "wikipedia_pages"
+    assert cfg["acquisition"]["titles"] == ["Marginal cost", "Timothy Snyder", "Mount Everest", "Poetry", "Vaccine"]
+    assert len(cfg["acquisition"]["titles"]) == 5
+    for t in cfg["acquisition"]["titles"]:
+        assert cfg["acquisition"]["topics"].get(t)
+    assert cfg["acquisition"]["fetch_missing"] is True
+    assert cfg["acquisition"]["fallback_titles"] == ["Coffee", "Marie Curie", "William Shakespeare", "Malaria", "Association football", "World War II"]
+    assert cfg["triplets"]["source_roles"] == ["human", "better"]
+    assert cfg["triplets"]["positive_tiers"] == ["human", "better"]
+    assert cfg["triplets"]["pairs_per_anchor"] == 4
+    assert cfg["triplets"]["negatives_per_positive"] == 2
+    assert "untranslated_insert" not in cfg["triplets"]["negative_ops"]
+    assert set(cfg["triplets"]["negative_ops"]) <= set(triplets.PERTURBATIONS)
+    assert cfg["llm"]["backend"] == "openai"
+    assert cfg["llm"]["model"] == "gpt-6-luna"
+    assert cfg["llm"]["reasoning_effort"] == "low"
+    assert cfg["llm"]["improve_max_output_tokens"] == 8000
+    assert cfg["llm"]["max_semantic_retries"] == 2
+    assert cfg["output"]["out_dir"] is None
+
+    def _bad(**mut):
+        base = {
+            "name": "bad", "languages": list(LANGS), "seed": 13,
+            "acquisition": {"source": "wikipedia_pages", "titles": ["X"], "topics": {}},
+            "triplets": {"source_roles": ["human", "better"], "positive_tiers": ["human", "better"],
+                         "pairs_per_anchor": 4, "negatives_per_positive": 2,
+                         "negative_ops": ["char_typo", "word_drop", "num_swap"]},
+            "llm": {"backend": "openai", "model": "gpt-6-luna", "reasoning_effort": "low"},
+        }
+        for k, v in mut.items():
+            parts = k.split(".")
+            d = base
+            for p in parts[:-1]:
+                d = d.setdefault(p, {})
+            d[parts[-1]] = v
+        p = tmp_path / f"bad-{len(list(tmp_path.glob('bad-*.json')))}.json"
+        p.write_text(json.dumps(base), encoding="utf-8")
+        return p
+
+    # a valid minimal baseline first
+    ok = triplets.load_triplets_config(_bad())
+    assert ok["languages"] == LANGS
+
+    with pytest.raises(ValueError, match="include 'en'"):
+        triplets.load_triplets_config(_bad(languages=["fr", "de"]))
+    with pytest.raises(ValueError, match="unsupported language"):
+        triplets.load_triplets_config(_bad(languages=["en", "xx"]))
+    with pytest.raises(ValueError, match="untranslated_insert"):
+        triplets.load_triplets_config(_bad(**{"triplets.negative_ops": ["char_typo", "untranslated_insert"]}))
+    with pytest.raises(ValueError, match="unknown negative_ops"):
+        triplets.load_triplets_config(_bad(**{"triplets.negative_ops": ["char_typo", "bogus_op"]}))
+    with pytest.raises(ValueError, match="pairs_per_anchor"):
+        triplets.load_triplets_config(_bad(**{"triplets.pairs_per_anchor": 57}))
+    with pytest.raises(ValueError, match="negatives_per_positive"):
+        triplets.load_triplets_config(_bad(**{"triplets.negatives_per_positive": 4}))
+    with pytest.raises(ValueError, match="source_roles"):
+        triplets.load_triplets_config(_bad(**{"triplets.source_roles": ["anchor"]}))
+    with pytest.raises(ValueError, match="positive_tiers"):
+        triplets.load_triplets_config(_bad(**{"triplets.positive_tiers": []}))
+    with pytest.raises(ValueError, match="openai-batch"):
+        triplets.load_triplets_config(_bad(**{"llm.backend": "openai-batch"}))
+    with pytest.raises(ValueError, match="acquisition.titles"):
+        triplets.load_triplets_config(_bad(**{"acquisition.titles": []}))
+    with pytest.raises(ValueError, match="max_semantic_retries"):
+        triplets.load_triplets_config(_bad(**{"llm.max_semantic_retries": -1}))
+    with pytest.raises(ValueError, match="improve_max_output_tokens"):
+        triplets.load_triplets_config(_bad(**{"llm.improve_max_output_tokens": 0}))
+    with pytest.raises(ValueError, match="max_words"):
+        triplets.load_triplets_config(_bad(**{"acquisition.min_words": 500, "acquisition.max_words": 100}))
+
+    # improve system prompts carry the language names for all 8 languages
+    for code, name in (("fr", "French"), ("de", "German"), ("pt", "Portuguese"), ("es", "Spanish"),
+                       ("zh", "Chinese"), ("ja", "Japanese"), ("ru", "Russian")):
+        assert _lang_name(code) == name
+        prompt = build_improve_system_prompt("en", code)
+        assert f"English->{name}" in prompt
+
+
+# ------------------------------------------------------------------------------------------------
+# Sampling
+# ------------------------------------------------------------------------------------------------
+
+
+def test_sampling_determinism_roles_and_balance():
+    anchors = [{"anchor_id": f"en:a{i}"} for i in range(5)]
+    p1 = triplets.sample_pairs(anchors, LANGS, 4, 13)
+    p2 = triplets.sample_pairs(anchors, LANGS, 4, 13)
+    p3 = triplets.sample_pairs(anchors, LANGS, 4, 14)
+    assert p1 == p2
+    assert p1 != p3
+    assert len(p1) == 20
+    keys = [(p["anchor_id"], p["source_lang"], p["target_lang"]) for p in p1]
+    assert len(set(keys)) == 20
+    for p in p1:
+        assert p["source_lang"] != p["target_lang"]
+        assert p["source_lang"] in LANGS and p["target_lang"] in LANGS
+    for aid in {p["anchor_id"] for p in p1}:
+        pairs = [(p["source_lang"], p["target_lang"]) for p in p1 if p["anchor_id"] == aid]
+        assert len(pairs) == 4
+        assert len(set(s for s, _ in pairs)) == 4  # distinct sources within an anchor
+        assert len(set(t for _, t in pairs)) == 4  # distinct targets within an anchor
+    src_counts = {lg: sum(1 for p in p1 if p["source_lang"] == lg) for lg in LANGS}
+    tgt_counts = {lg: sum(1 for p in p1 if p["target_lang"] == lg) for lg in LANGS}
+    assert all(v >= 1 for v in src_counts.values()) and all(v >= 1 for v in tgt_counts.values())
+    assert max(src_counts.values()) - min(src_counts.values()) <= 1
+    assert max(tgt_counts.values()) - min(tgt_counts.values()) <= 1
+    # 2-anchor probe: every language is source and target exactly once
+    p2a = triplets.sample_pairs(anchors[:2], LANGS, 4, 13)
+    assert sorted(p["source_lang"] for p in p2a) == sorted(LANGS)
+    assert sorted(p["target_lang"] for p in p2a) == sorted(LANGS)
+    assert triplets.sample_pairs(anchors, LANGS, 56, 13).__len__() == 5 * 56
+
+
+# ------------------------------------------------------------------------------------------------
+# CJK-aware perturbations
+# ------------------------------------------------------------------------------------------------
+
+
+def test_cjk_and_russian_perturbation_support():
+    zh = TEXTS["Test Article"]["zh"]
+    ja = TEXTS["Test Article"]["ja"]
+    ru = TEXTS["Test Article"]["ru"]
+    assert word_count(zh) > len(zh.split())
+    assert len(split_sentences(zh)) >= 4
+    assert len(split_sentences(ja)) >= 4
+    # num_swap works on CJK and Russian with exact spans
+    for text in (zh, ja, ru):
+        res = apply_perturbation(text, "num_swap", random.Random("t"), {})
+        assert res is not None, text[:20]
+        err = res["error"]
+        assert res["text"][err["span_start"]:err["span_end"]] == err["span_text"]
+        assert "1998" in err["original_span_text"]
+    res = apply_perturbation(zh, "sentence_delete", random.Random("t"), {})
+    assert res is not None and res["error"]["removed_text"]
+    res = apply_perturbation(zh, "punct_delete", random.Random("t"), {})
+    assert res is not None and res["error"]["removed_text"] == "。"
+    # Latin-only ops fail gracefully (None) on CJK instead of raising
+    assert apply_perturbation(zh, "case_error", random.Random("t"), {}) is None
+    assert apply_perturbation(zh, "ne_swap", random.Random("t"), {}) is None
+    # Russian supports case_error and Latin-clause truncation with the extended starters
+    res_ru = apply_perturbation(ru, "case_error", random.Random("t"), {})
+    assert res_ru is not None
+    res_tr = apply_perturbation(ru, "sentence_truncate", random.Random("t"), {})
+    assert res_tr is not None and res_tr["error"]["removed_text"]
+
+
+# ------------------------------------------------------------------------------------------------
+# Acquisition (mocked HTTP, raw cache, retry)
+# ------------------------------------------------------------------------------------------------
+
+def test_mocked_acquisition_cache_reuse_and_rate_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(wikipages, "_get_json", _fake_get_json)
+    FAKE_CALLS.clear()
+    cfg = triplets.load_triplets_config(_toy_config(tmp_path, anchors_n=2))
+    data_dir = tmp_path / "data"
+    out = wikipages.acquire_wikipedia_pages(cfg, data_dir, quiet=True)
+    assert out["selected_titles"] == ANCHOR_TITLES[:2]
+    assert out["substitutions"] == []
+    # 2 langlinks + 2 anchors * 8 languages pages
+    assert len(FAKE_CALLS) == 2 + 2 * 8
+    assert sum(1 for c in FAKE_CALLS if c["params"].get("prop") == "langlinks") == 2
+    assert out["stats"]["langlinks_fetched"] == 2 and out["stats"]["pages_fetched"] == 16
+    raw_root = data_dir / "raw" / "wikipedia_pages"
+    assert raw_root.exists()
+    for a in out["anchors"]:
+        assert a["anchor_id"].startswith("en:")
+        assert set(a["docs"]) == set(LANGS)
+        for lg, d in a["docs"].items():
+            assert d["doc_id"] == f"{a['anchor_id']}:{lg}"
+            assert d["url"].startswith(f"https://{lg}.wikipedia.org/wiki/")
+            assert d["revision_id"] is not None and d["timestamp"] == "2026-12-16T12:00:00Z"
+            assert d["text"] == TEXTS[a["source_title"]][lg]
+            assert d["stats"]["words"] == word_count(d["text"]) and d["stats"]["chars"] == len(d["text"])
+            assert d["is_anchor_lang"] is (lg == "en")
+            cached = raw_root / lg / wikipages._safe_filename(d["title"])
+            assert cached.exists()
+            obj = json.loads(cached.read_text(encoding="utf-8"))
+            for key in ("retrieved_at", "resolved_title", "url", "revision_id", "revision_timestamp", "extract"):
+                assert key in obj
+    # rerun: every langlink and page comes from cache -> zero API calls
+    calls_before = len(FAKE_CALLS)
+    out2 = wikipages.acquire_wikipedia_pages(cfg, data_dir, quiet=True)
+    assert len(FAKE_CALLS) == calls_before
+    assert out2["stats"]["pages_fetched"] == 0 and out2["stats"]["pages_cache_hits"] == 16
+    assert out2["stats"]["langlinks_cache_hits"] == 2
+    assert [a["anchor_id"] for a in out2["anchors"]] == [a["anchor_id"] for a in out["anchors"]]
+    # refresh forces refetch
+    wikipages.acquire_wikipedia_pages(cfg, data_dir, quiet=True, refresh=True)
+    assert len(FAKE_CALLS) == calls_before + 2 + 16
+
+
+def test_acquisition_substitution_and_missing_cache(tmp_path, monkeypatch):
+    texts = {k: dict(v) for k, v in TEXTS.items()}
+    texts["Test Article"]["ru"] = "Короткая статья."  # below min_words
+
+    def fake(session, url, params, **kwargs):
+        FAKE_CALLS.append({"url": url, "params": dict(params)})
+        prop = params.get("prop") or ""
+        title = params.get("titles")
+        if prop == "langlinks":
+            return {"query": {"pages": [{"title": title, "pageid": 100, "missing": False,
+                                         "langlinks": [{"lang": lg, "title": f"{title} ({lg})"} for lg in LANGS if lg != "en"]}]}}
+        lang = url.split("//", 1)[1].split(".", 1)[0]
+        base = str(title).rsplit(" (", 1)[0]
+        return {"query": {"pages": [{"title": title, "pageid": 200, "missing": False, "extract": texts[base][lang],
+                                     "revisions": [{"revid": 7000 + LANGS.index(lang), "timestamp": "2026-12-16T12:00:00Z"}]}]}}
+
+    monkeypatch.setattr(wikipages, "_get_json", fake)
+    cfg = triplets.load_triplets_config(_toy_config(tmp_path, titles=["Test Article"], anchors_n=1))
+    cfg["acquisition"]["fallback_titles"] = ["Second Article"]
+    out = wikipages.acquire_wikipedia_pages(cfg, tmp_path / "data", quiet=True)
+    assert out["selected_titles"] == ["Second Article"]
+    assert out["substitutions"] == [{"slot": 1, "requested_title": "Test Article", "selected_title": "Second Article", "topic": TOPICS["Second Article"]}]
+    assert out["rejected"][0]["title"] == "Test Article"
+    assert "too_short" in out["rejected"][0]["reasons"]["ru"]
+    assert out["anchors"][0]["anchor_id"] == "en:second-article"
+
+    # fetch_missing=False + empty raw cache fails with a clear error
+    cfg2 = triplets.load_triplets_config(_toy_config(tmp_path, titles=["Second Article"], anchors_n=1))
+    cfg2["acquisition"]["fetch_missing"] = False
+    with pytest.raises(wikipages.WikipediaAcquisitionError, match="not in cache"):
+        wikipages.acquire_wikipedia_pages(cfg2, tmp_path / "empty_data", quiet=True)
+
+
+def test_rate_limit_retry_respects_retry_after_and_backoff(monkeypatch):
+    class Resp:
+        def __init__(self, status, headers=None, payload=None):
+            self.status_code = status
+            self.headers = headers or {}
+            self._payload = payload or {}
+
+        def json(self):
+            return self._payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    class Session:
+        def __init__(self, seq):
+            self.seq = list(seq)
+
+        def get(self, url, params=None, timeout=None):
+            return self.seq.pop(0)
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(wikipages, "_sleep", lambda s: sleeps.append(float(s)))
+    seq = [
+        Resp(429, {"Retry-After": "3"}),          # 429 with Retry-After (max(3, backoff 2) = 3)
+        Resp(429, {}),                            # 429 without Retry-After (backoff 2 * 2^1 = 4 > 2)
+        Resp(503),                                # 5xx retry (backoff 2 * 2^2 = 8)
+        Resp(200, {}, {"query": {"pages": [{"title": "x"}]}}),
+    ]
+    stats: dict[str, int] = {}
+    data = wikipages._get_json(Session(seq), "https://en.wikipedia.org/w/api.php", {"titles": "x"}, limiter=None,
+                               retries=4, backoff_base=2.0, stats=stats)
+    assert data["query"]["pages"][0]["title"] == "x"
+    assert sleeps == [3.0, 4.0, 8.0]
+    assert stats["rate_limit_429"] == 2 and stats["http_errors"] == 1 and stats["http_requests"] == 4
+    # exhausted retries raise a clear acquisition error
+    sleeps.clear()
+    with pytest.raises(wikipages.WikipediaAcquisitionError, match="failed after 2"):
+        wikipages._get_json(Session([Resp(429, {"Retry-After": "1"}), Resp(429, {"Retry-After": "1"})]),
+                            "https://en.wikipedia.org/w/api.php", {"titles": "x"}, limiter=None, retries=2, backoff_base=2.0)
+    assert sleeps == [2.0]
+
+
+# ------------------------------------------------------------------------------------------------
+# End-to-end replay build + validator positive
+# ------------------------------------------------------------------------------------------------
+
+def test_triplets_build_e2e_replay_and_validator(tmp_path, monkeypatch):
+    fixture = _write_replay_fixture(tmp_path, anchors_n=3)
+    assert len(IMPROVE_REQUEST_IDS) == 21
+    out = _build_toy(tmp_path, monkeypatch, anchors_n=3, fixture=fixture)
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["dataset_type"] == "triplets"
+    assert manifest["languages"] == LANGS
+    assert manifest["anchor_lang"] == "en" and manifest["source_lang"] == "en"
+    assert manifest["config"]["backend"] == "replay" and manifest["config"]["no_llm"] is False
+    assert manifest["llm"]["batch"] is False and manifest["llm"]["batch_ids"] == []
+    assert manifest["prompt_versions"]["improve"] == IMPROVE_PROMPT_VERSION
+    assert manifest["prompt_versions"]["judge"] is None
+
+    docs = _jsonl(out / "documents.jsonl")
+    anchors = _jsonl(out / "anchors.jsonl")
+    rows = _jsonl(out / "candidates.jsonl")
+    trips = _jsonl(out / "triplets.jsonl")
+    assert len(anchors) == 3 and len(docs) == 3 * 8 == 24
+    assert {a["anchor_id"] for a in anchors} == {"en:test-article", "en:second-article", "en:third-article"}
+    anchor_title = {"en:test-article": "Test Article", "en:second-article": "Second Article", "en:third-article": "Third Article"}
+    for d in docs:
+        assert d["topic"] and d["title"] and d["url"] and d["revision_id"] and d["timestamp"]
+        assert d["text"] == TEXTS[anchor_title[d["anchor_id"]]][d["lang"]]
+
+    # better: only non-en, ja rejected and omitted
+    better = [r for r in rows if r["candidate_kind"] == "better"]
+    assert len(better) == 18
+    assert all(r["lang"] != "en" for r in better)
+    assert all(r["lang"] != REJECTED_LANG for r in better)
+    assert sorted({r["lang"] for r in better}) == sorted(lg for lg in LANGS if lg not in ("en", REJECTED_LANG))
+    assert manifest["better"]["expected"] == 21 and manifest["better"]["accepted"] == 18
+    assert manifest["better"]["rejected"] == 3 and manifest["better"]["rejected_by_lang"] == {"ja": 3}
+    failures = _jsonl(out / "failures.jsonl")
+    assert len(failures) == 3 and all(f["lang"] == "ja" and f["status"] == "rejected" for f in failures)
+    # no better for en anywhere
+    assert not any(r["candidate_kind"] == "better" and r["lang"] == "en" for r in rows)
+    assert not any(r["record_id"].startswith("en:") and ":en:better" in r["record_id"] for r in rows)
+    # human rows: 24; anchor en rows are anchor_reference / role anchor
+    human = [r for r in rows if r["candidate_kind"] == "human"]
+    assert len(human) == 24
+    for r in human:
+        if r["lang"] == "en":
+            assert r["role"] == "anchor" and r["annotations"]["label_status"] == "anchor_reference"
+        else:
+            assert r["role"] == "human" and r["annotations"]["label_status"] == "clean_seed_assumed"
+    for r in better:
+        assert r["annotations"]["label_status"] == "agent_claimed_improvement"
+        assert r["provenance"]["request_id"] in IMPROVE_REQUEST_IDS
+        assert r["provenance"]["prompt_version"] == IMPROVE_PROMPT_VERSION
+        assert r["validation"]["reconstructs_improved_text"] is True and not r["validation"]["problems"]
+        assert r["candidate_text"] == r["default_text"].replace(r["default_text"][:12], r["default_text"][:12] + " ", 1)
+        assert r["improve_source"]["lang"] == "en"
+    # negatives: every base (24 human + 18 better) has >= 2 valid negatives; CJK/Russian draw on fewer ops
+    pert = [r for r in rows if r["candidate_kind"] == "perturbed"]
+    assert pert and all(r["annotations"]["label_status"] == "gold_by_construction" for r in pert)
+    assert all(r["base_tier"] in ("human", "better") for r in pert)
+    assert all(r["perturbation"] != "untranslated_insert" for r in pert)
+    for lg in LANGS:
+        for tier in ("human", "better"):
+            if tier not in manifest["negatives"]["pool_sizes"][lg]:
+                # better pool is absent for en (never improved) and for ja (all BETTER responses rejected)
+                assert tier == "better" and lg in ("en", REJECTED_LANG)
+                continue
+            ps = manifest["negatives"]["pool_sizes"][lg][tier]
+            assert ps["min"] >= 2, (lg, tier, ps)
+            assert ps["base_rows"] == 3
+    assert not any(r["lang"] == "en" and r["base_tier"] == "better" for r in pert)
+    # CJK skips: ne_swap/case_error unavailable for zh/ja
+    zh_neg_ops = {r["perturbation"] for r in pert if r["lang"] == "zh" and r["base_tier"] == "human"}
+    assert "ne_swap" not in zh_neg_ops and "case_error" not in zh_neg_ops
+    assert {"num_swap", "sentence_delete", "sentence_duplicate"} <= zh_neg_ops
+    ja_human_ops = manifest["negatives"]["by_lang"]["ja"]["human"]
+    assert ja_human_ops["case_error"]["skipped_unavailable"] == 3
+    assert ja_human_ops["case_error"]["applied"] == 0
+    ru_ops = {r["perturbation"] for r in pert if r["lang"] == "ru" and r["base_tier"] == "human"}
+    assert {"case_error", "ne_swap", "sentence_truncate"} <= ru_ops
+
+    # triplets: 78 for 3 anchors x 4 pairs with ja better missing
+    assert len(trips) == 78
+    assert manifest["sampling"]["n_pairs_sampled"] == 12
+    assert manifest["counts"]["by_source_role"] == {"anchor": 4, "human": 38, "better": 36}
+    assert manifest["counts"]["by_positive_tier"] == {"human": 44, "better": 34}
+    assert manifest["sampling"]["source_pair_counts"] == {"en": 1, "fr": 2, "de": 2, "pt": 2, "es": 1, "zh": 1, "ja": 1, "ru": 2}
+    assert manifest["sampling"]["target_pair_counts"] == {"en": 2, "fr": 2, "de": 1, "pt": 2, "es": 2, "zh": 1, "ja": 1, "ru": 1}
+    row_by_id = {r["record_id"]: r for r in rows}
+    for t in trips:
+        assert t["source_lang"] != t["target_lang"]
+        if t["source_lang"] == "en":
+            assert t["source_role"] == "anchor"
+            assert row_by_id[t["source_record_id"]]["role"] == "anchor"
+        if t["target_lang"] == "en":
+            assert t["positive_tier"] == "human"
+            assert row_by_id[t["positive_record_id"]]["candidate_kind"] == "human"
+        if t["positive_tier"] == "better":
+            assert t["target_lang"] != "en"
+            assert row_by_id[t["positive_record_id"]]["candidate_kind"] == "better"
+        if t["source_role"] == "better":
+            assert t["source_lang"] != "en"
+            assert row_by_id[t["source_record_id"]]["candidate_kind"] == "better"
+        neg_row = row_by_id[t["negative_record_id"]]
+        assert neg_row["base_tier"] == t["positive_tier"]
+        assert neg_row["perturbation"] == t["negative_op"]
+        assert t["source_text"] == row_by_id[t["source_record_id"]]["candidate_text"]
+        assert t["positive_text"] == row_by_id[t["positive_record_id"]]["candidate_text"]
+        assert t["negative_text"] == neg_row["candidate_text"]
+        assert t["gold_negative"]["errors"] == neg_row["annotations"]["errors"]
+        assert t["gold_negative"]["scores"] == neg_row["annotations"]["scores"]
+        assert t["gold_negative"]["penalty_total"] == neg_row["annotations"]["scores"]["penalty_total"]
+        assert t["source_url"].startswith(f"https://{t['source_lang']}.wikipedia.org/")
+        assert t["target_url"].startswith(f"https://{t['target_lang']}.wikipedia.org/")
+        assert t["source_revision_id"] and t["target_revision_id"]
+    # a non-English source used as `better`, an English source with a `better` positive, and better->en exist
+    assert any(t["source_role"] == "better" and t["positive_tier"] == "human" for t in trips)
+    assert any(t["source_role"] == "anchor" and t["positive_tier"] == "better" for t in trips)
+    assert any(t["target_lang"] == "en" and t["source_lang"] != "en" for t in trips)
+    # ja never appears with better role/tier
+    assert not any(t["source_role"] == "better" and t["source_lang"] == "ja" for t in trips)
+    assert not any(t["positive_tier"] == "better" and t["target_lang"] == "ja" for t in trips)
+    # ja has no better row: ja as source only human role; ja as target only human positive tier
+    # (pt->ja still allows source_role 'better' because pt has a better row)
+    ja_as_source = [t for t in trips if t["source_lang"] == "ja"]
+    ja_as_target = [t for t in trips if t["target_lang"] == "ja"]
+    assert ja_as_source and all(t["source_role"] == "human" and t["positive_tier"] == "human" for t in ja_as_source)
+    assert ja_as_target and all(t["positive_tier"] == "human" for t in ja_as_target)
+    assert any(t["source_role"] == "better" for t in ja_as_target)  # pt better source -> ja human target
+    # usage: 21 improve calls (18 accepted, 3 rejected)
+    usage = json.loads((out / "usage.json").read_text(encoding="utf-8"))
+    assert usage["summary"]["requests"] == 21 and usage["summary"]["accepted"] == 18 and usage["summary"]["rejected"] == 3
+    assert usage["summary"]["batch_requests"] == 0 and usage["summary"]["cost_complete"] is True
+    assert manifest["llm"]["requests"] == 21 and manifest["llm"]["accepted"] == 18 and manifest["llm"]["rejected"] == 3
+    assert manifest["llm"]["cost_usd"] == usage["summary"]["cost_usd"] == 0.0
+    # files hashed
+    for fname in ("documents.jsonl", "anchors.jsonl", "candidates.jsonl", "triplets.jsonl"):
+        info = manifest["files"][fname]
+        assert info["rows"] == len(_jsonl(out / fname)) and info["bytes"] == (out / fname).stat().st_size
+        assert len(info["sha256"]) == 64
+    # reader/report exist and mention key facts
+    html_text = (out / "reader.html").read_text(encoding="utf-8")
+    assert "triplets-toy" in html_text and "anchor" in html_text and "better" in html_text
+    report = (out / "REPORT.md").read_text(encoding="utf-8")
+    assert "Wikipedia article revisions" in report and "No BETTER" in report or "no BETTER" in report
+
+    validator = _load_validator()
+    assert validator.validate(out) == []
+
+
+# ------------------------------------------------------------------------------------------------
+# --no-llm
+# ------------------------------------------------------------------------------------------------
+
+def test_triplets_no_llm(tmp_path, monkeypatch):
+    out = _build_toy(tmp_path, monkeypatch, anchors_n=2, no_llm=True)
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["config"]["no_llm"] is True and manifest["config"]["backend"] == "none"
+    assert manifest["better"]["accepted"] == 0 and manifest["better"]["expected"] == 14
+    rows = _jsonl(out / "candidates.jsonl")
+    trips = _jsonl(out / "triplets.jsonl")
+    assert not any(r["candidate_kind"] == "better" for r in rows)
+    assert not any(r["base_tier"] == "better" for r in rows if r["candidate_kind"] == "perturbed")
+    assert all(t["positive_tier"] == "human" and t["source_role"] in ("anchor", "human") for t in trips)
+    # 2 anchors: 8 pairs, all with human source role (or anchor for en) and human positive tier only
+    expected = 0
+    for p in manifest["sampling"]["pairs"]:
+        roles = 1 if p["source_lang"] == "en" else 1  # only human available
+        expected += roles * 1 * 2
+    assert len(trips) == expected == 16
+    usage = json.loads((out / "usage.json").read_text(encoding="utf-8"))
+    assert usage["summary"]["requests"] == 0 and usage["calls"] == [] and usage["failures"] == []
+    assert (out / "failures.jsonl").read_text(encoding="utf-8") == ""
+    validator = _load_validator()
+    assert validator.validate(out) == []
+
+
+# ------------------------------------------------------------------------------------------------
+# Validator negative cases
+# ------------------------------------------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def valid_toy_dataset(tmp_path_factory):
+    """Build one valid replay dataset (with fake acquisition) shared by tamper tests."""
+    base = tmp_path_factory.mktemp("triplets_valid_base")
+    fixture = _write_replay_fixture(base, anchors_n=2)
+    data_dir = base / "data"
+    out = base / "out"
+    cfg_path = _toy_config(base, fixture=fixture, anchors_n=2)
+    old = wikipages._get_json
+    wikipages._get_json = _fake_get_json
+    try:
+        rc = cli.main(["build-triplets", "--config", str(cfg_path), "--data-dir", str(data_dir), "--out-dir", str(out), "--concurrency", "1"])
+    finally:
+        wikipages._get_json = old
+    assert rc == 0
+    return out
+
+
+def _copy_dataset(src: Path, dst: Path) -> Path:
+    shutil.copytree(src, dst)
+    return dst
+
+
+def test_validator_positive_on_valid_replay_dataset(valid_toy_dataset):
+    validator = _load_validator()
+    assert validator.validate(valid_toy_dataset) == []
+    # delegation from validate_dataset.py works for triplets datasets
+    code = (
+        "import sys; sys.path.insert(0, r'" + str(REPO / "scripts") + "'); "
+        "import validate_dataset as vd; errs = vd.validate(__import__('pathlib').Path(r'" + str(valid_toy_dataset) + "')); "
+        "print('OK' if not errs else errs[:3])"
+    )
+    import subprocess
+
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert proc.stdout.strip() == "OK"
+
+
+def test_validator_negative_cases(valid_toy_dataset, tmp_path, monkeypatch):
+    validator = _load_validator()
+
+    # 1. bad reference + tampered text in a triplet
+    d = _copy_dataset(valid_toy_dataset, tmp_path / "bad_ref")
+    trips = _jsonl(d / "triplets.jsonl")
+    trips[0]["source_record_id"] = "en:nope:fr:human"
+    trips[1]["positive_text"] = trips[1]["positive_text"] + " TAMPER"
+    _write_jsonl(d / "triplets.jsonl", trips)
+    errs = validator.validate(d)
+    assert any("source_record_id 'en:nope:fr:human' not found" in e for e in errs)
+    assert any("positive_text does not match" in e for e in errs)
+    assert any("sha256 mismatch for triplets.jsonl" in e for e in errs)
+
+    # 2. better row for English must be rejected
+    d = _copy_dataset(valid_toy_dataset, tmp_path / "en_better")
+    rows = _jsonl(d / "candidates.jsonl")
+    tmpl = next(r for r in rows if r["candidate_kind"] == "better")
+    aid = tmpl["anchor_id"]
+    fake = dict(tmpl)
+    doc = next(x for x in _jsonl(d / "documents.jsonl") if x["doc_id"] == f"{aid}:en")
+    fake.update({"record_id": f"{aid}:en:better", "anchor_id": aid, "lang": "en", "doc_id": f"{aid}:en",
+                 "title": doc["title"], "url": doc["url"], "revision_id": doc["revision_id"], "timestamp": doc["timestamp"],
+                 "default_text": doc["text"], "base_text": doc["text"], "candidate_text": doc["text"]})
+    rows.append(fake)
+    _write_jsonl(d / "candidates.jsonl", rows)
+    errs = validator.validate(d)
+    assert any("BETTER row must NOT exist for English" in e for e in errs)
+
+    # 3. s == t triplet
+    d = _copy_dataset(valid_toy_dataset, tmp_path / "s_eq_t")
+    trips = _jsonl(d / "triplets.jsonl")
+    trips[0]["target_lang"] = trips[0]["source_lang"]
+    _write_jsonl(d / "triplets.jsonl", trips)
+    errs = validator.validate(d)
+    assert any("source_lang == target_lang" in e for e in errs)
+
+    # 4. wrong base_tier on a negative row referenced by a human-positive triplet
+    d = _copy_dataset(valid_toy_dataset, tmp_path / "bad_tier")
+    rows = _jsonl(d / "candidates.jsonl")
+    trips = _jsonl(d / "triplets.jsonl")
+    ref_neg = next(t["negative_record_id"] for t in trips if t["positive_tier"] == "human")
+    neg = next(r for r in rows if r["record_id"] == ref_neg)
+    assert neg["base_tier"] == "human"
+    neg["base_tier"] = "better"
+    _write_jsonl(d / "candidates.jsonl", rows)
+    errs = validator.validate(d)
+    assert any("negative base_tier 'better' != positive_tier 'human'" in e for e in errs)
+    assert any("base row" in e and "does not match base_tier" in e for e in errs)
+
+    # 5. tampered hash only (whitespace appended to a jsonl file)
+    d = _copy_dataset(valid_toy_dataset, tmp_path / "tampered_hash")
+    with (d / "anchors.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write("\n")
+    errs = validator.validate(d)
+    assert any("sha256 mismatch for anchors.jsonl" in e for e in errs)
+    assert any("manifest rows mismatch for anchors.jsonl" in e or "manifest bytes mismatch for anchors.jsonl" in e for e in errs)
+
+    # 6. tampered gold negative scores
+    d = _copy_dataset(valid_toy_dataset, tmp_path / "bad_gold")
+    trips = _jsonl(d / "triplets.jsonl")
+    trips[0]["gold_negative"]["scores"]["penalty_total"] = 999.0
+    trips[0]["gold_negative"]["penalty_total"] = 777.0
+    _write_jsonl(d / "triplets.jsonl", trips)
+    errs = validator.validate(d)
+    assert any("gold_negative.scores != negative row annotations.scores" in e for e in errs)
+    assert any("gold_negative.penalty_total mismatch" in e for e in errs)
+
+    # 7. tampered negative span / scores in candidates
+    d = _copy_dataset(valid_toy_dataset, tmp_path / "bad_neg")
+    rows = _jsonl(d / "candidates.jsonl")
+    neg = next(r for r in rows if r["candidate_kind"] == "perturbed" and r["annotations"]["errors"][0]["span_text"])
+    e0 = neg["annotations"]["errors"][0]
+    e0["span_end"] = e0["span_start"]  # breaks span text match
+    _write_jsonl(d / "candidates.jsonl", rows)
+    errs = validator.validate(d)
+    assert any("span text mismatch" in e for e in errs)
+
+    # 8. missing human row
+    d = _copy_dataset(valid_toy_dataset, tmp_path / "missing_human")
+    rows = _jsonl(d / "candidates.jsonl")
+    victim = next(x["record_id"] for x in rows if x["candidate_kind"] == "human" and x["lang"] == "fr")
+    rows = [r for r in rows if r["record_id"] != victim]
+    _write_jsonl(d / "candidates.jsonl", rows)
+    errs = validator.validate(d)
+    assert any("missing human candidate row" in e for e in errs)
+
+    # 9. secret leak scan (dummy key in env + written into REPORT.md)
+    d = _copy_dataset(valid_toy_dataset, tmp_path / "leak")
+    dummy = "sk-test-DUMMY-key-not-real-1234567890"
+    monkeypatch.setenv("OPENAI_API_KEY", dummy)
+    with (d / "REPORT.md").open("a", encoding="utf-8") as fh:
+        fh.write(f"\nleaked: {dummy}\n")
+    errs = validator.validate(d)
+    assert any("API key value found in output file REPORT.md" in e for e in errs)
+
+    # 10. unsampled pair triplet / wrong sampling count
+    d = _copy_dataset(valid_toy_dataset, tmp_path / "bad_sampling")
+    manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    manifest["sampling"]["n_pairs_sampled"] = 999
+    (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    errs = validator.validate(d)
+    assert any("sampling.n_pairs_sampled" in e for e in errs)
+
+
+# ------------------------------------------------------------------------------------------------
+# Export
+# ------------------------------------------------------------------------------------------------
+
+def test_export_triplets_dataset_deterministic_and_verified(valid_toy_dataset, tmp_path):
+    exporter = _load_exporter()
+    out_dir = tmp_path / "exports"
+    zip_path, sha = exporter.export_zip(valid_toy_dataset, out_dir=out_dir)
+    assert zip_path.name == "out.zip" or zip_path.name == f"{valid_toy_dataset.name}.zip"
+    assert len(sha) == 64
+    sidecar = zip_path.with_name(zip_path.name + ".sha256")
+    assert sidecar.read_text(encoding="ascii") == f"{sha}  {zip_path.name}\n"
+    assert exporter.verify_zip(valid_toy_dataset, zip_path) == []
+    # deterministic: exporting again yields identical bytes/sha
+    zip_path2, sha2 = exporter.export_zip(valid_toy_dataset, out_dir=out_dir, name="again")
+    assert sha2 == sha and zip_path2.read_bytes() == zip_path.read_bytes()
+    assert exporter.verify_zip(valid_toy_dataset, zip_path2) == []

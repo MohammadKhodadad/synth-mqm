@@ -123,6 +123,30 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--batch-poll-interval", type=_pos_float("--batch-poll-interval"), default=None)
     a.add_argument("--batch-timeout", type=_pos_float("--batch-timeout"), default=None)
     a.add_argument("--batch-resume", default=None, help="comma-separated Batch API job id(s) to resume")
+
+    t = sub.add_parser(
+        "build-triplets",
+        help="Multilingual all-to-all triplet build from a config (8 languages, English anchor only for BETTER improvements, "
+             "human/better sources and positives, deterministic perturbed negatives, sampled triplets)",
+    )
+    t.add_argument("--config", required=True, help="triplet pipeline config JSON (see configs/triplets-8lang.json)")
+    t.add_argument("--out-dir", default=None, help="explicit output folder (overrides config/name default)")
+    t.add_argument("--data-dir", default=None, help="data directory (default: <repo>/data)")
+    t.add_argument("--backend", choices=["openai", "replay"], default=None, help="override config llm.backend (sync only; no Batch API)")
+    t.add_argument("--model", default=None, help="override config llm.model")
+    t.add_argument("--reasoning-effort", default=None, choices=["none", "low", "medium", "high", "xhigh", "max"],
+                   help="override config llm.reasoning_effort")
+    t.add_argument("--replay-file", default=None, help="replay fixture JSONL (with --backend replay)")
+    t.add_argument("--replay-provider", default=None)
+    t.add_argument("--replay-model", default=None)
+    t.add_argument("--no-llm", action="store_true", help="skip the BETTER tier (human candidates + human-base negatives only)")
+    t.add_argument("--seed", type=int, default=None, help="override config seed")
+    t.add_argument("--titles", default=None, help="comma-separated explicit English anchor titles (disables fallback substitution)")
+    t.add_argument("--fetch-missing", action="store_true", help="fetch uncached pages from the MediaWiki API (default: config acquisition.fetch_missing)")
+    t.add_argument("--refresh-pages", action="store_true", help="ignore cached raw pages/langlinks and refetch from the MediaWiki API")
+    t.add_argument("--improve-max-output-tokens", type=_pos_int("--improve-max-output-tokens"), default=None)
+    t.add_argument("--max-semantic-retries", type=_nonneg_int("--max-semantic-retries"), default=None)
+    t.add_argument("--concurrency", type=_pos_int("--concurrency"), default=None, help="concurrent sync BETTER requests (default: config llm.concurrency)")
     return ap
 
 
@@ -157,6 +181,24 @@ def main(argv: list[str] | None = None) -> int:
         overrides["fetch_missing"] = bool(args.fetch_missing)
         try:
             build_anchored_dataset(args.config, overrides=overrides)
+        except SystemExit:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    if args.command == "build-triplets":
+        from .triplets import build_triplets_dataset
+
+        overrides = {k: getattr(args, k) for k in (
+            "out_dir", "data_dir", "backend", "model", "reasoning_effort", "replay_file", "replay_provider",
+            "replay_model", "seed", "titles", "improve_max_output_tokens", "max_semantic_retries", "concurrency",
+        )}
+        overrides["no_llm"] = bool(args.no_llm)
+        overrides["fetch_missing"] = bool(args.fetch_missing)
+        overrides["refresh_pages"] = bool(args.refresh_pages)
+        try:
+            build_triplets_dataset(args.config, overrides=overrides)
         except SystemExit:
             raise
         except Exception as exc:  # noqa: BLE001

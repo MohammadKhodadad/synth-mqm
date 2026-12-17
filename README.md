@@ -6,7 +6,7 @@ Synthetic **long-text translation dataset** builder built on Wikipedia Content T
 
 - **Code:** Python 3.12 project managed by **[uv](https://docs.astral.sh/uv/)** (dev + test deps included).
 - **LLM backend:** OpenAI **`gpt-6-luna`** (model alias `luna`) via Chat Completions with Structured Outputs, prompt caching, retries, usage/cost accounting — synchronous (`--backend openai`) or **Batch API** (`--backend openai-batch`, 50% cheaper, separate queue, ≤ 24 h completion window, batch ids/artifacts recorded); plus an offline **`replay`** backend for deterministic tests/demos and for rebuilding a dataset from recorded LLM responses.
-- **Dataset scope:** 5 Wikipedia documents from 5 different topics (plus a 3-anchor en/cs/de demo and a replay archive); construction labels, claimed improvements and pending-audit flags are explicit in the datasets, and a separate **blind MQM-judge evaluation** (`scripts/evaluate_datasets.py`, report `research/09-evaluation.md`) scores all rows without modifying the source datasets. See `research/06-production-pipeline-research.md` and `research/reviews/`.
+- **Dataset scope:** 5 Wikipedia documents from 5 different topics (plus a 3-anchor en/cs/de demo and a replay archive); construction labels, claimed improvements and pending-audit flags are explicit in the datasets, and a separate **blind MQM-judge evaluation** (`scripts/evaluate_datasets.py`, report `research/09-evaluation.md`) scores all rows without modifying the source datasets. A newer **multilingual all-to-all triplet pipeline** (`build-triplets`, config `configs/triplets-8lang.json`) covers 8 languages (`en, fr, de, pt, es, zh, ja, ru`) where every language can be triplet source or target, English is only the anchor for BETTER improvements of the other languages, and each triplet pairs a source with a positive (`human`/`better`) and a deterministic perturbed negative with gold MQM errors/scores. See `research/06-production-pipeline-research.md`, `research/10-multilingual-triplets.md` and `research/reviews/`.
 
 ## Quick start
 
@@ -44,6 +44,14 @@ uv run python scripts\export_dataset.py data\datasets\wiki-5docs-en2is-v1
 
 # render a browsable HTML reader for a dataset folder (or legacy pilot folder)
 uv run synth-mqm render data\datasets\wiki-5docs-en2is-v1
+
+# 5. multilingual all-to-all triplet dataset (8 languages, 5 Wikipedia anchors x 8 languages; sync OpenAI, no Batch API)
+uv run synth-mqm build-triplets --config configs\triplets-8lang.json --backend openai --model gpt-6-luna --reasoning-effort low
+uv run python scripts\validate_triplets.py data\datasets\triplets-8lang-5docs-v1
+uv run python scripts\export_dataset.py data\datasets\triplets-8lang-5docs-v1
+# offline/deterministic: add --no-llm (human candidates only) or --backend replay --replay-file <fixture.jsonl>
+# raw Wikipedia pages/langlinks are cached under data/raw/wikipedia_pages/ (polite 2 s rate limit, 429 backoff);
+# use --refresh-pages to refetch or --fetch-missing to override acquisition.fetch_missing=false
 ```
 
 Prerequisites: the CX pilot acquisition stage has been run (`scripts/run_pilot.py --src en --tgt is`) producing `data/pilot/en2is/pilot_docs.jsonl`; `build-dataset` reads that by default (override with `--docs-jsonl`).
@@ -55,8 +63,12 @@ Prerequisites: the CX pilot acquisition stage has been run (`scripts/run_pilot.p
 ```
 synth-mqm --version
 synth-mqm build-dataset --help
+synth-mqm build-anchored --help
+synth-mqm build-triplets --help
 synth-mqm render <dataset-or-pilot-folder>
 ```
+
+`build-triplets` options: `--config` (required), `--out-dir`, `--data-dir`, `--backend {openai,replay}` (sync only — `openai-batch` is rejected), `--model`, `--reasoning-effort`, `--replay-file`, `--replay-provider`, `--replay-model`, `--no-llm` (skip BETTER), `--seed`, `--titles` (comma list; disables fallback substitution), `--fetch-missing`, `--refresh-pages`, `--improve-max-output-tokens`, `--max-semantic-retries`, `--concurrency` (concurrent sync BETTER calls; default `llm.concurrency`).
 
 `build-dataset` options (see `--help`): `--lp`, `--name`, `--topics` (comma list, `auto`, or `none` with `--doc-ids`), `--doc-ids`, `--num-docs`, `--seed`, `--backend {openai,openai-batch,replay}`, `--model` (default `gpt-6-luna`), `--reasoning-effort`, `--replay-file`, `--replay-provider`, `--replay-model`, `--llm-ops` (`all`/`none`/comma list), `--no-llm`, `--improve-max-output-tokens`, `--perturb-max-output-tokens`, `--max-semantic-retries`, `--batch-poll-interval` (default 10 s), `--batch-timeout` (default 86400 s = the 24 h API window), `--batch-resume` (comma-separated batch id(s) to resume from the journal), `--docs-jsonl`, `--data-dir`, `--out-dir`.
 
@@ -80,6 +92,27 @@ uv run synth-mqm build-anchored --config configs\anchored-en.json --no-llm      
 uv run synth-mqm build-anchored --config configs\my-anchors.json --fetch-missing --titles "Article A,Article B" --num-anchors 2
 uv run python scripts\validate_dataset.py data\datasets\anchored-en-cs-de-v1
 uv run python scripts\export_dataset.py data\datasets\anchored-en-cs-de-v1
+```
+
+**Multilingual all-to-all triplet build (`synth-mqm build-triplets --config configs/triplets-8lang.json`)**
+
+A language-agnostic triplet pipeline over `["en","fr","de","pt","es","zh","ja","ru"]` where **every language can be a source or target** (`s→t`, `s≠t`), seeded by 5 English Wikipedia anchors acquired across all 8 wikis:
+
+- **English anchor is only for better translations of other languages:** English rows are the clean anchor article (`role="anchor"`, `label_status="anchor_reference"`) and the English negatives are perturbations of that anchor (`base_tier="human"`). **There is no BETTER row for English** and English is never a better source role/target tier (`source_role` for `s="en"` is always `anchor`; `positive_tier` for `t="en"` is always `human`). Non-English languages get a `better` row: an LLM minimal-edit improvement (`improve-v2` edit-only contract; source = English anchor article, target = human Wikipedia translation; `label_status="agent_claimed_improvement"`, `annotations.scores=null`).
+- **Sources, positives, negatives:** non-English source roles are `human` or `better`; positive tiers are `human` or `better` (both filtered by availability per doc/language). Negatives are deterministic perturbations of the target base row of the same tier as the positive (`base_tier == positive_tier`), carrying one exact gold MQM error + `score_errors` (`label_status="gold_by_construction"`), with `record_id="<anchor_id>:<lang>:<base_tier>:neg_<op>"`.
+- **Acquisition (`synth_mqm/wikipages.py`):** resolves titles via English `prop=langlinks&lllimit=500&redirects=1`, then fetches `prop=extracts|revisions&explaintext=1&exsectionformat=plain&rvprop=ids|timestamp&redirects=1` from each `https://<lang>.wikipedia.org/w/api.php`. Polite shared rate limiter (config `min_interval_sec`, default 2 s) + exponential backoff respecting `Retry-After` on HTTP 429 + 5xx/transport retries; raw cache `data/raw/wikipedia_pages/<lang>/` (langlinks under `_langlinks/`) with `retrieved_at`, resolved title, URL, revision id/timestamp, extract; reused on rerun (`--refresh-pages` refetches; `fetch_missing=false` + `--fetch-missing` semantics). Candidate titles are validated in all 8 languages (non-empty extract, revision/url, no disambiguation/list markers, `min_words`/`max_words`) and replaced by configured `fallback_titles` on failure (recorded in `manifest.acquisition.substitutions`/`rejected`). **Human translations are current Wikipedia article revisions (plain-text extracts), not CX raw-MT pairs.**
+- **BETTER execution:** synchronous `--backend openai` (no Batch API; `openai-batch` rejected) through the existing content cache `data/cache/llm`, concurrent workers (`llm.concurrency`, default 4; `--concurrency`), semantic retries, usage/cost accounting (`cost_complete`). Rejected docs are logged in `failures.jsonl` with their `lang` and simply have no `better` row (triplets needing that better source/positive are omitted; combos recorded in `manifest.sampling`). `--no-llm` skips BETTER; `--backend replay --replay-file` is offline.
+- **Deterministic negatives:** configured `negative_ops` (13 ops; `untranslated_insert` is rejected by config validation because it is source-language-specific across arbitrary pairs). `synth_mqm/perturb.py` was extended to be CJK-aware (`。！？` sentence splitting without following space, CJK character word units, `。` punct-delete, Cyrillic entities, Russian + more Spanish/Portuguese clause starters, CJK/Cyrillic junk markers) without changing Latin/Cyrillic behaviour. For each base row, ops run in config order with `seed_key="<seed>:<anchor>:<lang>:<base_tier>:neg:<op>"`, derived-seed retries (up to 12) if an op lands on a non-prose/citation sentence, duplicate-text rejection, exact span checks. Skips/yields and pool sizes are recorded in `manifest.negatives.by_lang` / `pool_sizes` / `skipped_examples`.
+- **Sampling:** all 56 ordered pairs are enumerated; per anchor `pairs_per_anchor` (4) pairs are sampled deterministically and balanced (greedy: unused source/target within the anchor, balanced global source/target counts, seeded shuffled tie-break) → 20 pairs for 5 anchors, each language 2–3× as source and 2–3× as target. Per pair, roles/tiers are availability-filtered; for each `(source_role, positive_tier)` combo, `negatives_per_positive` (2) distinct valid negatives of the target base tier are chosen by `random.Random(f"{seed}:triplet:{anchor}:{s}:{t}:{role}:{tier}")`. `triplet_id = "<anchor_id>:<s>><t>:<source_role>><positive_tier>:neg_<op>"`.
+- **Outputs (`dataset_type: "triplets"`):** `anchors.jsonl`, `documents.jsonl` (anchor × language full text + stats + revision/url), `candidates.jsonl` (`human`/`better`/`perturbed`), `triplets.jsonl` (self-contained `source_text`/`positive_text`/`negative_text`, record refs, `gold_negative`, attribution URLs/revision ids), `manifest.json` (config, acquisition, sampling, negatives, better, counts, file hashes, llm usage, prompt versions `improve-v2` / judge `null`), `usage.json`, `failures.jsonl`, `REPORT.md`, `LICENSE-DATA.md`, `reader.html` (provenance, roles, counts, triplet excerpts with gold-error highlight).
+- **Validation/export:** `scripts/validate_triplets.py` (also auto-delegated from `scripts/validate_dataset.py` when `dataset_type=="triplets"`) validates hashes/rows/bytes, anchors↔documents↔human rows, no better for en, better edit replay/validation/provenance, perturbed base-row/span/op-replay/gold-scores, triplet refs/texts/role+tier rules/negative base tier/gold/attribution, sampling pairs/combos/counts, manifest↔usage/failures consistency, no batch provenance, and the secret scan. `scripts/export_dataset.py` is unchanged (generic deterministic zip + sidecar).
+
+```powershell
+uv run synth-mqm build-triplets --config configs\triplets-8lang.json --backend openai --model gpt-6-luna --reasoning-effort low
+uv run synth-mqm build-triplets --config configs\triplets-8lang.json --no-llm          # human tiers only, offline
+uv run synth-mqm build-triplets --config configs\triplets-8lang.json --backend replay --replay-file <fixture.jsonl>
+uv run python scripts\validate_triplets.py data\datasets\triplets-8lang-5docs-v1
+uv run python scripts\export_dataset.py data\datasets\triplets-8lang-5docs-v1
 ```
 
 ## What the pipeline does
@@ -118,7 +151,9 @@ Exports (via `scripts/export_dataset.py`, deterministic zip + sidecar with the r
 
 See `data/datasets/wiki-5docs-en2is-v1/REPORT.md` for counts, yield per op, LLM backend provenance and reproduction commands, `manifest.json` for hashes/config and `research/07-v1-build-report.md` for the full build report. A browsable `reader.html` is generated with every build.
 
-**Anchored multi-language demo dataset (live luna):** `data/datasets/anchored-en-cs-de-v1/` — 3 English anchors (`Covaxin`, `1983 Soviet nuclear false alarm incident`, `Minin and Pozharsky Square`) × target languages `cs` + `de` → **234 rows** (`anchor_clean` 3, `anchor_perturbed` 42, `anchor_doc_stress` 18, `cx_pe` 6, `cx_mt` 3, `agent_improved` 6, `perturbed` 90, `llm_perturbed` 30, `doc_stress` 36), 17 anchor plans, built live with `gpt-6-luna` (`openai`; final artifact refresh `2026-12-17T02:00:19Z` re-used cached responses for all 36 LLM calls at $0.0; last billed run $0.0011089; total demo spend ≈ $0.0207). Export `data/exports/anchored-en-cs-de-v1.zip` (`sha256 21bfcfaad54db9bdd6cb8a99b3689dcd706e01ad9df9ff087e1aaf159d034972`). QC review: `research/reviews/05-anchored-pipeline-review.md` (APPROVED after fixes). Full suite: 60 tests passing. See `research/08-anchored-multilang-pipeline.md`.
+**Anchored multi-language demo dataset (live luna):** `data/datasets/anchored-en-cs-de-v1/` — 3 English anchors (`Covaxin`, `1983 Soviet nuclear false alarm incident`, `Minin and Pozharsky Square`) × target languages `cs` + `de` → **234 rows** (`anchor_clean` 3, `anchor_perturbed` 42, `anchor_doc_stress` 18, `cx_pe` 6, `cx_mt` 3, `agent_improved` 6, `perturbed` 90, `llm_perturbed` 30, `doc_stress` 36), 17 anchor plans, built live with `gpt-6-luna` (`openai`; final artifact refresh `2026-12-17T02:00:19Z` re-used cached responses for all 36 LLM calls at $0.0; last billed run $0.0011089; total demo spend ≈ $0.0207). Export `data/exports/anchored-en-cs-de-v1.zip` (`sha256 21bfcfaad54db9bdd6cb8a99b3689dcd706e01ad9df9ff087e1aaf159d034972`). QC review: `research/reviews/05-anchored-pipeline-review.md` (APPROVED after fixes). Full suite at the time of that task: 60 tests passing (71 with the triplet pipeline tests). See `research/08-anchored-multilang-pipeline.md`.
+
+**Multilingual all-to-all triplet dataset (live luna, 8 languages):** `data/datasets/triplets-8lang-5docs-v1/` — 5 anchors (`Marginal cost` Business & economics, `Timothy Snyder` History, `Mount Everest` Geography & environment, `Poetry` Literature & writing, `Vaccine` Medicine & Health) × 8 languages (`en, fr, de, pt, es, zh, ja, ru`) = **40 documents** (current Wikipedia article revisions, plain-text extracts — not CX pairs), **956 candidates** (40 `human` + 35 `better` + 881 `perturbed`: 473 human-base + 408 better-base), **140 triplets**. Built live with sync `openai`/`gpt-6-luna` (`reasoning_effort low`, concurrency 4, `improve-v2`, no Batch API, judge not run; created `2026-12-17T21:08:26Z`): **35/35 BETTER accepted** (5 per non-English language; 0 rejected, `failures.jsonl` empty; 99 claimed edits, 5 accepted docs with 0 edits), **usage** 35 requests, input 700,079 (cache-write 699,968), output 27,215 (reasoning 16,334), total 727,294 tokens, **cost $0.10111464** (`cost_complete: true`, `batch: false`). Acquisition verified all 5 preferred titles in all 8 wikis (no substitution; revisions/timestamps recorded): bounds `min_words=100`, `max_words=26000` were chosen because real article sizes range from two short stubs (`Timothy Snyder`/pt 107 words, `Marginal cost`/ru 159) to long articles (`Poetry`/ja 25,239 CJK units; `Mount Everest`/pt 95,105 chars), while all six fallback titles are equally or more oversized. Triplets: 20 balanced pairs (each language 2–3× source and target), `source_role` anchor 8 / human 66 / better 66, `positive_tier` human 76 / better 64, direction en→non_en 8 / non_en→en 12 / non_en→non_en 120; negative pool ≥6 valid negatives per base row (zh 6–11, ja 8–12, ru 10–13; 94 unavailable op applications recorded, mostly `sentence_truncate`/`parenthetical_delete` in zh/ja). Export `data/exports/triplets-8lang-5docs-v1.zip` (`sha256 d86d9d7bbb7f3a21b5a82a0bad4cb7612e8e059142eb61693e168289de54fd89`, 23,280,316 B; all entries verified byte-identical to the folder). Validated with `scripts/validate_triplets.py` (plain + `uv run --env-file .env` secret scan) and via `scripts/validate_dataset.py`; 71 tests passing. Full facts, per-language revisions/titles, negative yields and caveats: `research/10-multilingual-triplets.md`.
 
 ## Blind MQM-judge evaluation
 
@@ -143,10 +178,12 @@ synth-mqm/
 ├─ .env.example                                 # template only (real .env is git-ignored)
 ├─ LICENSE                                      # MIT for code; data is CC BY-SA 4.0
 ├─ synth_mqm/
-│  ├─ cli.py           # `synth-mqm` CLI (build-dataset, render, --version)
+│  ├─ cli.py           # `synth-mqm` CLI (build-dataset, build-anchored, build-triplets, render, --version)
 │  ├─ pipeline.py      # end-to-end dataset builder, manifest/usage/report/audit sheet
 │  ├─ llm.py           # OpenAI gpt-6-luna backends (sync Chat Completions + Batch API, Structured Outputs, retries, cache, usage) + ReplayBackend
 │  ├─ anchored.py      # anchor-based multi-language build (English anchor: perturbed English, no improve; targets: improve + anchored/local perturbations; config-driven + Wikimedia acquisition)
+│  ├─ triplets.py      # 8-language all-to-all triplet pipeline (human/better reference rows, deterministic negatives, balanced pair sampling, triplets.jsonl, reader/report/validator support)
+│  ├─ wikipages.py     # polite MediaWiki API acquisition (langlinks + plain-text extracts + revisions, rate limiter/429 backoff, raw cache, page validation/fallbacks)
 │  ├─ topics.py        # Wikipedia categories/description fetch + topic classifier + diverse selection
 │  ├─ improve.py       # BETTER prompt/schema/validator/row builder
 │  ├─ llm_perturb.py   # LLM perturber op catalogue (15 DEMETR/SMAUG ops), prompts, validators, row builder
@@ -157,11 +194,12 @@ synth-mqm/
 │  ├─ cx.py            # CX corpus download/reconstruct helpers (acquisition)
 │  ├─ reader.py        # HTML reader for dataset folders and legacy pilot folders
 │  └─ render.py        # draft "score at the end" rendering
-├─ configs/                                      # pipeline configs (e.g. anchored-en.json: anchors, languages, ops, llm backend)
+├─ configs/                                      # pipeline configs (anchored-en.json; triplets-8lang.json: 8 languages, 5 anchors, roles/tiers/negative ops, llm, acquisition)
 ├─ scripts/
 │  ├─ run_pilot.py             # acquire/filter CX docs (stage 1; pilot)
 │  ├─ build_replay_fixture.py  # convert recorded agent outputs -> replay JSONL fixture
-│  ├─ validate_dataset.py      # dataset integrity validator (hashes, counts, spans, usage, prompt versions, batch provenance, secret scan)
+│  ├─ validate_dataset.py      # dataset integrity validator (hashes, counts, spans, usage, prompt versions, batch provenance, secret scan; delegates triplets to validate_triplets.py)
+│  ├─ validate_triplets.py     # triplet dataset validator (anchors/docs/candidates/triplets/sampling/manifest/usage/secret scan)
 │  ├─ export_dataset.py        # deterministic dataset zip + sha256 sidecar (+ round-trip verification)
 │  ├─ evaluate_datasets.py     # blind MQM-judge evaluation CLI (dedupe + cache, summary.json / per-row results)
 │  ├─ agent_improve.py         # prepare/ingest workflow for subagent-driven BETTER outputs (legacy/fallback)
@@ -184,6 +222,7 @@ synth-mqm/
 - `research/07-v1-build-report.md` — what was built/run in the v1 iteration, results, issues, reviews.
 - `research/08-anchored-multilang-pipeline.md` — anchored multi-language pipeline (English anchor + cs/de targets).
 - `research/09-evaluation.md` — blind MQM-judge evaluation over all datasets/tiers (methodology, results tables, judge–gold agreement, limitations).
+- `research/10-multilingual-triplets.md` — 8-language all-to-all triplet pipeline, live 5-doc dataset facts, and (Phase 2) blind MQM-judge evaluation + human-vs-BETTER comparison.
 - `research/reviews/` — independent agent reviews (research/design, code, dataset, QC/guide audit) and how findings were addressed.
 
 ## Notes

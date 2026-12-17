@@ -1,0 +1,1627 @@
+"""Multilingual all-to-all triplet pipeline (every language can be source or target).
+
+Concept
+-------
+For each anchor (one English Wikipedia title acquired across all configured languages via the
+MediaWiki API; human translations are current Wikipedia article revisions, plain-text extracts):
+
+* Reference candidates per anchor x language:
+  - ``human`` (every language): English anchor text (``role="anchor"``, ``label_status="anchor_reference"``)
+    or the human Wikipedia translation (``role="human"``, ``label_status="clean_seed_assumed"``);
+  - ``better`` (non-English languages only): LLM minimal-edit improvement of the human translation
+    against the English anchor article (improve-v2 edit-only contract; ``label_status`` =
+    ``agent_claimed_improvement``). English is **never** improved.
+* Deterministic negative pool: for every base row (``human`` for all languages; ``better`` for
+  non-English when present) a configured ordered subset of deterministic perturbations is applied
+  to the base candidate text; each negative carries exact gold MQM errors + scores.
+* Triplet sampling: ordered language pairs ``s -> t`` (s != t) are sampled deterministically and
+  balanced across anchors (``triplets.pairs_per_anchor`` per anchor). For each pair:
+  - source role: ``anchor`` if s == "en"; else configured ``human``/``better`` filtered by availability;
+  - positive tier: ``human`` if t == "en"; else configured ``human``/``better`` filtered by availability;
+  - ``negatives_per_positive`` distinct valid negatives of the target base tier (same tier as the
+    positive) chosen deterministically with a triplet-context seed.
+* ``triplets.jsonl`` holds self-contained source_text / positive_text / negative_text plus record
+  references, gold negative errors/scores and per-language attribution (URL + revision id).
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import random
+import shutil
+import tempfile
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+
+from . import __version__, wikipages
+from .anchored import _is_prose_like
+from .improve import (
+    IMPROVE_SCHEMA,
+    build_improve_system_prompt,
+    build_improve_user_prompt,
+    build_improved_row,
+    validate_improve_payload,
+)
+from .llm import (
+    JSONRequest,
+    LLMError,
+    LLMValidationError,
+    load_env,
+    run_json_requests,
+)
+from .perturb import (
+    PERTURBATIONS,
+    apply_perturbation,
+    extract_entities,
+    is_junk_sentence,
+    sentence_start_ok,
+    split_sentences,
+    word_count,
+)
+from .pipeline import (
+    IMPROVE_PROMPT_VERSION,
+    PRICE_TABLE_DATE,
+    SCHEMA_VERSION,
+    _finalize_staging,
+    _log_call,
+    _log_rejected_error,
+    _md_table,
+    _NoLLMBackend,
+    make_backend,
+    sha256_file,
+    utc_now_iso,
+)
+from .scoring import score_errors
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+ANCHOR_LANG = "en"
+ALL_LANGUAGES = ["en", "fr", "de", "pt", "es", "zh", "ja", "ru"]
+SUPPORTED_LANGS = {"en", "fr", "de", "pt", "es", "zh", "ja", "ru", "is", "cs", "da", "sv", "nb", "fi"}
+REASONING_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+DEFAULT_NEGATIVE_OPS = [
+    "char_typo", "word_drop", "word_swap", "punct_delete", "sentence_delete", "sentence_duplicate",
+    "sentence_truncate", "span_repeat", "num_swap", "case_error", "ne_swap", "parenthetical_delete",
+    "unrelated_insert",
+]
+EXCLUDED_NEGATIVE_OPS = {"untranslated_insert": "source-language-specific across arbitrary language pairs; not supported in the triplet pipeline"}
+KIND_ORDER = {"human": 0, "better": 1, "perturbed": 2}
+CANDIDATE_LABEL_STATUS = {
+    "human_anchor": "anchor_reference",
+    "human": "clean_seed_assumed",
+    "better": "agent_claimed_improvement",
+    "perturbed": "gold_by_construction",
+}
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "name": "triplets-dataset",
+    "languages": list(ALL_LANGUAGES),
+    "seed": 13,
+    "acquisition": {
+        "source": "wikipedia_pages",
+        "titles": [],
+        "topics": {},
+        "fallback_titles": [],
+        "fetch_missing": True,
+        "min_interval_sec": 2.0,
+        "min_words": 200,
+        "max_words": 8000,
+        "user_agent": None,
+    },
+    "triplets": {
+        "source_roles": ["human", "better"],
+        "positive_tiers": ["human", "better"],
+        "pairs_per_anchor": 4,
+        "negatives_per_positive": 2,
+        "negative_ops": list(DEFAULT_NEGATIVE_OPS),
+    },
+    "llm": {
+        "backend": "openai",
+        "model": "gpt-6-luna",
+        "reasoning_effort": "low",
+        "concurrency": 4,
+        "replay_file": None,
+        "replay_provider": "replay",
+        "replay_model": "replay",
+        "improve_max_output_tokens": 8000,
+        "max_semantic_retries": 2,
+    },
+    "output": {"out_dir": None},
+}
+
+
+# ------------------------------------------------------------------------------------------------
+# Config
+# ------------------------------------------------------------------------------------------------
+
+
+def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _is_int(x: Any) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def load_triplets_config(path: str | Path) -> dict[str, Any]:
+    p = Path(path)
+    if not p.exists():
+        raise ValueError(f"triplets config not found: {p}")
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("triplets config must be a JSON object")
+    cfg = _merge(DEFAULT_CONFIG, raw)
+    cfg["_config_path"] = str(p)
+    if not cfg.get("name") or not isinstance(cfg.get("name"), str):
+        raise ValueError("config.name is required")
+    langs = [str(x).strip().lower() for x in (cfg.get("languages") or []) if str(x).strip()]
+    langs = list(dict.fromkeys(langs))
+    if len(langs) < 2:
+        raise ValueError("config.languages must list at least two languages (including 'en')")
+    unknown = [x for x in langs if x not in SUPPORTED_LANGS]
+    if unknown:
+        raise ValueError(f"unsupported language code(s) in config.languages: {unknown}; supported: {sorted(SUPPORTED_LANGS)}")
+    if ANCHOR_LANG not in langs:
+        raise ValueError("config.languages must include 'en' (English anchor source for BETTER improvements)")
+    cfg["languages"] = langs
+    seed = cfg.get("seed", 13)
+    if not _is_int(seed):
+        raise ValueError("config.seed must be an integer")
+    cfg["seed"] = int(seed)
+
+    acq = cfg["acquisition"]
+    if acq.get("source") not in ("wikipedia_pages", None):
+        raise ValueError("acquisition.source must be 'wikipedia_pages'")
+    titles = [str(t).strip() for t in (acq.get("titles") or []) if str(t).strip()]
+    if not titles:
+        raise ValueError("acquisition.titles must list at least one English Wikipedia title")
+    if len(set(titles)) != len(titles):
+        raise ValueError("acquisition.titles contains duplicate titles")
+    acq["titles"] = titles
+    acq["topics"] = {str(k): str(v) for k, v in (acq.get("topics") or {}).items()}
+    acq["fallback_titles"] = list(dict.fromkeys(str(t).strip() for t in (acq.get("fallback_titles") or []) if str(t).strip()))
+    acq["fetch_missing"] = bool(acq.get("fetch_missing", True))
+    min_words = acq.get("min_words", 200)
+    max_words = acq.get("max_words", 8000)
+    if not _is_int(min_words) or int(min_words) < 1:
+        raise ValueError("acquisition.min_words must be an integer >= 1")
+    if not _is_int(max_words) or int(max_words) <= int(min_words):
+        raise ValueError("acquisition.max_words must be an integer > acquisition.min_words")
+    acq["min_words"] = int(min_words)
+    acq["max_words"] = int(max_words)
+    min_interval = acq.get("min_interval_sec", 2.0)
+    if min_interval is None:
+        min_interval = 2.0
+    if isinstance(min_interval, bool) or not isinstance(min_interval, (int, float)) or float(min_interval) < 0:
+        raise ValueError("acquisition.min_interval_sec must be a number >= 0")
+    acq["min_interval_sec"] = float(min_interval)
+
+    tcfg = cfg["triplets"]
+    for key in ("source_roles", "positive_tiers"):
+        vals_raw = tcfg.get(key)
+        if not isinstance(vals_raw, list) or not vals_raw:
+            raise ValueError(f"triplets.{key} must be a non-empty list")
+        vals = [str(v).strip().lower() for v in vals_raw]
+        if len(set(vals)) != len(vals):
+            raise ValueError(f"triplets.{key} contains duplicates")
+        bad = [v for v in vals if v not in ("human", "better")]
+        if bad:
+            raise ValueError(f"triplets.{key}: unknown role/tier {bad}; allowed: ['human', 'better']")
+        tcfg[key] = vals
+    pairs = tcfg.get("pairs_per_anchor")
+    total_pairs = len(langs) * (len(langs) - 1)
+    if not _is_int(pairs) or int(pairs) < 1:
+        raise ValueError("triplets.pairs_per_anchor must be an integer >= 1")
+    if int(pairs) > total_pairs:
+        raise ValueError(f"triplets.pairs_per_anchor={pairs} exceeds the {total_pairs} ordered language pairs (s != t)")
+    tcfg["pairs_per_anchor"] = int(pairs)
+    negpp = tcfg.get("negatives_per_positive")
+    if not _is_int(negpp) or int(negpp) < 1:
+        raise ValueError("triplets.negatives_per_positive must be an integer >= 1")
+    tcfg["negatives_per_positive"] = int(negpp)
+    ops_raw = tcfg.get("negative_ops")
+    if not isinstance(ops_raw, list) or not ops_raw:
+        raise ValueError("triplets.negative_ops must be a non-empty list")
+    ops = [str(o).strip() for o in ops_raw]
+    if len(set(ops)) != len(ops):
+        raise ValueError("triplets.negative_ops contains duplicates")
+    bad_ops = [o for o in ops if o not in PERTURBATIONS]
+    if bad_ops:
+        raise ValueError(f"unknown negative_ops: {bad_ops}; known: {sorted(PERTURBATIONS)}")
+    excluded = [o for o in ops if o in EXCLUDED_NEGATIVE_OPS]
+    if excluded:
+        raise ValueError(f"negative_ops must not include {excluded}: {EXCLUDED_NEGATIVE_OPS[excluded[0]]}")
+    tcfg["negative_ops"] = ops
+    if int(negpp) > len(ops):
+        raise ValueError(f"triplets.negatives_per_positive={negpp} cannot exceed len(triplets.negative_ops)={len(ops)}")
+
+    llm = cfg["llm"]
+    backend = llm.get("backend")
+    if backend in ("openai-batch", "batch"):
+        raise ValueError("llm.backend 'openai-batch' is not supported by the triplets pipeline: use sync 'openai' or 'replay' (no Batch API)")
+    if backend not in (None, "openai", "replay"):
+        raise ValueError(f"unknown llm.backend: {backend!r} (expected 'openai' or 'replay')")
+    effort = llm.get("reasoning_effort")
+    if effort is not None and effort not in REASONING_EFFORTS:
+        raise ValueError(f"llm.reasoning_effort must be one of {list(REASONING_EFFORTS)}")
+    conv = llm.get("concurrency", 4)
+    if not _is_int(conv) or int(conv) < 1:
+        raise ValueError("llm.concurrency must be an integer >= 1")
+    llm["concurrency"] = int(conv)
+    tok = llm.get("improve_max_output_tokens", 8000)
+    if not _is_int(tok) or int(tok) < 1:
+        raise ValueError("llm.improve_max_output_tokens must be an integer >= 1")
+    llm["improve_max_output_tokens"] = int(tok)
+    retries = llm.get("max_semantic_retries", 2)
+    if not _is_int(retries) or int(retries) < 0:
+        raise ValueError("llm.max_semantic_retries must be an integer >= 0")
+    llm["max_semantic_retries"] = int(retries)
+    return cfg
+
+
+# ------------------------------------------------------------------------------------------------
+# Reference rows (human + better)
+# ------------------------------------------------------------------------------------------------
+
+
+def _article_fields(a: dict[str, Any], lang: str) -> dict[str, Any]:
+    d = a["docs"][lang]
+    return {
+        "anchor_id": a["anchor_id"], "lang": lang, "topic": a["topic"], "doc_id": d["doc_id"],
+        "title": d["title"], "url": d["url"], "revision_id": d["revision_id"], "timestamp": d["timestamp"],
+    }
+
+
+def build_human_rows(anchors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One ``human`` candidate row per anchor x language (en = anchor reference; others = human translation)."""
+    rows: list[dict[str, Any]] = []
+    for a in anchors:
+        for lang in a["languages"]:
+            doc = a["docs"][lang]
+            text = doc["text"]
+            is_en = lang == ANCHOR_LANG
+            ann = {
+                "label_status": "anchor_reference" if is_en else "clean_seed_assumed",
+                "errors": [],
+                "scores": score_errors([], max(1, word_count(text))),
+                "note": (
+                    "Clean English anchor article; reference text used ONLY as the source for BETTER improvements "
+                    "of the other languages (no BETTER tier for English)."
+                    if is_en else
+                    "Human translation = current Wikipedia article revision (plain-text extract). Treated as the "
+                    "error-free clean seed and gold positive for the 'human' tier; not guaranteed MQM-clean in reality "
+                    "(MQM judge evaluation is Phase 2)."
+                ),
+            }
+            row = {
+                **_article_fields(a, lang),
+                "record_id": f"{a['anchor_id']}:{lang}:human",
+                "candidate_kind": "human", "role": "anchor" if is_en else "human", "base_tier": "human",
+                "perturbation": None, "candidate_text": text, "base_text": None,
+                "annotations": ann,
+                "provenance": {
+                    "source": "wikipedia_pages", "title": doc["title"], "url": doc["url"],
+                    "revision_id": doc["revision_id"], "timestamp": doc["timestamp"],
+                    "retrieved_at": doc.get("retrieved_at"),
+                    "note": "Current Wikipedia article revision plain-text extract (CC BY-SA 4.0); not a CX raw-MT pair.",
+                },
+                "schema_version": SCHEMA_VERSION,
+            }
+            rows.append(row)
+    return rows
+
+
+def _improve_doc(a: dict[str, Any], lang: str) -> dict[str, Any]:
+    en_doc = a["docs"][ANCHOR_LANG]
+    doc = a["docs"][lang]
+    return {
+        "doc_id": doc["doc_id"], "source_lang": ANCHOR_LANG, "target_lang": lang,
+        "source_text": en_doc["text"], "target_text": doc["text"],
+        "meta": {
+            "sourceTitle": en_doc["title"], "targetTitle": doc["title"],
+            "sourceURL": en_doc["url"], "targetURL": doc["url"], "publishedDate": doc["timestamp"],
+        },
+        "stats": doc["stats"],
+    }
+
+
+def _run_json_requests(backend: Any, requests: list[JSONRequest], concurrency: int) -> dict[str, Any]:
+    """Run JSON requests; concurrent sync calls when concurrency > 1 (never for replay)."""
+    if concurrency <= 1 or backend.name == "replay" or not hasattr(backend, "complete_json"):
+        return run_json_requests(backend, requests)
+    out: dict[str, Any] = {}
+    with ThreadPoolExecutor(max_workers=max(1, int(concurrency))) as pool:
+        futures = {
+            pool.submit(
+                backend.complete_json, req.request_id, req.system, req.user,
+                schema_name=req.schema_name, schema=req.schema, validator=req.validator,
+                max_output_tokens=req.max_output_tokens,
+            ): req.request_id
+            for req in requests
+        }
+        for fut in as_completed(futures):
+            rid = futures[fut]
+            try:
+                out[rid] = fut.result()
+            except LLMValidationError as exc:
+                out[rid] = exc
+    return out
+
+
+def run_triplet_improvements(
+    backend: Any,
+    anchors: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    *,
+    max_output_tokens: int,
+    calls: list[dict[str, Any]],
+    failures: list[dict[str, Any]],
+    concurrency: int = 1,
+) -> list[dict[str, Any]]:
+    """BETTER rows for non-English languages only (improved against the English anchor article)."""
+    rows: list[dict[str, Any]] = []
+    plans: list[dict[str, Any]] = []
+    requests: list[JSONRequest] = []
+    meta_by_rid: dict[str, dict[str, Any]] = {}
+    for a in anchors:
+        en_doc = a["docs"][ANCHOR_LANG]
+        for lang in a["languages"]:
+            if lang == ANCHOR_LANG:
+                continue  # never create BETTER for English
+            doc = a["docs"][lang]
+            aid, did = a["anchor_id"], doc["doc_id"]
+            imp_doc = _improve_doc(a, lang)
+            rid = f"improve:{ANCHOR_LANG}2{lang}:{did}:{IMPROVE_PROMPT_VERSION}"
+            target_text = doc["text"]
+
+            def validator(payload: dict[str, Any], _t: str = target_text, _d: str = did) -> tuple[bool, Any]:
+                ok, problems, _ = validate_improve_payload(payload, _t, _d)
+                return ok, problems
+
+            requests.append(JSONRequest(
+                request_id=rid, system=build_improve_system_prompt(ANCHOR_LANG, lang),
+                user=build_improve_user_prompt(imp_doc), schema_name="translation_improvement",
+                schema=IMPROVE_SCHEMA, validator=validator, max_output_tokens=max_output_tokens,
+            ))
+            meta_by_rid[rid] = {"anchor": a, "lang": lang, "doc": doc, "en_doc": en_doc, "improve_doc": imp_doc}
+            plans.append({"request_id": rid, "anchor_id": aid, "lang": lang, "doc_id": did})
+    print(f"[llm] BETTER requests: {len(requests)} non-English docs (English anchor is never improved); "
+          f"backend={backend.name} model={backend.model} concurrency={concurrency}", flush=True)
+    results = _run_json_requests(backend, requests, concurrency)
+    done = 0
+    for plan in plans:
+        rid = plan["request_id"]
+        meta = meta_by_rid[rid]
+        a, lang, doc, en_doc = meta["anchor"], meta["lang"], meta["doc"], meta["en_doc"]
+        did = doc["doc_id"]
+        res = results.get(rid)
+        if isinstance(res, LLMValidationError):
+            _log_rejected_error(calls, failures, backend=backend, kind="improve", request_id=rid,
+                                doc_id=did, op=None, exc=res)
+            failures[-1]["lang"] = lang
+            print(f"[llm] rejected {did} ({lang}): validation error", flush=True)
+            continue
+        if res is None:
+            raise LLMError(f"no response produced for improve request {rid!r}")
+        resp = res
+        ok, problems, info = validate_improve_payload(resp.parsed, doc["text"], did)
+        if not ok:
+            _log_call(calls, request_id=rid, kind="improve", doc_id=did, op=None, status="rejected", resp=resp, problems=problems)
+            failures.append({"request_id": rid, "kind": "improve", "doc_id": did, "lang": lang, "status": "rejected",
+                             "problems": problems})
+            print(f"[llm] rejected {did} ({lang}): {problems[:1]}", flush=True)
+            continue
+        payload = {"doc_id": did, "improved_text": info["improved_text"], "edits": info["edits"]}
+        row = build_improved_row(f"{ANCHOR_LANG}2{lang}", meta["improve_doc"], payload, info, provenance={
+            "provider": resp.provider, "model": resp.model, "request_id": resp.request_id, "cached": resp.cached,
+        })
+        row["record_id"] = f"{a['anchor_id']}:{lang}:better"
+        row.update(_article_fields(a, lang))
+        row.update({
+            "candidate_kind": "better", "base_tier": "better", "perturbation": None, "role": "better",
+            "base_text": doc["text"], "default_text": doc["text"],
+            "source_lang": ANCHOR_LANG, "target_lang": lang, "lang_pair": f"{ANCHOR_LANG}2{lang}",
+            "source_title": en_doc["title"], "target_title": doc["title"],
+            "source_url": en_doc["url"], "target_url": doc["url"],
+            "improve_source": {
+                "lang": ANCHOR_LANG, "title": en_doc["title"], "url": en_doc["url"],
+                "revision_id": en_doc["revision_id"], "timestamp": en_doc["timestamp"],
+            },
+        })
+        row["provenance"].update({
+            "prompt_version": IMPROVE_PROMPT_VERSION, "improve_against": ANCHOR_LANG,
+            "note": "Minimal-edit improvement of the human Wikipedia translation generated against the English anchor "
+                    "article (improve-v2 edit-only contract). Claimed, not yet verified by an independent judge or human audit.",
+        })
+        row["annotations"] = {
+            "label_status": "agent_claimed_improvement", "errors": [], "scores": None,
+            "note": "BETTER tier: claimed minimal-edit improvement over the human Wikipedia translation; edits carry "
+                    "rationales, pending independent MQM audit (Phase 2).",
+        }
+        row["schema_version"] = SCHEMA_VERSION
+        _log_call(calls, request_id=rid, kind="improve", doc_id=did, op=None, status="accepted", resp=resp)
+        rows.append(row)
+        done += 1
+        print(f"[llm] accepted BETTER {done} ({did}, cached={resp.cached}, edits={info['n_edits']})", flush=True)
+    print(f"[llm] BETTER accepted {len(rows)}/{len(requests)} non-English docs", flush=True)
+    return rows
+
+
+# ------------------------------------------------------------------------------------------------
+# Deterministic negatives
+# ------------------------------------------------------------------------------------------------
+
+
+def _triplet_error_sentence_ok(base_text: str, op: str, err: dict[str, Any]) -> bool:
+    """Like anchored._error_sentence_ok: reject perturbations that land on citations/templates/non-prose."""
+    if op == "sentence_delete":
+        return _is_prose_like(str(err.get("removed_text") or ""))
+    if op == "sentence_duplicate":
+        return _is_prose_like(str(err.get("span_text") or ""))
+    if op == "sentence_truncate":
+        return _is_prose_like(str(err.get("original_span_text") or ""))
+    if op == "unrelated_insert":
+        return _is_prose_like(str(err.get("span_text") or ""))
+    pos = int(err.get("span_start") or 0)
+    for s in split_sentences(base_text):
+        if s.start <= pos <= s.end:
+            return _is_prose_like(s.text)
+    return True
+
+
+def _apply_triplet_prose_op(base_text: str, op: str, seed_key: str, ctx: dict[str, Any], *,
+                            attempts: int = 12) -> tuple[dict[str, Any] | None, str]:
+    """Apply one deterministic op with derived-seed retries when it lands on a non-prose sentence."""
+    for attempt in range(attempts):
+        rng = random.Random(seed_key if attempt == 0 else f"{seed_key}:retry{attempt}")
+        res = apply_perturbation(base_text, op, rng, dict(ctx))
+        if res is None:
+            return None, "skipped_unavailable"
+        if _triplet_error_sentence_ok(base_text, op, res["error"]):
+            return res, "applied"
+    return None, "skipped_non_prose"
+
+
+def _triplet_pools(anchors: list[dict[str, Any]], langs: list[str], seed: int) -> dict[str, dict[str, dict[str, list[str]]]]:
+    """Per-language, per-document cross-document sentence/entity pools (CJK-aware variant of build_pools)."""
+    pools_by_lang: dict[str, dict[str, dict[str, list[str]]]] = {}
+    for lang in langs:
+        docs_l = [{"doc_id": a["docs"][lang]["doc_id"], "target_text": a["docs"][lang]["text"]} for a in anchors]
+        rng = random.Random(seed)
+        sents_by_doc: dict[str, list[str]] = {}
+        ents_by_doc: dict[str, list[str]] = {}
+        for d in docs_l:
+            text = d["target_text"]
+            sents: list[str] = []
+            for s in split_sentences(text):
+                if "\n" in s.text or is_junk_sentence(s.text):
+                    continue
+                if 8 <= word_count(s.text) <= 30 and s.text.rstrip()[-1:] in ".!?…。！？" and sentence_start_ok(s.text[0]):
+                    sents.append(s.text)
+            sents_by_doc[d["doc_id"]] = sents
+            ents_by_doc[d["doc_id"]] = extract_entities(text)
+        pools: dict[str, dict[str, list[str]]] = {}
+        for d in docs_l:
+            did = d["doc_id"]
+            sents = []
+            ents = []
+            for other in docs_l:
+                if other["doc_id"] == did:
+                    continue
+                sents.extend(sents_by_doc[other["doc_id"]])
+                ents.extend(ents_by_doc[other["doc_id"]])
+            rng.shuffle(sents)
+            rng.shuffle(ents)
+            pools[did] = {"sentence_pool": sents[:3000], "entity_pool": list(dict.fromkeys(ents))[:3000]}
+        pools_by_lang[lang] = pools
+    return pools_by_lang
+
+
+def build_negative_rows(
+    anchors: list[dict[str, Any]],
+    base_rows: list[dict[str, Any]],
+    langs: list[str],
+    cfg: dict[str, Any],
+    seed: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Deterministic negative pool for every base row (human for all langs; better for non-en)."""
+    neg_ops = list(cfg["triplets"]["negative_ops"])
+    pools_by_lang = _triplet_pools(anchors, langs, seed)
+    en_text_by_anchor = {a["anchor_id"]: a["docs"][ANCHOR_LANG]["text"] for a in anchors}
+    by_lang: dict[str, dict[str, dict[str, dict[str, int]]]] = {lg: {} for lg in langs}
+    pool_sizes: dict[str, dict[str, list[int]]] = {lg: {} for lg in langs}
+    skipped: list[dict[str, Any]] = []
+    neg_rows: list[dict[str, Any]] = []
+
+    for base in base_rows:
+        lang, aid, tier, doc_id = base["lang"], base["anchor_id"], base["base_tier"], base["doc_id"]
+        base_text = base["candidate_text"]
+        pool = pools_by_lang[lang][doc_id]
+        ctx = {"source_text": en_text_by_anchor[aid], "sentence_pool": pool["sentence_pool"], "entity_pool": pool["entity_pool"]}
+        op_stats = by_lang[lang].setdefault(tier, {op: {"applied": 0, "skipped_unavailable": 0, "skipped_non_prose": 0, "skipped_duplicate": 0} for op in neg_ops})
+        seen_texts = {base_text}
+        n_valid = 0
+        for op in neg_ops:
+            rid = f"{aid}:{lang}:{tier}:neg_{op}"
+            seed_key = f"{seed}:{aid}:{lang}:{tier}:neg:{op}"
+            res, why = _apply_triplet_prose_op(base_text, op, seed_key, ctx)
+            if res is None:
+                op_stats[op][why] = op_stats[op].get(why, 0) + 1
+                if len(skipped) < 300:
+                    skipped.append({"record_id": rid, "lang": lang, "base_tier": tier, "op": op, "reason": why})
+                continue
+            new_text, err = res["text"], res["error"]
+            s, e = err["span_start"], err["span_end"]
+            if not (0 <= s <= e <= len(new_text)) or new_text[s:e] != (err["span_text"] or ""):
+                op_stats[op]["skipped_non_prose"] += 1
+                if len(skipped) < 300:
+                    skipped.append({"record_id": rid, "lang": lang, "base_tier": tier, "op": op, "reason": "span_check_failed"})
+                continue
+            if new_text in seen_texts:
+                op_stats[op]["skipped_duplicate"] += 1
+                if len(skipped) < 300:
+                    skipped.append({"record_id": rid, "lang": lang, "base_tier": tier, "op": op, "reason": "skipped_duplicate"})
+                continue
+            seen_texts.add(new_text)
+            n_valid += 1
+            op_stats[op]["applied"] += 1
+            wc = max(1, word_count(new_text))
+            spec = PERTURBATIONS[op]
+            row = {
+                **_article_fields({"anchor_id": aid, "topic": base["topic"], "docs": {lang: {
+                    "doc_id": doc_id, "title": base["title"], "url": base["url"],
+                    "revision_id": base["revision_id"], "timestamp": base["timestamp"],
+                }}}, lang),
+                "record_id": rid,
+                "candidate_kind": "perturbed", "role": "perturbed", "base_tier": tier, "perturbation": op,
+                "candidate_text": new_text, "base_text": base_text, "base_record_id": base["record_id"],
+                "annotations": {
+                    "label_status": "gold_by_construction", "errors": [err], "scores": score_errors([err], wc),
+                    "note": f"Deterministic {op} perturbation of {base['record_id']} ({spec['mqm']}, {spec['severity']}); gold by construction.",
+                },
+                "provenance": {
+                    "generator": "deterministic", "op": op, "seed_key": seed_key, "base_tier": tier,
+                    "base_record_id": base["record_id"], "research": spec["research"], "note": spec["description"],
+                },
+                "schema_version": SCHEMA_VERSION,
+            }
+            neg_rows.append(row)
+        pool_sizes[lang].setdefault(tier, []).append(n_valid)
+
+    pool_summary: dict[str, dict[str, dict[str, int]]] = {}
+    for lg, tiers in pool_sizes.items():
+        pool_summary[lg] = {}
+        for tier, sizes in tiers.items():
+            ss = sorted(sizes)
+            pool_summary[lg][tier] = {"base_rows": len(ss), "min": ss[0], "median": ss[len(ss) // 2], "max": ss[-1], "total": sum(ss)}
+    negatives_info = {
+        "ops_config": neg_ops,
+        "by_lang": by_lang,
+        "pool_sizes": pool_summary,
+        "skipped_examples": skipped,
+        "note": "Deterministic perturbations with gold-by-construction MQM errors; ops that cannot apply to a language/document (e.g. case_error/ne_swap/word_swap on CJK, sentence_truncate) are recorded as skipped and the remaining ops still fill the negative pool.",
+    }
+    return neg_rows, negatives_info
+
+
+# ------------------------------------------------------------------------------------------------
+# Pair sampling + triplets
+# ------------------------------------------------------------------------------------------------
+
+
+def all_ordered_pairs(langs: list[str]) -> list[tuple[str, str]]:
+    return [(s, t) for s in langs for t in langs if s != t]
+
+
+def sample_pairs(anchors: list[dict[str, Any]], langs: list[str], pairs_per_anchor: int, seed: int) -> list[dict[str, str]]:
+    """Deterministic, balanced ordered-pair sampling (s != t) across anchors.
+
+    Greedy: within an anchor prefer sources/targets not yet used in that anchor; globally prefer the
+    pair that keeps per-language source and target usage counts balanced; ties are broken by a seeded
+    shuffled pair priority and then by language order.
+    """
+    pairs = all_ordered_pairs(langs)
+    rng = random.Random(f"{seed}:triplet_pair_sampling")
+    shuffled = list(pairs)
+    rng.shuffle(shuffled)
+    priority = {p: i for i, p in enumerate(shuffled)}
+    remaining = set(pairs)
+    src_counts: Counter = Counter()
+    tgt_counts: Counter = Counter()
+    pair_used: Counter = Counter()
+    out: list[dict[str, str]] = []
+    for a in anchors:
+        aid = a["anchor_id"]
+        a_src: set[str] = set()
+        a_tgt: set[str] = set()
+        chosen: list[tuple[str, str]] = []
+        for _ in range(int(pairs_per_anchor)):
+            pool = [p for p in pairs if p in remaining]
+            if not pool:
+                pool = pairs
+            best = min(pool, key=lambda p: (
+                0 if p[0] not in a_src else 1,
+                0 if p[1] not in a_tgt else 1,
+                src_counts[p[0]] + tgt_counts[p[1]],
+                max(src_counts[p[0]], tgt_counts[p[1]]),
+                abs(src_counts[p[0]] - tgt_counts[p[1]]),
+                pair_used[p],
+                priority[p],
+            ))
+            remaining.discard(best)
+            chosen.append(best)
+            a_src.add(best[0])
+            a_tgt.add(best[1])
+            src_counts[best[0]] += 1
+            tgt_counts[best[1]] += 1
+            pair_used[best] += 1
+        for s, t in chosen:
+            out.append({"anchor_id": aid, "source_lang": s, "target_lang": t})
+    return out
+
+
+def triplet_id_for(anchor_id: str, source_lang: str, target_lang: str, source_role: str, positive_tier: str,
+                   negative_op: str) -> str:
+    """Deterministic triplet id from anchor, s, t, source_role, positive_tier and the negative row (op)."""
+    return f"{anchor_id}:{source_lang}>{target_lang}:{source_role}>{positive_tier}:neg_{negative_op}"
+
+
+def build_triplets(
+    anchors: list[dict[str, Any]],
+    langs: list[str],
+    sampled_pairs: list[dict[str, str]],
+    human_by_id: dict[str, dict[str, Any]],
+    better_by_id: dict[str, dict[str, Any]],
+    neg_rows: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    seed: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Emit triplets for the sampled pairs and return (triplets, pairs_meta, skipped_combos)."""
+    trip_cfg = cfg["triplets"]
+    negpp = int(trip_cfg["negatives_per_positive"])
+    anchor_by_id = {a["anchor_id"]: a for a in anchors}
+    doc_index = {(a["anchor_id"], lg): a["docs"][lg] for a in anchors for lg in langs}
+    neg_by_key: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for r in neg_rows:
+        neg_by_key.setdefault((r["anchor_id"], r["lang"], r["base_tier"]), []).append(r)
+    triplets: list[dict[str, Any]] = []
+    pairs_meta: list[dict[str, Any]] = []
+    skipped_combos: list[dict[str, Any]] = []
+    for sp in sampled_pairs:
+        aid, s, t = sp["anchor_id"], sp["source_lang"], sp["target_lang"]
+        if s == t:
+            raise ValueError(f"invalid sampled pair with s == t: {s!r}")
+        a = anchor_by_id[aid]
+        if s == ANCHOR_LANG:
+            src_roles = ["anchor"]
+            role_to_row = {"anchor": human_by_id[f"{aid}:{ANCHOR_LANG}:human"]}
+        else:
+            src_roles = [r for r in trip_cfg["source_roles"] if r == "human" or f"{aid}:{s}:better" in better_by_id]
+            role_to_row = {
+                r: (human_by_id[f"{aid}:{s}:human"] if r == "human" else better_by_id[f"{aid}:{s}:better"])
+                for r in src_roles
+            }
+        if t == ANCHOR_LANG:
+            pos_tiers = ["human"]
+        else:
+            pos_tiers = [tier for tier in trip_cfg["positive_tiers"] if tier == "human" or f"{aid}:{t}:better" in better_by_id]
+        pos_row_for = {
+            tier: (human_by_id[f"{aid}:{t}:human"] if tier == "human" else better_by_id[f"{aid}:{t}:better"])
+            for tier in pos_tiers
+        }
+        combos_meta: list[dict[str, Any]] = []
+        pair_n = 0
+        for role in src_roles:
+            src_row = role_to_row[role]
+            for tier in pos_tiers:
+                pos_row = pos_row_for[tier]
+                combo_key = {"anchor_id": aid, "source_lang": s, "target_lang": t, "source_role": role, "positive_tier": tier}
+                pool = sorted(neg_by_key.get((aid, t, tier), []), key=lambda r: r["record_id"])
+                if len(pool) < negpp:
+                    skipped_combos.append({**combo_key, "reason": "insufficient_negative_pool", "available": len(pool), "required": negpp})
+                    combos_meta.append({**combo_key, "source_record_id": src_row["record_id"], "positive_record_id": pos_row["record_id"],
+                                        "negative_record_ids": [], "n_triplets": 0, "skipped": True})
+                    continue
+                rng = random.Random(f"{seed}:triplet:{aid}:{s}:{t}:{role}:{tier}")
+                shuffled = list(pool)
+                rng.shuffle(shuffled)
+                chosen = shuffled[:negpp]
+                for neg in chosen:
+                    sdoc = doc_index[(aid, s)]
+                    tdoc = doc_index[(aid, t)]
+                    neg_scores = neg["annotations"]["scores"]
+                    triplets.append({
+                        "triplet_id": triplet_id_for(aid, s, t, role, tier, neg["perturbation"]),
+                        "anchor_id": aid, "topic": a["topic"],
+                        "source_lang": s, "target_lang": t,
+                        "source_role": role, "positive_tier": tier,
+                        "source_record_id": src_row["record_id"],
+                        "positive_record_id": pos_row["record_id"],
+                        "negative_record_id": neg["record_id"],
+                        "negative_op": neg["perturbation"],
+                        "source_text": src_row["candidate_text"],
+                        "positive_text": pos_row["candidate_text"],
+                        "negative_text": neg["candidate_text"],
+                        "gold_negative": {
+                            "penalty_total": neg_scores["penalty_total"],
+                            "error_count": neg_scores["error_count"],
+                            "errors": neg["annotations"]["errors"],
+                            "scores": neg_scores,
+                        },
+                        "source_doc_id": sdoc["doc_id"], "target_doc_id": tdoc["doc_id"],
+                        "source_title": sdoc["title"], "target_title": tdoc["title"],
+                        "source_url": sdoc["url"], "target_url": tdoc["url"],
+                        "source_revision_id": sdoc["revision_id"], "target_revision_id": tdoc["revision_id"],
+                        "schema_version": SCHEMA_VERSION,
+                    })
+                    pair_n += 1
+                combos_meta.append({**combo_key, "source_record_id": src_row["record_id"], "positive_record_id": pos_row["record_id"],
+                                    "negative_record_ids": [r["record_id"] for r in chosen], "n_triplets": len(chosen)})
+        pairs_meta.append({**sp, "source_roles": src_roles, "positive_tiers": pos_tiers, "combos": combos_meta, "n_triplets": pair_n})
+    return triplets, pairs_meta, skipped_combos
+
+
+def build_sampling_manifest(
+    anchors: list[dict[str, Any]],
+    langs: list[str],
+    pairs_meta: list[dict[str, Any]],
+    skipped_combos: list[dict[str, Any]],
+    triplets: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    seed: int,
+) -> dict[str, Any]:
+    tcfg = cfg["triplets"]
+    total_possible = len(langs) * (len(langs) - 1)
+    src_counts = Counter(p["source_lang"] for p in pairs_meta)
+    tgt_counts = Counter(p["target_lang"] for p in pairs_meta)
+    return {
+        "seed": seed,
+        "rule": "For each anchor, ordered pairs (s,t), s!=t, are sampled greedily: prefer source/target not yet used in "
+                "that anchor, then globally balanced source/target counts, with a seeded shuffled tie-break "
+                "(random.Random(f'{seed}:triplet_pair_sampling')). Per pair: source roles = ['anchor'] if s=='en' else "
+                "configured source_roles filtered by availability; positive tiers = ['human'] if t=='en' else configured "
+                "positive_tiers filtered by availability; negatives = negatives_per_positive rows of the target base tier "
+                "(= positive tier) chosen by random.Random(f'{seed}:triplet:{anchor}:{s}:{t}:{role}:{tier}').",
+        "total_possible_pairs": total_possible,
+        "pairs_per_anchor": int(tcfg["pairs_per_anchor"]),
+        "negatives_per_positive": int(tcfg["negatives_per_positive"]),
+        "source_roles_config": list(tcfg["source_roles"]),
+        "positive_tiers_config": list(tcfg["positive_tiers"]),
+        "negative_ops_config": list(tcfg["negative_ops"]),
+        "pairs": pairs_meta,
+        "n_pairs_sampled": len(pairs_meta),
+        "source_pair_counts": {lg: int(src_counts.get(lg, 0)) for lg in langs},
+        "target_pair_counts": {lg: int(tgt_counts.get(lg, 0)) for lg in langs},
+        "skipped_combos": skipped_combos,
+        "counts": {
+            "n_triplets": len(triplets),
+            "by_source_role": dict(Counter(t["source_role"] for t in triplets)),
+            "by_positive_tier": dict(Counter(t["positive_tier"] for t in triplets)),
+            "by_negative_op": dict(Counter(t["negative_op"] for t in triplets)),
+            "by_source_lang": dict(Counter(t["source_lang"] for t in triplets)),
+            "by_target_lang": dict(Counter(t["target_lang"] for t in triplets)),
+            "by_pair": {f"{s}->{t}": n for (s, t), n in sorted(Counter((x["source_lang"], x["target_lang"]) for x in triplets).items())},
+            "by_anchor": dict(Counter(t["anchor_id"] for t in triplets)),
+            "by_direction": dict(Counter(
+                "en->non_en" if x["source_lang"] == ANCHOR_LANG else ("non_en->en" if x["target_lang"] == ANCHOR_LANG else "non_en->non_en")
+                for x in triplets
+            )),
+            "by_role_tier": {f"{r}|{tier}": n for (r, tier), n in sorted(Counter((x["source_role"], x["positive_tier"]) for x in triplets).items())},
+        },
+    }
+
+
+def order_triplets_for_output(
+    triplets: list[dict[str, Any]],
+    pairs_meta: list[dict[str, Any]],
+    cfg: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Deterministic output order: anchor/pair sampling order, then role/tier config order, then neg order."""
+    pair_order = {(p["anchor_id"], p["source_lang"], p["target_lang"]): i for i, p in enumerate(pairs_meta)}
+    role_order = {"anchor": 0, **{r: i + 1 for i, r in enumerate(cfg["triplets"]["source_roles"])}}
+    tier_order = {tier: i for i, tier in enumerate(cfg["triplets"]["positive_tiers"])}
+    op_order = {op: i for i, op in enumerate(cfg["triplets"]["negative_ops"])}
+    neg_rank: dict[str, int] = {}
+    for p in pairs_meta:
+        for c in p["combos"]:
+            for i, nid in enumerate(c["negative_record_ids"]):
+                neg_rank[nid] = i
+    return sorted(triplets, key=lambda x: (
+        pair_order.get((x["anchor_id"], x["source_lang"], x["target_lang"]), 9999),
+        role_order.get(x["source_role"], 99),
+        tier_order.get(x["positive_tier"], 99),
+        neg_rank.get(x["negative_record_id"], 99),
+        op_order.get(x["negative_op"], 99),
+        x["triplet_id"],
+    ))
+
+
+# ------------------------------------------------------------------------------------------------
+# Build orchestration
+# ------------------------------------------------------------------------------------------------
+
+
+def _make_backend_from_config(cfg: dict[str, Any], data_dir: Path, repo_root: Path, overrides: dict[str, Any] | None = None):
+    llm_cfg = cfg["llm"]
+    ov = overrides or {}
+    backend_kind = str(ov.get("backend") or llm_cfg.get("backend") or "openai")
+    if backend_kind in ("openai-batch", "batch"):
+        raise ValueError("Batch API is not supported by the triplets pipeline (use sync 'openai' or 'replay')")
+    ns = argparse.Namespace(
+        backend=backend_kind,
+        model=ov.get("model") or llm_cfg.get("model") or "gpt-6-luna",
+        reasoning_effort=ov.get("reasoning_effort") or llm_cfg.get("reasoning_effort") or "low",
+        replay_file=ov.get("replay_file") or llm_cfg.get("replay_file"),
+        replay_provider=ov.get("replay_provider") or llm_cfg.get("replay_provider") or "replay",
+        replay_model=ov.get("replay_model") or llm_cfg.get("replay_model") or "replay",
+        perturb_max_output_tokens=1024,
+        max_semantic_retries=(int(ov["max_semantic_retries"]) if ov.get("max_semantic_retries") is not None
+                              else int(llm_cfg.get("max_semantic_retries", 2))),
+        batch_poll_interval=10.0,
+        batch_timeout=86400.0,
+        batch_resume=None,
+    )
+    return make_backend(ns, data_dir / "cache" / "llm", repo_root)
+
+
+def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any] | None = None) -> Path:
+    t_start = time.time()
+    overrides = overrides or {}
+    repo_root = REPO_ROOT
+    load_env(repo_root)
+    cfg = load_triplets_config(config_path)
+    if overrides.get("seed") is not None:
+        cfg["seed"] = int(overrides["seed"])
+    if overrides.get("titles"):
+        cfg["acquisition"]["titles"] = [t.strip() for t in str(overrides["titles"]).split(",") if t.strip()]
+        # an explicit --titles override disables automatic fallback substitution
+        cfg["acquisition"]["fallback_titles"] = []
+    if overrides.get("fetch_missing"):
+        cfg["acquisition"]["fetch_missing"] = True
+    if overrides.get("no_llm"):
+        cfg["llm"]["no_llm"] = True
+    data_dir = Path(overrides.get("data_dir") or (REPO_ROOT / "data"))
+    seed = int(cfg["seed"])
+    langs = list(cfg["languages"])
+    name = cfg["name"]
+    out_dir = (Path(overrides["out_dir"]) if overrides.get("out_dir") else
+               (Path(cfg["output"]["out_dir"]) if (cfg.get("output") or {}).get("out_dir") else
+                data_dir / "datasets" / name))
+    no_llm = bool(overrides.get("no_llm")) or bool(cfg["llm"].get("no_llm"))
+    concurrency = int(overrides.get("concurrency") or cfg["llm"].get("concurrency") or 4)
+    if overrides.get("backend") in ("openai-batch", "batch"):
+        raise ValueError("Batch API is not supported by the triplets pipeline (use sync 'openai' or 'replay')")
+
+    print(f"[triplets] {name}: languages={langs} seed={seed} config={config_path}", flush=True)
+    # -- 1. acquisition ------------------------------------------------------------------------
+    acq_res = wikipages.acquire_wikipedia_pages(cfg, data_dir, refresh=bool(overrides.get("refresh_pages")), quiet=False)
+    anchors = acq_res["anchors"]
+    print(f"[acquisition] selected {len(anchors)} anchors: " + ", ".join(f"{a['anchor_id']} ({a['topic']})" for a in anchors), flush=True)
+
+    # -- 2. reference candidates ---------------------------------------------------------------
+    human_rows = build_human_rows(anchors)
+    human_by_id = {r["record_id"]: r for r in human_rows}
+    calls: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    better_rows: list[dict[str, Any]] = []
+    backend: Any
+    if no_llm:
+        backend = _NoLLMBackend()
+        print("[llm] --no-llm set: skipping BETTER tier (no better rows; triplets use human positives/negatives only)", flush=True)
+    else:
+        backend = _make_backend_from_config(cfg, data_dir, repo_root, overrides)
+        print(f"[llm] backend={backend.name} model={backend.model}" + (f" source={getattr(backend, 'source', None)}" if backend.name == "replay" else ""), flush=True)
+        better_rows = run_triplet_improvements(
+            backend, anchors, cfg,
+            max_output_tokens=int(overrides.get("improve_max_output_tokens") or cfg["llm"].get("improve_max_output_tokens") or 8000),
+            calls=calls, failures=failures, concurrency=concurrency,
+        )
+    better_by_id = {r["record_id"]: r for r in better_rows}
+
+    # -- 3. deterministic negatives ------------------------------------------------------------
+    base_rows = [*human_rows, *better_rows]
+    neg_rows, negatives_info = build_negative_rows(anchors, base_rows, langs, cfg, seed)
+    pool_min = min((v["min"] for lg in negatives_info["pool_sizes"].values() for v in lg.values()), default=0)
+    print(f"[negatives] {len(neg_rows)} perturbed rows (base rows={len(base_rows)}; min pool per base={pool_min}; ops={len(cfg['triplets']['negative_ops'])})", flush=True)
+
+    # -- 4. sample pairs + triplets ------------------------------------------------------------
+    sampled_pairs = sample_pairs(anchors, langs, int(cfg["triplets"]["pairs_per_anchor"]), seed)
+    triplets, pairs_meta, skipped_combos = build_triplets(
+        anchors, langs, sampled_pairs, human_by_id, better_by_id, neg_rows, cfg, seed,
+    )
+    triplets = order_triplets_for_output(triplets, pairs_meta, cfg)
+    sampling_info = build_sampling_manifest(anchors, langs, pairs_meta, skipped_combos, triplets, cfg, seed)
+    print(f"[sampling] {len(sampled_pairs)} pairs sampled -> {len(triplets)} triplets (skipped combos={len(skipped_combos)})", flush=True)
+
+    # -- 5. order candidates -------------------------------------------------------------------
+    lang_order = {lg: i for i, lg in enumerate(langs)}
+    anchor_order = {a["anchor_id"]: i for i, a in enumerate(anchors)}
+    op_order = {op: i for i, op in enumerate(cfg["triplets"]["negative_ops"])}
+    tier_order = {"human": 0, "better": 1}
+
+    def cand_sort_key(r: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            anchor_order.get(r.get("anchor_id"), 9999),
+            lang_order.get(r.get("lang"), 99),
+            KIND_ORDER.get(r.get("candidate_kind"), 99),
+            tier_order.get(r.get("base_tier"), 9) if r.get("candidate_kind") == "perturbed" else 0,
+            op_order.get(r.get("perturbation"), 99),
+            str(r.get("record_id") or ""),
+        )
+
+    all_rows = sorted([*human_rows, *better_rows, *neg_rows], key=cand_sort_key)
+
+    # -- 6. write outputs (staged, atomic) -----------------------------------------------------
+    final_out_dir = out_dir
+    final_out_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{final_out_dir.name}.staging-", dir=str(final_out_dir.parent)))
+    try:
+        usage, manifest = _write_triplet_outputs(
+            stage, final_out_dir, cfg=cfg, cfg_path=str(config_path), anchors=anchors, acq_res=acq_res,
+            human_rows=human_rows, better_rows=better_rows, neg_rows=neg_rows, rows=all_rows,
+            triplets=triplets, sampling_info=sampling_info, negatives_info=negatives_info,
+            calls=calls, failures=failures, backend=backend, seed=seed, data_dir=data_dir, no_llm=no_llm,
+            overrides=overrides, concurrency=concurrency, t_start=t_start,
+        )
+        _finalize_staging(stage, final_out_dir)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+    print(f"[done] {final_out_dir} | anchors={len(anchors)} docs={len(anchors) * len(langs)} rows={len(all_rows)} "
+          f"triplets={len(triplets)} | backend={backend.name} | cost_usd={usage['summary']['cost_usd']} | elapsed={time.time() - t_start:.1f}s", flush=True)
+    return final_out_dir
+
+
+def _usage_summary(calls: list[dict[str, Any]], failures: list[dict[str, Any]]) -> dict[str, Any]:
+    by_kind_u: dict[str, dict[str, Any]] = {}
+
+    def _kd(kind: str) -> dict[str, Any]:
+        return by_kind_u.setdefault(kind, {"requests": 0, "accepted": 0, "skipped": 0, "rejected": 0, "input_tokens": 0,
+                                           "cached_input_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0,
+                                           "reasoning_tokens": 0, "total_tokens": 0, "cost_usd": 0.0})
+
+    unpriced_calls = 0
+    for c in calls:
+        kd = _kd(c.get("kind") or "?")
+        kd["requests"] += 1
+        st = c.get("status")
+        if st == "accepted":
+            kd["accepted"] += 1
+        elif st == "skipped":
+            kd["skipped"] += 1
+        elif st == "rejected":
+            kd["rejected"] += 1
+        u = c.get("usage") or {}
+        for key in ("input_tokens", "cached_input_tokens", "cache_write_tokens", "output_tokens", "reasoning_tokens", "total_tokens"):
+            kd[key] += int(u.get(key, 0) or 0)
+        if c.get("cost_usd") is None and any(int(u.get(k, 0) or 0) for k in ("input_tokens", "output_tokens", "total_tokens")):
+            unpriced_calls += 1
+        kd["cost_usd"] = round(kd["cost_usd"] + float(c.get("cost_usd") or 0.0), 8)
+    for f in failures:
+        if f.get("request_id") is None:
+            kd = _kd(f.get("kind") or "?")
+            kd["requests"] += 1
+            kd["skipped"] += 1
+    return {
+        "requests": sum(v["requests"] for v in by_kind_u.values()),
+        "accepted": sum(v["accepted"] for v in by_kind_u.values()),
+        "skipped": sum(v["skipped"] for v in by_kind_u.values()),
+        "rejected": sum(v["rejected"] for v in by_kind_u.values()),
+        "cached_hits": sum(1 for c in calls if c.get("cached")),
+        "input_tokens": sum(int((c.get("usage") or {}).get("input_tokens", 0) or 0) for c in calls),
+        "cached_input_tokens": sum(int((c.get("usage") or {}).get("cached_input_tokens", 0) or 0) for c in calls),
+        "cache_write_tokens": sum(int((c.get("usage") or {}).get("cache_write_tokens", 0) or 0) for c in calls),
+        "output_tokens": sum(int((c.get("usage") or {}).get("output_tokens", 0) or 0) for c in calls),
+        "reasoning_tokens": sum(int((c.get("usage") or {}).get("reasoning_tokens", 0) or 0) for c in calls),
+        "total_tokens": sum(int((c.get("usage") or {}).get("total_tokens", 0) or 0) for c in calls),
+        "cost_usd": round(sum(float(c.get("cost_usd") or 0.0) for c in calls), 8),
+        "cost_complete": unpriced_calls == 0,
+        "unpriced_calls": unpriced_calls,
+        "batch_requests": sum(1 for c in calls if c.get("batch")),
+        "by_kind": by_kind_u,
+    }
+
+
+def _anchor_public(a: dict[str, Any]) -> dict[str, Any]:
+    docs_public = {}
+    for lang in a["languages"]:
+        d = a["docs"][lang]
+        docs_public[lang] = {
+            "doc_id": d["doc_id"], "title": d["title"], "url": d["url"],
+            "revision_id": d["revision_id"], "timestamp": d["timestamp"],
+            "word_count": d["stats"]["words"], "chars": d["stats"]["chars"],
+            "is_anchor_lang": d["is_anchor_lang"],
+        }
+    return {
+        "anchor_id": a["anchor_id"], "anchor_lang": ANCHOR_LANG, "source_title": a["source_title"],
+        "topic": a["topic"], "languages": list(a["languages"]),
+        "missing_languages": list(a.get("missing_languages") or []), "docs": docs_public,
+    }
+
+
+def _document_public(a: dict[str, Any], lang: str) -> dict[str, Any]:
+    d = a["docs"][lang]
+    return {
+        "doc_id": d["doc_id"], "anchor_id": a["anchor_id"], "lang": lang, "source_title": a["source_title"],
+        "topic": a["topic"], "title": d["title"], "url": d["url"], "revision_id": d["revision_id"],
+        "timestamp": d["timestamp"], "retrieved_at": d.get("retrieved_at"), "pageid": d.get("pageid"),
+        "text": d["text"], "stats": dict(d["stats"]), "is_anchor_lang": bool(d["is_anchor_lang"]),
+        "schema_version": SCHEMA_VERSION,
+    }
+
+
+def _triplets_reproduce_args(cfg: dict[str, Any], cfg_path: str, overrides: dict[str, Any], *, backend_kind: str,
+                             replay: bool) -> str:
+    parts = [f'--config "{cfg_path}"']
+    if overrides.get("out_dir"):
+        parts.append(f'--out-dir "{overrides["out_dir"]}"')
+    if overrides.get("data_dir"):
+        parts.append(f'--data-dir "{overrides["data_dir"]}"')
+    if overrides.get("no_llm"):
+        parts.append("--no-llm")
+    if overrides.get("seed") is not None and int(overrides["seed"]) != int(cfg.get("seed", 13)):
+        parts.append(f"--seed {overrides['seed']}")
+    if overrides.get("titles"):
+        parts.append(f'--titles "{overrides["titles"]}"')
+    if overrides.get("fetch_missing"):
+        parts.append("--fetch-missing")
+    if overrides.get("refresh_pages"):
+        parts.append("--refresh-pages")
+    if replay:
+        rf = overrides.get("replay_file") or cfg["llm"].get("replay_file")
+        if rf:
+            parts.append(f'--backend replay --replay-file "{rf}" --replay-provider {overrides.get("replay_provider") or cfg["llm"].get("replay_provider") or "replay"} '
+                         f'--replay-model {overrides.get("replay_model") or cfg["llm"].get("replay_model") or "replay"}')
+        else:
+            parts.append("--backend replay --replay-file <fixture.jsonl>")
+    else:
+        b = backend_kind or "openai"
+        model = overrides.get("model") or cfg["llm"].get("model") or "gpt-6-luna"
+        effort = overrides.get("reasoning_effort") or cfg["llm"].get("reasoning_effort") or "low"
+        parts.append(f"--backend {b} --model {model} --reasoning-effort {effort}")
+    return " ".join(parts)
+
+
+def _write_triplet_outputs(
+    out_dir: Path, final_out_dir: Path, *, cfg: dict[str, Any], cfg_path: str,
+    anchors: list[dict[str, Any]], acq_res: dict[str, Any],
+    human_rows: list[dict[str, Any]], better_rows: list[dict[str, Any]], neg_rows: list[dict[str, Any]],
+    rows: list[dict[str, Any]], triplets: list[dict[str, Any]], sampling_info: dict[str, Any],
+    negatives_info: dict[str, Any], calls: list[dict[str, Any]], failures: list[dict[str, Any]],
+    backend: Any, seed: int, data_dir: Path, no_llm: bool, overrides: dict[str, Any], concurrency: int,
+    t_start: float,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    langs = list(cfg["languages"])
+    docs_out = [_document_public(a, lg) for a in anchors for lg in langs]
+    anchors_public = [_anchor_public(a) for a in anchors]
+
+    def _write_jsonl(fname: str, items: list[dict[str, Any]]) -> None:
+        with (out_dir / fname).open("w", encoding="utf-8") as fh:
+            for item in items:
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+    _write_jsonl("documents.jsonl", docs_out)
+    _write_jsonl("anchors.jsonl", anchors_public)
+    _write_jsonl("candidates.jsonl", rows)
+    _write_jsonl("triplets.jsonl", triplets)
+
+    summary_usage = _usage_summary(calls, failures)
+    usage = {"summary": summary_usage, "calls": calls, "failures": failures}
+    (out_dir / "usage.json").write_text(json.dumps(usage, ensure_ascii=False, indent=1), encoding="utf-8")
+    _write_jsonl("failures.jsonl", failures)
+
+    # manifest blocks
+    pages_block = []
+    for a in anchors:
+        lang_info = {}
+        for lg in langs:
+            d = a["docs"][lg]
+            lang_info[lg] = {
+                "doc_id": d["doc_id"], "title": d["title"], "url": d["url"], "revision_id": d["revision_id"],
+                "timestamp": d["timestamp"], "retrieved_at": d.get("retrieved_at"), "pageid": d.get("pageid"),
+                "words": d["stats"]["words"], "chars": d["stats"]["chars"],
+            }
+        pages_block.append({"anchor_id": a["anchor_id"], "source_title": a["source_title"], "topic": a["topic"], "languages": lang_info})
+    retrieved = sorted({d["retrieved_at"] for a in anchors for d in a["docs"].values() if d.get("retrieved_at")})
+    revision_timestamps = sorted({str(d["timestamp"]) for a in anchors for d in a["docs"].values() if d.get("timestamp")})
+    fetched_at = acq_res.get("fetched_at") or utc_now_iso()
+    acquisition_block = {
+        "source": "wikipedia_pages",
+        "requested_titles": acq_res.get("requested_titles") or [],
+        "selected_titles": acq_res.get("selected_titles") or [a["source_title"] for a in anchors],
+        "titles": [a["source_title"] for a in anchors],
+        "topics": acq_res.get("topics") or {},
+        "fallback_titles": list(cfg["acquisition"].get("fallback_titles") or []),
+        "substitutions": acq_res.get("substitutions") or [],
+        "rejected": acq_res.get("rejected") or [],
+        "pages": pages_block,
+        "revisions": {a["anchor_id"]: {lg: a["docs"][lg]["revision_id"] for lg in langs} for a in anchors},
+        "revision_timestamps": {"min": revision_timestamps[0] if revision_timestamps else None,
+                                "max": revision_timestamps[-1] if revision_timestamps else None},
+        "retrieved_at": {"min": retrieved[0] if retrieved else None, "max": retrieved[-1] if retrieved else None},
+        "fetched_at": fetched_at,
+        "snapshot": fetched_at[:10],
+        "raw_cache_dir": acq_res.get("raw_dir"),
+        "fetch_stats": acq_res.get("stats") or {},
+        "min_words": cfg["acquisition"]["min_words"],
+        "max_words": cfg["acquisition"]["max_words"],
+        "min_interval_sec": cfg["acquisition"]["min_interval_sec"],
+        "human_translation_source": "Current Wikipedia article revisions fetched via the MediaWiki API "
+                                    "(prop=langlinks on en.wikipedia.org; prop=extracts|revisions&explaintext=1 on each "
+                                    "language wiki), plain-text extracts. These are human Wikipedia translations, NOT CX "
+                                    "raw-MT/post-edited pairs.",
+        "endpoint": wikipages.API_TEMPLATE,
+        "license": "CC BY-SA 4.0",
+    }
+
+    by_kind = dict(Counter(r.get("candidate_kind") for r in rows))
+    by_status = dict(Counter((r.get("annotations") or {}).get("label_status", "?") for r in rows))
+    by_lang = dict(Counter(r.get("lang") for r in rows))
+    by_anchor = dict(Counter(r.get("anchor_id") for r in rows))
+    by_base_tier = dict(Counter(r.get("base_tier") for r in rows if r.get("candidate_kind") == "perturbed"))
+    by_perturbation = dict(Counter(r.get("perturbation") for r in rows if r.get("candidate_kind") == "perturbed"))
+    trip_src = dict(Counter(t["source_lang"] for t in triplets))
+    trip_tgt = dict(Counter(t["target_lang"] for t in triplets))
+    trip_role = dict(Counter(t["source_role"] for t in triplets))
+    trip_tier = dict(Counter(t["positive_tier"] for t in triplets))
+    trip_op = dict(Counter(t["negative_op"] for t in triplets))
+    trip_pair = {f"{s}->{t}": n for (s, t), n in sorted(Counter((x["source_lang"], x["target_lang"]) for x in triplets).items())}
+    trip_dir = dict(Counter(
+        "en->non_en" if x["source_lang"] == ANCHOR_LANG else ("non_en->en" if x["target_lang"] == ANCHOR_LANG else "non_en->non_en")
+        for x in triplets
+    ))
+    expected_better = sum(1 for a in anchors for lg in langs if lg != ANCHOR_LANG)
+    better_accepted_by_lang = dict(Counter(r["lang"] for r in better_rows))
+    better_rejected = [f for f in failures if f.get("kind") == "improve" and f.get("status") == "rejected"]
+    better_rejected_by_lang = dict(Counter(f.get("lang") or str(f.get("doc_id") or "").rsplit(":", 1)[-1] for f in better_rejected))
+
+    backend_name = backend.name if backend is not None else "none"
+    provider_labels = sorted({str(c.get("provider") or "") for c in calls if c.get("provider")})
+    model_labels = sorted({str(c.get("model") or "") for c in calls if c.get("model")})
+    replay_source = getattr(backend, "source", None) if backend is not None and backend.name == "replay" else None
+    llm_cfg = cfg["llm"]
+    llm_block = {
+        "backend": backend_name, "model": backend.model if backend is not None else "none",
+        "provider": provider_labels[0] if len(provider_labels) == 1 else (provider_labels or None),
+        "models_in_rows": model_labels, "replay_source": replay_source, "price_table_date": PRICE_TABLE_DATE,
+        "requests": summary_usage["requests"], "accepted": summary_usage["accepted"], "skipped": summary_usage["skipped"],
+        "rejected": summary_usage["rejected"], "cached_hits": summary_usage["cached_hits"],
+        "input_tokens": summary_usage["input_tokens"], "cached_input_tokens": summary_usage["cached_input_tokens"],
+        "cache_write_tokens": summary_usage["cache_write_tokens"], "output_tokens": summary_usage["output_tokens"],
+        "reasoning_tokens": summary_usage["reasoning_tokens"], "total_tokens": summary_usage["total_tokens"],
+        "cost_usd": summary_usage["cost_usd"], "cost_complete": summary_usage["cost_complete"],
+        "unpriced_calls": summary_usage["unpriced_calls"], "batch": False, "batch_ids": [],
+        "batch_requests": summary_usage["batch_requests"],
+        "cost_basis": "standard sync Chat Completions (no Batch API; cache writes 1.25x input)",
+        "anchor_improvement_only": True, "no_better_for_anchor_lang": True,
+        "expected_better_docs": expected_better,
+    }
+    config_block = {
+        "backend": backend_name, "model": backend.model if backend is not None else "none",
+        "reasoning_effort": (overrides.get("reasoning_effort") or llm_cfg.get("reasoning_effort")) if backend_name == "openai" else None,
+        "no_llm": bool(no_llm), "concurrency": concurrency,
+        "source_roles": list(cfg["triplets"]["source_roles"]), "positive_tiers": list(cfg["triplets"]["positive_tiers"]),
+        "pairs_per_anchor": int(cfg["triplets"]["pairs_per_anchor"]),
+        "negatives_per_positive": int(cfg["triplets"]["negatives_per_positive"]),
+        "negative_ops": list(cfg["triplets"]["negative_ops"]),
+        "languages": langs, "anchor_lang": ANCHOR_LANG, "source_lang": ANCHOR_LANG,
+        "anchor_role": "anchor", "no_better_for_en": True,
+        "seed": seed, "data_dir": str(data_dir), "out_dir": str(final_out_dir),
+        "replay_file": str(overrides.get("replay_file") or llm_cfg.get("replay_file")) if (overrides.get("replay_file") or llm_cfg.get("replay_file")) else None,
+        "replay_provider": overrides.get("replay_provider") or llm_cfg.get("replay_provider"),
+        "replay_model": overrides.get("replay_model") or llm_cfg.get("replay_model"),
+        "improve_max_output_tokens": int(overrides.get("improve_max_output_tokens") or llm_cfg.get("improve_max_output_tokens") or 8000),
+        "max_semantic_retries": int(overrides["max_semantic_retries"]) if overrides.get("max_semantic_retries") is not None else int(llm_cfg.get("max_semantic_retries", 2)),
+        "batch": False,
+    }
+    manifest: dict[str, Any] = {
+        "name": cfg["name"], "dataset_type": "triplets",
+        "pipeline_version": __version__, "schema_version": SCHEMA_VERSION,
+        "created_utc": utc_now_iso(), "elapsed_sec": round(time.time() - t_start, 2),
+        "languages": langs, "anchor_lang": ANCHOR_LANG, "source_lang": ANCHOR_LANG,
+        "anchor_language_note": "English is never a BETTER candidate: English rows are the clean anchor reference "
+                                "(role='anchor'); BETTER improvements are generated against the English anchor for non-English "
+                                "languages only. Every language can be a triplet source or target (all-to-all ordered pairs, s!=t).",
+        "seed": seed, "config_path": cfg_path,
+        "config": config_block,
+        "acquisition": acquisition_block,
+        "anchors": anchors_public,
+        "docs": [
+            {"doc_id": d["doc_id"], "anchor_id": d["anchor_id"], "lang": d["lang"], "title": d["title"],
+             "url": d["url"], "revision_id": d["revision_id"], "timestamp": d["timestamp"],
+             "words": d["stats"]["words"], "chars": d["stats"]["chars"], "is_anchor_lang": d["is_anchor_lang"]}
+            for d in docs_out
+        ],
+        "sampling": sampling_info,
+        "negatives": negatives_info,
+        "better": {
+            "expected": expected_better, "accepted": len(better_rows), "rejected": len(better_rejected),
+            "accepted_by_lang": better_accepted_by_lang, "rejected_by_lang": better_rejected_by_lang,
+            "no_llm": bool(no_llm), "no_better_for_en": True,
+            "note": "BETTER rows exist only for non-English languages; rejected docs are listed in failures.jsonl and "
+                    "simply have no better row (triplets needing a better source/positive for that doc/lang are omitted).",
+        },
+        "prompt_versions": {
+            "improve": IMPROVE_PROMPT_VERSION, "judge": None,
+            "note": "judge prompt (judge-v1) is not part of this dataset build; blind MQM evaluation is Phase 2.",
+        },
+        "llm": llm_block,
+        "label_trust": {
+            "anchor_reference": "English anchor article (clean reference; role 'anchor'; never a BETTER candidate)",
+            "clean_seed_assumed": "human Wikipedia article revision (human translation); treated as clean seed and gold "
+                                  "positive for the 'human' tier (not guaranteed MQM-clean in reality)",
+            "agent_claimed_improvement": "BETTER minimal-edit improvement over the human translation against the English "
+                                         "anchor (non-English only); claimed, pending independent audit",
+            "gold_by_construction": "deterministic perturbation; error type/severity/span/score fixed by construction",
+        },
+        "license": "CC BY-SA 4.0 (Wikipedia article revisions across 8 language wikis; attribution via per-record URLs and revision ids)",
+        "counts": {
+            "total_anchors": len(anchors), "total_documents": len(docs_out),
+            "total_candidates": len(rows), "total_triplets": len(triplets),
+            "by_candidate_kind": by_kind, "by_label_status": by_status,
+            "by_lang": by_lang, "by_anchor": by_anchor,
+            "by_base_tier_perturbed": by_base_tier, "by_perturbation": by_perturbation,
+            "by_triplet_source_lang": trip_src, "by_triplet_target_lang": trip_tgt,
+            "by_source_role": trip_role, "by_positive_tier": trip_tier,
+            "by_negative_op": trip_op, "by_pair": trip_pair, "by_direction": trip_dir,
+            "better_accepted_by_lang": better_accepted_by_lang,
+        },
+    }
+    manifest["reproduce_args"] = _triplets_reproduce_args(cfg, cfg_path, overrides, backend_kind=backend_name, replay=False)
+    manifest["reproduce_args_replay"] = _triplets_reproduce_args(cfg, cfg_path, overrides, backend_kind="replay", replay=True)
+    files_info = {}
+    for fname in ("documents.jsonl", "anchors.jsonl", "candidates.jsonl", "triplets.jsonl"):
+        p = out_dir / fname
+        files_info[fname] = {"rows": sum(1 for _ in p.open(encoding="utf-8")), "bytes": p.stat().st_size, "sha256": sha256_file(p)}
+    manifest["files"] = files_info
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    (out_dir / "LICENSE-DATA.md").write_text(
+        "# Data license and attribution\n\n"
+        "The documents, candidates and triplets in this dataset are derived from Wikipedia articles in eight language "
+        "editions (en, fr, de, pt, es, zh, ja, ru), licensed under **Creative Commons Attribution-ShareAlike 4.0 "
+        "International (CC BY-SA 4.0)** (https://creativecommons.org/licenses/by-sa/4.0/).\n\n"
+        "Attribution: Wikipedia contributors; per-language article titles, URLs and revision IDs are recorded in "
+        "`anchors.jsonl`, `documents.jsonl`, `manifest.json` and on every triplet (`source_url`, `source_revision_id`, "
+        "`target_url`, `target_revision_id`). Human translations are the current Wikipedia article revisions at "
+        "acquisition time (plain-text extracts via the MediaWiki API), not CX raw-MT pairs. Changes: non-English human "
+        "translations were minimally edited by an LLM (BETTER tier) and all candidate texts were deterministically "
+        "perturbed (negative candidates) by this pipeline.\n\n"
+        "Any redistribution of the text (including `reader.html` excerpts) must preserve attribution and the CC BY-SA 4.0 license.\n",
+        encoding="utf-8",
+    )
+    _write_triplet_report(out_dir, manifest, anchors_public, rows, triplets, usage, failures)
+    render_triplets_reader(out_dir)
+    return usage, manifest
+
+
+# ------------------------------------------------------------------------------------------------
+# REPORT.md
+# ------------------------------------------------------------------------------------------------
+
+
+def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_public: list[dict[str, Any]],
+                          rows: list[dict[str, Any]], triplets: list[dict[str, Any]], usage: dict[str, Any],
+                          failures: list[dict[str, Any]]) -> None:
+    acq = manifest["acquisition"]
+    llm = manifest["llm"]
+    samp = manifest["sampling"]
+    negs = manifest["negatives"]
+    lines: list[str] = []
+    lines.append(f"# Triplet dataset report — {manifest['name']}")
+    lines.append("")
+    lines.append(f"- Created: {manifest['created_utc']} · pipeline v{manifest['pipeline_version']} · schema v{manifest['schema_version']} · seed {manifest['seed']}")
+    lines.append(f"- **Languages:** {', '.join(f'`{lg}`' for lg in manifest['languages'])} — every language can be a triplet source or target (ordered pairs `s→t`, `s≠t`)")
+    lines.append(f"- **English anchor:** `{manifest['anchor_lang']}` — English is the clean anchor reference (`role='anchor'`, `label_status='anchor_reference'`) and is used **only** to generate BETTER translations for the other languages. There is **no BETTER row for English**, and English only appears as source role `anchor` and positive tier `human`.")
+    lines.append(f"- **Non-English source roles:** `human` or `better` (configured: {', '.join(manifest['config']['source_roles'])}); **positive tiers:** `human` or `better` (configured: {', '.join(manifest['config']['positive_tiers'])}), filtered by availability per doc/language.")
+    lines.append(f"- **Anchors:** {manifest['counts']['total_anchors']} · **documents:** {manifest['counts']['total_documents']} (anchor × language) · **candidate rows:** {manifest['counts']['total_candidates']} · **triplets:** {manifest['counts']['total_triplets']}")
+    lines.append(f"- License: {manifest['license']} — see `LICENSE-DATA.md` and per-record URLs/revision ids.")
+    lines.append("")
+    lines.append("## Data source: current Wikipedia article revisions (not CX)")
+    lines.append("")
+    lines.append("Human translations are the **current Wikipedia article revisions** fetched via the public MediaWiki API at build time: "
+                 "`action=query&prop=langlinks&lllimit=500&redirects=1` on `en.wikipedia.org` resolves per-language titles, then "
+                 "`action=query&prop=extracts|revisions&explaintext=1&exsectionformat=plain&rvprop=ids|timestamp&redirects=1` on each "
+                 "`https://<lang>.wikipedia.org/w/api.php`. Extracts are plain text (sections/headings flattened, no wikitext templates). "
+                 "These are human Wikipedia translations, **not** Wikimedia CX raw-MT/post-edited pairs. Requests are polite "
+                 f"(min interval {acq['min_interval_sec']} s, exponential backoff with Retry-After on HTTP 429) and cached raw under "
+                 f"`{acq['raw_cache_dir']}` (reused on rerun).")
+    lines.append("")
+    lines.append(f"- Requested titles: {', '.join(acq['requested_titles'])}; selected: {', '.join(acq['titles'])}")
+    if acq.get("substitutions"):
+        lines.append(f"- Substitutions: {json.dumps(acq['substitutions'], ensure_ascii=False)}")
+    else:
+        lines.append("- Substitutions: none (all requested titles validated in all languages).")
+    if acq.get("rejected"):
+        lines.append(f"- Rejected candidates: {json.dumps(acq['rejected'], ensure_ascii=False)}")
+    lines.append(f"- Acquisition snapshot date: {acq['snapshot']} · revision timestamps {acq['revision_timestamps']['min']} … {acq['revision_timestamps']['max']} · retrieved_at {acq['retrieved_at']['min']} … {acq['retrieved_at']['max']}")
+    lines.append(f"- Fetch stats: {json.dumps(acq['fetch_stats'])}")
+    lines.append("- Word counts: `words` = whitespace tokens, with CJK characters (zh/ja) counted individually since Chinese/Japanese are written without word spaces; used for document stats and MQM length normalisation (`score_errors`).")
+    lines.append("")
+    lines.append("## LLM backend (read this first)")
+    lines.append("")
+    if manifest["config"]["no_llm"]:
+        lines.append("- **No LLM backend used (`--no-llm`)**: no BETTER rows were generated; triplets use human positives and human-base negatives only.")
+    elif manifest["config"]["backend"] == "replay":
+        lines.append(f"- **Replay** (`--backend replay`, source `{llm.get('replay_source')}`): recorded/offline responses, NOT live API calls (cost $0). Provider label: `{llm.get('provider')}` · model label: `{llm.get('model')}`.")
+    else:
+        lines.append(f"- Backend: **{manifest['config']['backend']}** (synchronous Chat Completions, concurrency {manifest['config']['concurrency']}, **no Batch API**) · model: **{llm.get('model')}** · provider: **{llm.get('provider')}** · reasoning effort: `{manifest['config']['reasoning_effort']}`")
+        lines.append(f"- Price table {llm.get('price_table_date')}: `gpt-6-luna` $0.10 in / $0.50 out per 1M tokens, cached input $0.01, cache writes 1.25x input, reasoning tokens billed as output. Cost basis: {llm.get('cost_basis')}.")
+    lines.append(f"- Improve prompt/schema: `{manifest['prompt_versions']['improve']}` (edit-only contract; target = human Wikipedia translation, source = English anchor article) · judge: not run in this build (Phase 2).")
+    lines.append(f"- Requests logged: {usage['summary'].get('requests', 0)} · accepted: {usage['summary'].get('accepted', 0)} · rejected: {usage['summary'].get('rejected', 0)} · cached hits: {usage['summary'].get('cached_hits', 0)}")
+    lines.append(f"- Tokens: input {usage['summary'].get('input_tokens', 0)} (cached {usage['summary'].get('cached_input_tokens', 0)}, cache-write {usage['summary'].get('cache_write_tokens', 0)}) · output {usage['summary'].get('output_tokens', 0)} (reasoning {usage['summary'].get('reasoning_tokens', 0)}) · total {usage['summary'].get('total_tokens', 0)} · **cost USD: {usage['summary'].get('cost_usd', 0.0)}** (cost_complete={usage['summary'].get('cost_complete')})")
+    lines.append("")
+    b = manifest["better"]
+    lines.append(f"**BETTER acceptance:** {b['accepted']}/{b['expected']} non-English docs accepted; rejected: {b['rejected']} ({json.dumps(b['rejected_by_lang'], ensure_ascii=False)}); accepted by language: {json.dumps(b['accepted_by_lang'], ensure_ascii=False)}. No BETTER row exists for English.")
+    if failures:
+        lines.append("")
+        lines.append("### Failures / rejected docs")
+        lines.append("")
+        lines.append(_md_table(["kind", "doc_id", "lang", "status", "detail"], [
+            [f.get("kind"), f.get("doc_id"), f.get("lang"), f.get("status"), str(f.get("error") or f.get("reason") or f.get("problems") or "")[:160]]
+            for f in failures[:20]
+        ]))
+    lines.append("")
+    lines.append("## Anchors")
+    lines.append("")
+    lines.append(_md_table(["anchor_id", "topic", "English title", "languages"], [
+        [a["anchor_id"], a["topic"], a["source_title"], ", ".join(a["languages"])] for a in anchors_public
+    ]))
+    lines.append("")
+    lines.append("## Documents per anchor × language (Wikipedia revisions)")
+    lines.append("")
+    drows = []
+    for a in anchors_public:
+        for lg in manifest["languages"]:
+            d = a["docs"][lg]
+            drows.append([a["anchor_id"], lg, d["doc_id"], d["title"], d["revision_id"], d["timestamp"], d["word_count"], d["chars"]])
+    lines.append(_md_table(["anchor_id", "lang", "doc_id", "article title", "revid", "rev timestamp", "words", "chars"], drows))
+    lines.append("")
+    lines.append("### Acquisition validation thresholds and substitutions")
+    lines.append("")
+    lines.append(f"Each candidate title was validated in all languages before anchor selection: non-empty plain-text extract, no "
+                 f"disambiguation/list markers, revision id + timestamp + URL, and word_count within "
+                 f"[{acq['min_words']}, {acq['max_words']}] (words = whitespace tokens with CJK characters counted individually). "
+                 "A title failing validation in any language is replaced by the next configured fallback title (recorded in "
+                 "`acquisition.substitutions` and `acquisition.rejected`). Short stub cells and long articles inside these bounds "
+                 "are kept as-is; see the documents table above for per-cell sizes.")
+    lines.append("")
+    lines.append("## Negative pool yield (deterministic perturbations)")
+    lines.append("")
+    lines.append("Each base row (`human` for all 8 languages; `better` for non-English where present) is perturbed with the configured ops. "
+                 "Ops that cannot apply (e.g. `case_error`/`ne_swap`/`word_swap` on zh/ja, `sentence_truncate` without Latin clause starters) "
+                 "or land on non-prose/citation sentences are skipped; the remaining ops fill the pool. Gold errors/scores are by construction.")
+    lines.append("")
+    op_header = ["lang", "base_tier", "base_rows", "pool min/median/max"] + [f"`{op}`" for op in negs["ops_config"]]
+    op_rows = []
+    for lg in manifest["languages"]:
+        for tier in ("human", "better"):
+            if tier not in negs.get("by_lang", {}).get(lg, {}):
+                continue
+            ps = negs["pool_sizes"].get(lg, {}).get(tier, {})
+            st = negs["by_lang"][lg][tier]
+            op_rows.append([lg, tier, ps.get("base_rows"), f"{ps.get('min')}/{ps.get('median')}/{ps.get('max')}"] + [st.get(op, {}).get("applied", 0) for op in negs["ops_config"]])
+    lines.append(_md_table(op_header, op_rows))
+    lines.append("")
+    lines.append("Skipped counts by op (unavailable / non-prose / duplicate) are recorded in `manifest.json` → `negatives.by_lang` and example skips in `negatives.skipped_examples`.")
+    lines.append("")
+    lines.append("## Sampled language pairs (balanced, deterministic)")
+    lines.append("")
+    lines.append(f"- Total possible ordered pairs (`s≠t`): {samp['total_possible_pairs']} · sampled pairs: {samp['n_pairs_sampled']} ({samp['pairs_per_anchor']} per anchor) · seed {samp['seed']}")
+    lines.append(f"- Source-language pair counts: {json.dumps(samp['source_pair_counts'])} · target-language pair counts: {json.dumps(samp['target_pair_counts'])}")
+    lines.append("")
+    lines.append(_md_table(["anchor_id", "s→t", "source roles", "positive tiers", "triplets"], [
+        [p["anchor_id"], f"{p['source_lang']}→{p['target_lang']}", ", ".join(p["source_roles"]), ", ".join(p["positive_tiers"]), p["n_triplets"]]
+        for p in samp["pairs"]
+    ]))
+    lines.append("")
+    if samp.get("skipped_combos"):
+        lines.append(f"- Skipped combos (insufficient negative pool or unavailable): {json.dumps(samp['skipped_combos'], ensure_ascii=False)}")
+        lines.append("")
+    lines.append("## Candidate counts")
+    lines.append("")
+    lines.append(_md_table(["candidate_kind", "rows"], [[k, v] for k, v in sorted(manifest["counts"]["by_candidate_kind"].items())]))
+    lines.append("")
+    lines.append(_md_table(["label_status", "rows"], [[k, v] for k, v in sorted(manifest["counts"]["by_label_status"].items())]))
+    lines.append("")
+    lines.append(_md_table(["lang", "candidate rows"], [[k, v] for k, v in sorted(manifest["counts"]["by_lang"].items())]))
+    lines.append("")
+    lines.append("## Triplet counts")
+    lines.append("")
+    lines.append(_md_table(["source_role", "triplets"], [[k, v] for k, v in sorted(manifest["counts"]["by_source_role"].items())]))
+    lines.append("")
+    lines.append(_md_table(["positive_tier", "triplets"], [[k, v] for k, v in sorted(manifest["counts"]["by_positive_tier"].items())]))
+    lines.append("")
+    lines.append(_md_table(["negative_op", "triplets"], [[k, v] for k, v in sorted(manifest["counts"]["by_negative_op"].items(), key=lambda kv: (-kv[1], kv[0]))]))
+    lines.append("")
+    lines.append(_md_table(["source→target", "triplets"], [[k, v] for k, v in sorted(manifest["counts"]["by_pair"].items())]))
+    lines.append("")
+    lines.append(_md_table(["direction", "triplets"], [[k, v] for k, v in sorted(manifest["counts"]["by_direction"].items())]))
+    lines.append("")
+    lines.append("## Files")
+    lines.append("")
+    lines.append(_md_table(["file", "rows", "bytes", "sha256"], [
+        [f, info["rows"], info["bytes"], info["sha256"]] for f, info in manifest["files"].items()
+    ]))
+    lines.append("")
+    lines.append("## Label trust levels")
+    lines.append("")
+    lines.append(_md_table(["label_status", "meaning"], [[k, v] for k, v in manifest["label_trust"].items()]))
+    lines.append("")
+    lines.append("## Reproduce")
+    lines.append("")
+    lines.append("```powershell")
+    lines.append("uv sync --locked")
+    lines.append("uv run pytest -q")
+    lines.append(f"uv run synth-mqm build-triplets {manifest.get('reproduce_args', '')}")
+    lines.append(f"uv run synth-mqm build-triplets {manifest.get('reproduce_args_replay', '')}")
+    lines.append(f"uv run python scripts\\validate_triplets.py \"{manifest['config']['out_dir']}\"")
+    lines.append(f"uv run python scripts\\export_dataset.py \"{manifest['config']['out_dir']}\"")
+    lines.append("```")
+    lines.append("")
+    lines.append("See `manifest.json` for config/sampling/negatives/counts/hashes/usage, `triplets.jsonl` for the sampled triplets, `candidates.jsonl` for the full candidate pool, `anchors.jsonl`/`documents.jsonl` for attribution, and `reader.html` for a browsable overview.")
+    (out_dir / "REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# ------------------------------------------------------------------------------------------------
+# reader.html
+# ------------------------------------------------------------------------------------------------
+
+
+def _excerpt(text: str, limit: int = 1100) -> str:
+    t = str(text or "")
+    return t if len(t) <= limit else t[:limit].rstrip() + " …"
+
+
+def _marked_negative(row: dict[str, Any]) -> str:
+    """Escaped negative text excerpt with the gold error span highlighted."""
+    text = str(row.get("negative_text") or "")
+    errs = (row.get("gold_negative") or {}).get("errors") or []
+    if not errs:
+        return html.escape(_excerpt(text))
+    e = errs[0]
+    s, en = int(e.get("span_start") or 0), int(e.get("span_end") or 0)
+    if not (0 <= s <= en <= len(text)):
+        return html.escape(_excerpt(text))
+    start_ctx = max(0, s - 420)
+    end_ctx = min(len(text), max(en + 420, start_ctx + 1100))
+    res = []
+    if start_ctx > 0:
+        res.append("… ")
+    res.append(html.escape(text[start_ctx:s]))
+    if en > s:
+        res.append("<mark>" + html.escape(text[s:en]) + "</mark>")
+    else:
+        removed = e.get("removed_text") or ""
+        res.append("<mark class=\"del\">⟦removed: " + html.escape(str(removed)) + "⟧</mark>")
+    res.append(html.escape(text[en:end_ctx]))
+    if end_ctx < len(text):
+        res.append(" …")
+    return "".join(res)
+
+
+def render_triplets_reader(out_dir: Path) -> Path:
+    """Simple self-contained HTML reader: provenance, roles, triplet counts and sampled triplets."""
+    from .reader import CSS, esc
+
+    out_dir = Path(out_dir)
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    triplets = [json.loads(line) for line in (out_dir / "triplets.jsonl").open(encoding="utf-8")]
+    anchors = [json.loads(line) for line in (out_dir / "anchors.jsonl").open(encoding="utf-8")]
+    rows = [json.loads(line) for line in (out_dir / "candidates.jsonl").open(encoding="utf-8")]
+    counts = manifest["counts"]
+    llm = manifest["llm"]
+    acq = manifest["acquisition"]
+    parts: list[str] = []
+    extra_css = ".doc .body .meta { font-size:12.5px; color:#6b7280; margin:10px 0 12px; }"
+    parts.append("<!doctype html><html lang='en'><head><meta charset='utf-8'>")
+    parts.append(f"<title>synth-mqm triplets reader — {esc(manifest['name'])}</title><style>{CSS}{extra_css}</style></head><body>")
+    parts.append("<header class='top'>")
+    parts.append(f"<h1>synth-mqm triplets reader — {esc(manifest['name'])}</h1>")
+    parts.append(f"<p>Multilingual all-to-all triplets · languages {esc(', '.join(manifest['languages']))} · English anchor only for BETTER improvements (no BETTER for English) · CC BY-SA 4.0 · created {esc(manifest['created_utc'])}</p>")
+    backend = manifest["config"]["backend"]
+    provider = llm.get("provider")
+    if isinstance(provider, list):
+        provider = ", ".join(str(x) for x in provider)
+    parts.append(f"<p>BETTER backend: <b>{esc(backend)}</b> · model {esc(llm.get('model'))} · provider {esc(provider or 'n/a')} · "
+                 f"requests {llm.get('requests', 0)} (accepted {llm.get('accepted', 0)}, rejected {llm.get('rejected', 0)}, cached {llm.get('cached_hits', 0)}) · "
+                 f"cost USD {llm.get('cost_usd', 0.0)} · improve prompt {esc(manifest['prompt_versions']['improve'])} · judge not run (Phase 2)</p>")
+    subs = acq.get("substitutions") or []
+    parts.append(f"<p>Human translations = current Wikipedia article revisions (plain-text extracts via MediaWiki API, snapshot {esc(acq.get('snapshot'))}); "
+                 f"titles: {esc(', '.join(manifest['acquisition']['titles']))}"
+                 + (f" · substitutions: {esc(json.dumps(subs, ensure_ascii=False))}" if subs else "") + "</p>")
+    parts.append("</header><div class='wrap'>")
+    parts.append("<div class='stats'>")
+    for label, val in (("anchors", counts["total_anchors"]), ("documents", counts["total_documents"]),
+                       ("candidate rows", counts["total_candidates"]), ("triplets", counts["total_triplets"]),
+                       ("sampled pairs", manifest["sampling"]["n_pairs_sampled"])):
+        parts.append(f"<div class='stat'><div class='v'>{val}</div><div class='l'>{esc(label)}</div></div>")
+    parts.append("</div>")
+    parts.append("<div class='note'><b>Roles.</b> Source role <code>anchor</code> = English anchor article (only when source lang is en). "
+                 "Non-English sources are <code>human</code> (Wikipedia translation) or <code>better</code> (LLM minimal-edit improvement against the English anchor). "
+                 "Positive tier is the target candidate type (<code>human</code> or <code>better</code>; en target only <code>human</code>). "
+                 "Negatives are deterministic perturbations of the same base tier (gold MQM errors/scores by construction). "
+                 "English never has a BETTER candidate.</div>")
+    # counts tables
+    parts.append("<h3 class='sec-title'>Counts by pair (source→target)</h3>")
+    langs = manifest["languages"]
+    parts.append("<table class='edits'><tr><th>s→t</th>" + "".join(f"<th>{esc(lg)}</th>" for lg in langs) + "<th>total</th></tr>")
+    pair_counts = counts.get("by_pair") or {}
+    for s in langs:
+        row_cells = []
+        tot = 0
+        for t in langs:
+            n = pair_counts.get(f"{s}->{t}", 0) if s != t else None
+            if n:
+                tot += n
+            row_cells.append(f"<td>{'' if n is None else (n if n else '·')}</td>")
+        parts.append(f"<tr><th>{esc(s)}</th>{''.join(row_cells)}<td><b>{tot}</b></td></tr>")
+    parts.append("</table>")
+    parts.append("<h3 class='sec-title'>Counts by source role / positive tier / negative op</h3>")
+    parts.append("<table class='edits'><tr><th>source_role</th><th>triplets</th><th>positive_tier</th><th>triplets</th><th>negative_op</th><th>triplets</th></tr>")
+    sr = sorted(counts["by_source_role"].items())
+    pt = sorted(counts["by_positive_tier"].items())
+    op = sorted(counts["by_negative_op"].items(), key=lambda kv: (-kv[1], kv[0]))
+    for i in range(max(len(sr), len(pt), len(op))):
+        cells = []
+        for arr in (sr, pt, op):
+            cells.extend([esc(arr[i][0]), arr[i][1]] if i < len(arr) else ["", ""])
+        parts.append("<tr>" + "".join(f"<td>{c}</td>" for c in cells) + "</tr>")
+    parts.append("</table>")
+    parts.append("<h3 class='sec-title'>Anchors &amp; sampled pairs</h3>")
+    parts.append("<table class='edits'><tr><th>anchor_id</th><th>topic</th><th>English title</th><th>languages (title · revid · words)</th></tr>")
+    for a in anchors:
+        lang_bits = []
+        for lg in langs:
+            d = a["docs"][lg]
+            lang_bits.append(f"<a href='{esc(d['url'])}' target='_blank' rel='noopener'>{esc(lg)}: {esc(d['title'])}</a> · rev {esc(d['revision_id'])} · {d['word_count']}w")
+        parts.append(f"<tr><td><code>{esc(a['anchor_id'])}</code></td><td>{esc(a['topic'])}</td><td>{esc(a['source_title'])}</td><td>{'<br>'.join(lang_bits)}</td></tr>")
+    parts.append("</table>")
+    parts.append("<table class='edits'><tr><th>anchor_id</th><th>s→t</th><th>source roles</th><th>positive tiers</th><th>triplets</th></tr>")
+    for p in manifest["sampling"]["pairs"]:
+        parts.append(f"<tr><td><code>{esc(p['anchor_id'])}</code></td><td>{esc(p['source_lang'])}→{esc(p['target_lang'])}</td>"
+                     f"<td>{esc(', '.join(p['source_roles']))}</td><td>{esc(', '.join(p['positive_tiers']))}</td><td>{p['n_triplets']}</td></tr>")
+    parts.append("</table>")
+    # triplets
+    parts.append(f"<h3 class='sec-title'>Sampled triplets ({len(triplets)}) — excerpts; full texts in triplets.jsonl / candidates.jsonl</h3>")
+    by_anchor: dict[str, list[dict[str, Any]]] = {}
+    for t in triplets:
+        by_anchor.setdefault(t["anchor_id"], []).append(t)
+    for aid, items in by_anchor.items():
+        parts.append(f"<h3 class='sec-title'>{esc(aid)} — {len(items)} triplets</h3>")
+        for t in items:
+            e = ((t.get("gold_negative") or {}).get("errors") or [{}])[0]
+            gold = (t.get("gold_negative") or {}).get("scores") or {}
+            parts.append("<details class='doc'><summary><span class='arrow'>▸</span>"
+                         f"<code>{esc(t['triplet_id'])}</code> "
+                         f"<span class='badge'>{esc(t['source_lang'])}→{esc(t['target_lang'])}</span>"
+                         f"<span class='badge eng'>source: {esc(t['source_role'])}</span>"
+                         f"<span class='badge pe'>positive: {esc(t['positive_tier'])}</span>"
+                         f"<span class='badge'>{esc(t['negative_op'])}</span>"
+                         f"<span class='weight'>penalty {gold.get('penalty_total')} · {esc(e.get('type'))} · {esc(e.get('severity'))}</span>"
+                         "</summary><div class='body'>")
+            parts.append(f"<div class='meta'>negative row <code>{esc(t['negative_record_id'])}</code> · error span {e.get('span_start')}:{e.get('span_end')} · weight {e.get('weight')} · "
+                         f"source rev {esc(t['source_revision_id'])} · target rev {esc(t['target_revision_id'])} · "
+                         f"<a href='{esc(t['source_url'])}' target='_blank' rel='noopener'>source article</a> · <a href='{esc(t['target_url'])}' target='_blank' rel='noopener'>target article</a></div>")
+            parts.append("<div class='tri'>")
+            parts.append(f"<div class='col src'><div class='col-h'>source ({esc(t['source_lang'])}, {esc(t['source_role'])})</div><div class='txt'>{html.escape(_excerpt(t['source_text']))}</div></div>")
+            parts.append(f"<div class='col pe'><div class='col-h'>positive ({esc(t['target_lang'])}, {esc(t['positive_tier'])})</div><div class='txt'>{html.escape(_excerpt(t['positive_text']))}</div></div>")
+            parts.append(f"<div class='col mt'><div class='col-h'>negative ({esc(t['target_lang'])}, {esc(t['negative_op'])})</div><div class='txt'>{_marked_negative(t)}</div></div>")
+            parts.append("</div></details>")
+    rows_note = Counter(r.get("candidate_kind") for r in rows)
+    parts.append("<footer>Candidate pool: " + esc(", ".join(f"{k}={v}" for k, v in sorted(rows_note.items()))) +
+                 ". Full candidate and triplet texts are in candidates.jsonl / triplets.jsonl; attribution (URLs, revision ids) in documents.jsonl, anchors.jsonl and manifest.json. CC BY-SA 4.0.</footer>")
+    parts.append("</div></body></html>")
+    path = out_dir / "reader.html"
+    path.write_text("".join(parts), encoding="utf-8")
+    return path

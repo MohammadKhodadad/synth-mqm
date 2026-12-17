@@ -43,8 +43,9 @@ IMPROVE_SCHEMA: dict[str, Any] = {
 
 
 def _lang_name(code: str) -> str:
-    return {"en": "English", "is": "Icelandic", "cs": "Czech", "de": "German", "da": "Danish",
-            "sv": "Swedish", "nb": "Norwegian", "fi": "Finnish"}.get(code, code)
+    return {"en": "English", "fr": "French", "de": "German", "pt": "Portuguese", "es": "Spanish",
+            "zh": "Chinese", "ja": "Japanese", "ru": "Russian", "is": "Icelandic", "cs": "Czech",
+            "da": "Danish", "sv": "Swedish", "nb": "Norwegian", "fi": "Finnish"}.get(code, code)
 
 
 def build_improve_system_prompt(src_lang: str, tgt_lang: str) -> str:
