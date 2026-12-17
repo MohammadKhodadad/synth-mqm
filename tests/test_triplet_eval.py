@@ -201,8 +201,24 @@ def test_triplet_eval_lang_names_and_blind_prompts():
 def test_prepare_triplet_evaluation_dedupe_and_auto_detect(tmp_path):
     d = _make_tiny_dataset(tmp_path)
     assert is_triplet_dataset(d) is True
-    assert is_triplet_dataset(REPO / "data" / "datasets" / "triplets-8lang-5docs-v1") is True
-    assert is_triplet_dataset(REPO / "configs") is False
+    # Hermetic auto-detection checks (no dependency on gitignored data/ artifacts):
+    # (a) manifest.json with dataset_type == "triplets" only, (b) triplets.jsonl only,
+    # (c) a non-triplet manifest/empty folder -> False.
+    manifest_only = tmp_path / "manifest-only-triplets"
+    manifest_only.mkdir()
+    (manifest_only / "manifest.json").write_text(json.dumps({"dataset_type": "triplets"}), encoding="utf-8")
+    assert is_triplet_dataset(manifest_only) is True
+    triplets_only = tmp_path / "triplets-file-only"
+    triplets_only.mkdir()
+    (triplets_only / "triplets.jsonl").write_text("", encoding="utf-8")
+    assert is_triplet_dataset(triplets_only) is True
+    plain = tmp_path / "plain-dataset"
+    plain.mkdir()
+    (plain / "manifest.json").write_text(json.dumps({"dataset_type": "anchored"}), encoding="utf-8")
+    assert is_triplet_dataset(plain) is False
+    empty = tmp_path / "empty-dir"
+    empty.mkdir()
+    assert is_triplet_dataset(empty) is False
     data = load_triplet_dataset(d)
     prep = prepare_triplet_evaluation(data)
     meta = prep["inputs_meta"]

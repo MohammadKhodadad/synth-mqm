@@ -59,7 +59,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-semantic-retries", type=int, default=2, help="backend validator-feedback retries per attempt")
     ap.add_argument("--max-attempts", type=int, default=2, help="outer attempts per unique judge input")
     ap.add_argument("--max-cost-usd", type=float, default=2.0,
-                    help="stop submitting new judge inputs if live spend exceeds this cap (default: 2.0; 0 disables? no: use negative to disable)")
+                    help="live-spend cap in USD: stop submitting new judge inputs once accumulated live cost exceeds this "
+                         "value (default: 2.0; a negative value disables the cap; 0 stops after the first live call with "
+                         "positive cost, while cached-only reruns are unaffected)")
     ap.add_argument("--max-consecutive-failures", type=int, default=5,
                     help="stop submitting new judge inputs after this many consecutive failed calls (default: 5)")
     ap.add_argument("--replay-file", default=None, help="replay JSONL/JSON file for --backend replay")
