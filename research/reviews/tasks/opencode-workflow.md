@@ -22,7 +22,11 @@
   - No `.env` contents read or printed.
 
 ## Independent review (quality-controller)
-- Pending.
+- Round 1 — `QC VERDICT: APPROVED` (independent subagent `ses_d7d9b9778ffePgWYXK5IX8kVJq`, commit `c0f0779`).
+- Findings: P0 none; P1 none. P2 (non-blocking, hardening caveat): `edit` restrictions are tool-level only — Supervisor keeps `tools.bash: true` with no bash rule (inherits allow), so "only writes task records" is prompt-enforced for mutating shell commands; similarly QC's `"uv run ruff*": allow` could match `ruff check --fix` / `ruff format` though QC has edit/write disabled and instructions not to modify files. Matches the approved permission spec; optional future tightening of Supervisor bash and ruff patterns.
+- Evidence checked: HEAD `c0f0779` adds exactly the 7 requested files (207 insertions), no other changes; `git status --short` only `?? synth_mqm/acquire.py` (untouched); `opencode.json` valid JSON; `opencode debug config` resolves `default_agent: "supervisor"` and `instructions: ["AGENTS.md"]`; `opencode agent list` registers `supervisor (primary)`, `developer (all)`, `quality-controller (subagent)` with the intended edit/task/bash rules (last match wins); none of the 7 files ignored, `.env` ignored and untracked; `uv run pytest -q` → 46 passed; scoped ruff → All checks passed; secret-pattern scan found no key material; AGENTS.md commands match CLI `--help`; task record consistent.
 
 ## Final verification
-- Pending QC review.
+- Commands + results: `opencode debug config` / `opencode agent list` (agents + permissions verified), `uv run pytest -q` → 46 passed, scoped `ruff check` → All checks passed, `git check-ignore` on new paths → exit 1 (tracked), secret scan → clean.
+- Final artifact: commit `c0f0779` (plus this task-record update), files `opencode.json`, `AGENTS.md`, `.opencode/agents/{supervisor,developer,quality-controller}.md`, `research/reviews/tasks/.gitkeep`.
+- QC approval (final artifact/commit): `QC VERDICT: APPROVED` for `c0f0779` with no P0/P1 findings; only non-blocking P2 hardening caveat documented above.
