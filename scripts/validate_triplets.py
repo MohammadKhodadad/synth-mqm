@@ -7,14 +7,16 @@ Checks:
 - manifest hashes / rows / bytes for all jsonl files (documents, anchors, candidates, triplets)
 - unique ids; languages allowed; en anchor rules
 - anchors/documents consistency; human row + document per anchor x language
-- human rows: en = anchor_reference / role anchor; non-en = clean_seed_assumed / role human
+- human rows: en = anchor_reference / role anchor; non-en = clean_seed_assumed / role human;
+  NO gold MQM annotations/scores (errors == [], scores is None)
 - better rows: non-English only; edit replay reproduces candidate_text; no-op edits absent;
-  validation flags true; provenance prompt_version matches
+  validation flags true; provenance prompt_version matches; NO gold MQM scores (errors == [], scores is None)
 - perturbed rows: base row exists and matches base_text; exact gold span; op-specific replay checks;
-  gold scores recomputed from errors match; base_tier matches base row
+  non-empty gold errors + scores recomputed from errors match; base_tier matches base row
 - triplets: s != t; refs exist; texts match referenced rows; role/tier rules (en only anchor/human;
-  no better for en); negative base_tier == positive tier; op matches; gold matches;
-  attribution URLs/revision ids match documents; unique triplet_id
+  no better for en); negative base_tier == positive tier; op matches; `gold_negative` present and
+  matches the negative row; NO `gold_positive` field anywhere; attribution URLs/revision ids match
+  documents; unique triplet_id
 - sampling counts / pairs / negatives match manifest
 - usage/failures/manifest consistency; prompt versions; batch == false
 - secret scan with current OPENAI_API_KEY (never printed)
@@ -60,6 +62,15 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def _bad_url(u: Any) -> bool:
     return not isinstance(u, str) or not u.startswith(("http://", "https://")) or any(ch.isspace() for ch in u)
+
+
+def _contains_key(obj: Any, target: str) -> bool:
+    """True if a dict key named `target` appears anywhere in a JSON-like object."""
+    if isinstance(obj, dict):
+        return target in obj or any(_contains_key(v, target) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_contains_key(v, target) for v in obj)
+    return False
 
 
 def _check_perturbation_replay(op: str, base: str, cand: str, s: int, e: int, err: dict[str, Any]) -> list[str]:
@@ -194,6 +205,13 @@ def validate(dataset_dir: Path) -> list[str]:
         errors.append("manifest config.negatives_per_positive must be >= 1")
     if not (isinstance(triplets, list) and isinstance(rows, list) and isinstance(docs, list) and isinstance(anchors, list)):
         return errors + ["top-level JSONL structure invalid"]
+
+    # Positives (human/better) never carry constructed gold MQM scores: the field `gold_positive`
+    # must not exist anywhere (triplets only have `gold_negative`; negatives are the only gold rows).
+    for name, obj in (("manifest.json", manifest), ("documents.jsonl", docs), ("anchors.jsonl", anchors),
+                      ("candidates.jsonl", rows), ("triplets.jsonl", triplets)):
+        if _contains_key(obj, "gold_positive"):
+            errors.append(f"{name}: forbidden field 'gold_positive' present (positives have no gold MQM score)")
 
     # ---- manifest file hashes / rows / bytes -------------------------------------------------
     files_info = manifest.get("files") or {}
@@ -346,10 +364,11 @@ def validate(dataset_dir: Path) -> list[str]:
                 if r.get("role") != "human" or status != "clean_seed_assumed":
                     errors.append(f"{rid}: non-English human row must have role='human' and label_status='clean_seed_assumed'")
             if errs:
-                errors.append(f"{rid}: human row must have no errors")
+                errors.append(f"{rid}: human row must have annotations.errors == [] (no error annotations)")
+            if ann.get("scores") is not None:
+                errors.append(f"{rid}: human row must have annotations.scores == None (positives have no gold MQM score)")
             if doc is not None and text != doc.get("text"):
                 errors.append(f"{rid}: human candidate_text differs from document text")
-            errors.extend(_check_scores(rid, r, text, []))
         elif kind == "better":
             if lg == "en":
                 errors.append(f"{rid}: BETTER row must NOT exist for English (en anchor is never improved)")
@@ -365,6 +384,8 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append(f"{rid}: better row label_status must be 'agent_claimed_improvement'")
             if errs:
                 errors.append(f"{rid}: better row must have no error list entries")
+            if ann.get("scores") is not None:
+                errors.append(f"{rid}: better row must have annotations.scores == None (positives have no gold MQM score)")
             human = row_by_id.get(f"{aid}:{lg}:human")
             if human is None:
                 errors.append(f"{rid}: better row without human base row")
@@ -554,8 +575,13 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append(f"{tid}: negative row lang/anchor mismatch")
             if neg_row.get("record_id") != f"{aid}:{g}:{tier}:neg_{op}":
                 errors.append(f"{tid}: negative_record_id does not match pattern <anchor>:<target>:<tier>:neg_<op>")
-            gold = t.get("gold_negative") or {}
+            gold = t.get("gold_negative")
             nann = neg_row.get("annotations") or {}
+            if not isinstance(gold, dict) or not gold:
+                errors.append(f"{tid}: triplet missing gold_negative (gold MQM annotations/scores live on negatives only)")
+                gold = {}
+            if "gold_positive" in t:
+                errors.append(f"{tid}: triplet must not contain gold_positive (positives have no gold MQM score)")
             if gold.get("errors") != nann.get("errors"):
                 errors.append(f"{tid}: gold_negative.errors != negative row annotations.errors")
             if gold.get("scores") != nann.get("scores"):

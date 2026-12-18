@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import pytest
 from synth_mqm import evaluate
 from synth_mqm.evaluate_triplets import (
     build_blind_judge_input,
+    build_judged_pairs,
     evaluate_triplet_dataset,
     is_triplet_dataset,
     load_triplet_dataset,
@@ -20,6 +22,7 @@ from synth_mqm.evaluate_triplets import (
     summarize_direct_rows,
     summarize_triplet_rows,
     triplet_summary_to_markdown,
+    write_judged_pairs,
 )
 from synth_mqm.llm import ChatResponse, LLMError, ReplayBackend
 
@@ -117,6 +120,19 @@ def _make_tiny_dataset(base: Path) -> Path:
         # anchor a1: en -> fr, anchor + human tier, tie (both major)
         trip("t6", "en:a1", "en", "fr", "anchor", "human", "punct_delete", T_EN1, T_FR_H1, "H alpha un"),
     ]
+    # Perturbed negative candidate rows referenced by the triplets (one per unique negative record id).
+    neg_by_id: dict[str, dict] = {}
+    for t in triplets:
+        nid = t["negative_record_id"]
+        if nid not in neg_by_id:
+            neg_by_id[nid] = {
+                "record_id": nid, "anchor_id": t["anchor_id"], "lang": t["target_lang"], "topic": t["anchor_id"],
+                "doc_id": f"{t['anchor_id']}:{t['target_lang']}", "candidate_kind": "perturbed",
+                "base_tier": t["positive_tier"], "perturbation": t["negative_op"],
+                "candidate_text": t["negative_text"], "annotations": {"label_status": "gold_by_construction"},
+            }
+        assert neg_by_id[nid]["candidate_text"] == t["negative_text"]
+    candidates.extend(neg_by_id[nid] for nid in sorted(neg_by_id))
     for name, rows in (("documents.jsonl", docs), ("anchors.jsonl", anchors), ("candidates.jsonl", candidates),
                        ("triplets.jsonl", triplets)):
         with (d / name).open("w", encoding="utf-8") as fh:
@@ -575,6 +591,145 @@ def test_evaluate_datasets_rejects_triplet_dataset(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         ed.main(["--datasets", str(d), "--backend", "replay", "--replay-file", "nonexistent.jsonl"])
     assert exc.value.code == 2
+
+
+def test_judged_pairs_export_dedupe_fields_and_cli(tmp_path, capsys):
+    d = _make_tiny_dataset(tmp_path)
+    out = tmp_path / "eval"
+    backend = _replay_backend(tmp_path)
+    evaluate_triplet_dataset(d, backend, model="replay-test", concurrency=2, out_dir=out)
+
+    rows, stats = build_judged_pairs(d, out)
+    assert stats["total_occurrences"] == 24
+    assert stats["triplet_positive_occurrences"] == 8 and stats["triplet_negative_occurrences"] == 8
+    assert stats["direct_human_occurrences"] == 4 and stats["direct_better_occurrences"] == 4
+    assert stats["unique_judged_pairs"] == 18
+    assert stats["duplicates_collapsed"] == 6
+    assert stats["triplet_usages"] == 16 and stats["direct_usages"] == 8
+    assert stats["multi_usage_pairs"] == 6 and stats["max_usages_per_pair"] == 2
+    assert stats["judge_prompt_version"] == "judge-v1"
+    assert stats["judge_system_prompt_sha256"] == hashlib.sha256(evaluate.build_judge_system_prompt().encode("utf-8")).hexdigest()
+
+    # rows sorted by judge_key; all evaluation judge keys present exactly once
+    keys = [r["judge_key"] for r in rows]
+    assert keys == sorted(keys) and len(set(keys)) == 18
+    trip_results = [json.loads(line) for line in (out / "results" / "triplets.jsonl").open(encoding="utf-8")]
+    direct_results = [json.loads(line) for line in (out / "results" / "direct_human_vs_better.jsonl").open(encoding="utf-8")]
+    eval_keys = {k for r in trip_results for k in (r["positive_judge_key"], r["negative_judge_key"])}
+    eval_keys |= {k for r in direct_results for k in (r["human_judge_key"], r["better_judge_key"])}
+    assert set(keys) == eval_keys
+    by_key = {r["judge_key"]: r for r in rows}
+    assert sum(len(r["usages"]) for r in rows) == 24
+    required = {"judge_key", "judge_prompt_version", "schema_version", "source_lang", "target_lang", "source_text",
+                "target_text", "source_record_ids", "candidate_record_ids", "usages", "judge_score", "judge_errors",
+                "judge_provenance"}
+    for r in rows:
+        assert required <= set(r)
+        assert r["judge_prompt_version"] == "judge-v1" and r["schema_version"] == "1.0"
+        assert r["source_lang"] != r["target_lang"]  # direct/triplet inputs never have s == t
+        assert r["source_record_ids"] == sorted(set(r["source_record_ids"]))
+        assert r["candidate_record_ids"] == sorted(set(r["candidate_record_ids"]))
+        assert isinstance(r["judge_score"], dict) and isinstance(r["judge_errors"], list)
+        for e in r["judge_errors"]:
+            assert {"type", "severity", "weight", "span_text", "note"} <= set(e)
+        prov = r["judge_provenance"]
+        assert {"request_id", "provider", "model", "cached", "attempts", "cost_usd", "usage"} <= set(prov)
+        assert prov["provider"] == "replay" and prov["model"] == "replay-test"
+        assert "user_prompt" not in r and "prompt" not in prov
+
+    # triplet positive target shared by t1 (human tier) and t2 (better tier; identical text in the tiny fixture)
+    k_t12 = evaluate.judge_input_key("fr", "de", T_FR_H1, T_DE_H1)
+    r_t12 = by_key[k_t12]
+    assert r_t12["usages"] == [{"triplet_id": "t1", "side": "positive"}, {"triplet_id": "t2", "side": "positive"}]
+    assert r_t12["source_record_ids"] == ["en:a1:fr:human"]
+    assert r_t12["candidate_record_ids"] == ["en:a1:de:better", "en:a1:de:human"]
+    assert r_t12["judge_score"]["penalty_total"] == 0.0 and r_t12["judge_errors"] == []
+    assert r_t12["judge_provenance"]["request_id"] == _rid("fr", "de", T_FR_H1, T_DE_H1)
+    assert r_t12["judge_provenance"]["cached"] is False
+
+    # identical-text direct pair: human and better collapse to one judged pair with both usages/record ids
+    k_a1de = evaluate.judge_input_key("en", "de", T_EN1, T_DE_H1)
+    r_a1de = by_key[k_a1de]
+    assert r_a1de["usages"] == [{"direct_anchor_id": "en:a1", "target_lang": "de", "tier": "better"},
+                                {"direct_anchor_id": "en:a1", "target_lang": "de", "tier": "human"}]
+    assert r_a1de["source_record_ids"] == ["en:a1:en:human"]
+    assert r_a1de["candidate_record_ids"] == ["en:a1:de:better", "en:a1:de:human"]
+    assert r_a1de["judge_score"]["penalty_total"] == 1.0 and len(r_a1de["judge_errors"]) == 1
+    assert r_a1de["judge_errors"][0]["severity"] == "minor" and r_a1de["judge_errors"][0]["weight"] == 1.0
+
+    # triplet positive shared with a direct human/better input (t3 positive == direct a2/de better)
+    k_t3 = evaluate.judge_input_key("en", "de", T_EN2, T_DE_B2)
+    r_t3 = by_key[k_t3]
+    assert r_t3["usages"] == [{"direct_anchor_id": "en:a2", "target_lang": "de", "tier": "better"},
+                              {"triplet_id": "t3", "side": "positive"}]
+    assert r_t3["source_record_ids"] == ["en:a2:en:human"]
+    assert r_t3["candidate_record_ids"] == ["en:a2:de:better"]
+    assert r_t3["judge_score"]["penalty_total"] == 0.0
+
+    # deterministic writer: LF newlines, sorted, byte-identical across runs
+    p1 = tmp_path / "judged1.jsonl"
+    p2 = tmp_path / "judged2.jsonl"
+    write_judged_pairs(rows, p1)
+    rows2, _ = build_judged_pairs(d, out)
+    write_judged_pairs(rows2, p2)
+    b1, b2 = p1.read_bytes(), p2.read_bytes()
+    assert b1 == b2 and b"\r\n" not in b1
+    parsed = [json.loads(line) for line in b1.decode("utf-8").splitlines()]
+    assert [r["judge_key"] for r in parsed] == sorted(r["judge_key"] for r in parsed)
+    assert len(parsed) == 18
+
+    # CLI end-to-end
+    sys.path.insert(0, str(REPO / "scripts"))
+    import export_judged_pairs as ejp
+
+    cli_out = tmp_path / "cli_judged.jsonl"
+    rc = ejp.main(["--dataset", str(d), "--evaluation", str(out), "--out", str(cli_out)])
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "18 unique judged pairs from 24 occurrences" in stdout
+    assert cli_out.read_bytes() == b1
+
+
+def test_judged_pairs_rejects_stale_or_unjudged_evaluation(tmp_path):
+    d = _make_tiny_dataset(tmp_path)
+    out = tmp_path / "eval"
+    evaluate_triplet_dataset(d, _replay_backend(tmp_path), model="replay-test", concurrency=2, out_dir=out)
+
+    # (a) evaluation judge key not matching dataset texts (stale/mismatched evaluation)
+    stale = tmp_path / "eval_stale"
+    shutil.copytree(out, stale)
+    trips = [json.loads(line) for line in (stale / "results" / "triplets.jsonl").open(encoding="utf-8")]
+    trips[0]["positive_judge_key"] = "0" * 64
+    with (stale / "results" / "triplets.jsonl").open("w", encoding="utf-8") as fh:
+        for r in trips:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    with pytest.raises(ValueError, match="does not match dataset texts"):
+        build_judged_pairs(d, stale)
+
+    # (b) unjudged occurrence (failure) must raise, never be silently dropped
+    failed = tmp_path / "eval_failed"
+    shutil.copytree(out, failed)
+    trips = [json.loads(line) for line in (failed / "results" / "triplets.jsonl").open(encoding="utf-8")]
+    trips[0]["judged"] = False
+    trips[0]["positive_judge_score"] = None
+    trips[0]["positive_failure"] = "simulated judge failure"
+    with (failed / "results" / "triplets.jsonl").open("w", encoding="utf-8") as fh:
+        for r in trips:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    with pytest.raises(ValueError, match="was not judged successfully"):
+        build_judged_pairs(d, failed)
+
+    # (c) changed dataset target text -> evaluation stale, target record check / key mismatch raises
+    d2 = _make_tiny_dataset(tmp_path / "changed")
+    # _make_tiny_dataset creates <base>/tiny-triplets; overwrite one direct human candidate text consistently
+    cands = [json.loads(line) for line in (d2 / "candidates.jsonl").open(encoding="utf-8")]
+    h = next(r for r in cands if r["record_id"] == "en:a1:fr:human")
+    h["candidate_text"] = h["candidate_text"] + " CHANGED"
+    with (d2 / "candidates.jsonl").open("w", encoding="utf-8") as fh:
+        for r in cands:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    with pytest.raises(ValueError, match="does not match"):
+        build_judged_pairs(d2, out)
 
 
 def test_evaluate_triplets_cli_replay_end_to_end(tmp_path, capsys):

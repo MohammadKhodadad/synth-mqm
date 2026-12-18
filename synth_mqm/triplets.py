@@ -11,6 +11,10 @@ MediaWiki API; human translations are current Wikipedia article revisions, plain
   - ``better`` (non-English languages only): LLM minimal-edit improvement of the human translation
     against the English anchor article (improve-v2 edit-only contract; ``label_status`` =
     ``agent_claimed_improvement``). English is **never** improved.
+* Gold MQM annotations/scores exist **only on perturbed negatives**: positive candidates (``human``
+  and ``better``) carry ``annotations.errors: []`` and ``annotations.scores: null`` — they are
+  assumed-clean/claimed references with NO constructed gold MQM score (blind evaluation found
+  residual language-dependent errors in them). There is no ``gold_positive`` field.
 * Deterministic negative pool: for every base row (``human`` for all languages; ``better`` for
   non-English when present) a configured ordered subset of deterministic perturbations is applied
   to the base candidate text; each negative carries exact gold MQM errors + scores.
@@ -294,14 +298,19 @@ def build_human_rows(anchors: list[dict[str, Any]]) -> list[dict[str, Any]]:
             ann = {
                 "label_status": "anchor_reference" if is_en else "clean_seed_assumed",
                 "errors": [],
-                "scores": score_errors([], max(1, word_count(text))),
+                # Positives are assumed-clean/claimed reference texts, never constructed-gold MQM annotations:
+                # no gold MQM score is attached to human (or better) positives; only perturbed negatives carry gold.
+                "scores": None,
                 "note": (
                     "Clean English anchor article; reference text used ONLY as the source for BETTER improvements "
-                    "of the other languages (no BETTER tier for English)."
+                    "of the other languages (no BETTER tier for English). Assumed-clean reference with NO constructed "
+                    "gold MQM score or gold MQM annotation; residual errors may exist (blind MQM-judge evaluation "
+                    "found language-dependent background errors in every language)."
                     if is_en else
-                    "Human translation = current Wikipedia article revision (plain-text extract). Treated as the "
-                    "error-free clean seed and gold positive for the 'human' tier; not guaranteed MQM-clean in reality "
-                    "(MQM judge evaluation is Phase 2)."
+                    "Human translation = current Wikipedia article revision (plain-text extract). Assumed-clean seed "
+                    "and positive candidate for the 'human' tier with NO constructed gold MQM score or gold MQM "
+                    "annotation; residual errors may exist (blind MQM-judge evaluation found language-dependent "
+                    "background errors in every language)."
                 ),
             }
             row = {
@@ -447,7 +456,8 @@ def run_triplet_improvements(
         row["annotations"] = {
             "label_status": "agent_claimed_improvement", "errors": [], "scores": None,
             "note": "BETTER tier: claimed minimal-edit improvement over the human Wikipedia translation; edits carry "
-                    "rationales, pending independent MQM audit (Phase 2).",
+                    "rationales, pending independent MQM audit. Positive candidate with NO constructed gold MQM score "
+                    "or gold MQM annotation (residual errors may exist).",
         }
         row["schema_version"] = SCHEMA_VERSION
         _log_call(calls, request_id=rid, kind="improve", doc_id=did, op=None, status="accepted", resp=resp)
@@ -1258,12 +1268,17 @@ def _write_triplet_outputs(
         },
         "llm": llm_block,
         "label_trust": {
-            "anchor_reference": "English anchor article (clean reference; role 'anchor'; never a BETTER candidate)",
-            "clean_seed_assumed": "human Wikipedia article revision (human translation); treated as clean seed and gold "
-                                  "positive for the 'human' tier (not guaranteed MQM-clean in reality)",
+            "anchor_reference": "English anchor article (assumed-clean reference; role 'anchor'; never a BETTER "
+                                "candidate; no constructed gold MQM score or annotation)",
+            "clean_seed_assumed": "human Wikipedia article revision (human translation); assumed-clean seed/positive "
+                                  "for the 'human' tier with NO constructed gold MQM score or gold MQM annotation "
+                                  "(residual errors may exist; blind evaluation found background errors in every "
+                                  "language)",
             "agent_claimed_improvement": "BETTER minimal-edit improvement over the human translation against the English "
-                                         "anchor (non-English only); claimed, pending independent audit",
-            "gold_by_construction": "deterministic perturbation; error type/severity/span/score fixed by construction",
+                                         "anchor (non-English only); claimed, pending independent audit; positive "
+                                         "candidate with NO constructed gold MQM score or annotation",
+            "gold_by_construction": "deterministic perturbation (negatives only); error type/severity/span/score fixed "
+                                    "by construction — the only rows carrying constructed gold MQM annotations/scores",
         },
         "license": "CC BY-SA 4.0 (Wikipedia article revisions across 8 language wikis; attribution via per-record URLs and revision ids)",
         "counts": {
@@ -1325,6 +1340,7 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
     lines.append(f"- **English anchor:** `{manifest['anchor_lang']}` — English is the clean anchor reference (`role='anchor'`, `label_status='anchor_reference'`) and is used **only** to generate BETTER translations for the other languages. There is **no BETTER row for English**, and English only appears as source role `anchor` and positive tier `human`.")
     lines.append(f"- **Non-English source roles:** `human` or `better` (configured: {', '.join(manifest['config']['source_roles'])}); **positive tiers:** `human` or `better` (configured: {', '.join(manifest['config']['positive_tiers'])}), filtered by availability per doc/language.")
     lines.append(f"- **Anchors:** {manifest['counts']['total_anchors']} · **documents:** {manifest['counts']['total_documents']} (anchor × language) · **candidate rows:** {manifest['counts']['total_candidates']} · **triplets:** {manifest['counts']['total_triplets']}")
+    lines.append("- **Gold MQM annotations/scores exist ONLY on perturbed negatives** (`candidates.jsonl` perturbed rows and `triplets.jsonl` `gold_negative`). Positive candidates (`human`/`better`, including the English anchor) carry `annotations.errors: []` and `annotations.scores: null`: they are assumed-clean/claimed reference texts, **not** gold MQM annotations (blind evaluation found residual background errors in every language). There is no `gold_positive` field.")
     lines.append(f"- License: {manifest['license']} — see `LICENSE-DATA.md` and per-record URLs/revision ids.")
     lines.append("")
     lines.append("## Data source: current Wikipedia article revisions (not CX)")
@@ -1400,7 +1416,8 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
     lines.append("")
     lines.append("Each base row (`human` for all 8 languages; `better` for non-English where present) is perturbed with the configured ops. "
                  "Ops that cannot apply (e.g. `case_error`/`ne_swap`/`word_swap` on zh/ja, `sentence_truncate` without Latin clause starters) "
-                 "or land on non-prose/citation sentences are skipped; the remaining ops fill the pool. Gold errors/scores are by construction.")
+                 "or land on non-prose/citation sentences are skipped; the remaining ops fill the pool. Gold MQM errors/scores are by "
+                 "construction on perturbed negatives only; positives (`human`/`better`) carry no gold MQM annotations or scores.")
     lines.append("")
     op_header = ["lang", "base_tier", "base_rows", "pool min/median/max"] + [f"`{op}`" for op in negs["ops_config"]]
     op_rows = []
@@ -1550,8 +1567,9 @@ def render_triplets_reader(out_dir: Path) -> Path:
     parts.append("<div class='note'><b>Roles.</b> Source role <code>anchor</code> = English anchor article (only when source lang is en). "
                  "Non-English sources are <code>human</code> (Wikipedia translation) or <code>better</code> (LLM minimal-edit improvement against the English anchor). "
                  "Positive tier is the target candidate type (<code>human</code> or <code>better</code>; en target only <code>human</code>). "
-                 "Negatives are deterministic perturbations of the same base tier (gold MQM errors/scores by construction). "
-                 "English never has a BETTER candidate.</div>")
+                 "Positives (<code>human</code>/<code>better</code>) are assumed-clean/claimed texts with no constructed gold MQM score "
+                 "(residual errors may exist). Gold MQM annotations/scores exist only on negatives: deterministic perturbations of the "
+                 "same base tier, gold errors/scores by construction. English never has a BETTER candidate.</div>")
     # counts tables
     parts.append("<h3 class='sec-title'>Counts by pair (source→target)</h3>")
     langs = manifest["languages"]

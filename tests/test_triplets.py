@@ -597,8 +597,13 @@ def test_triplets_build_e2e_replay_and_validator(tmp_path, monkeypatch):
             assert r["role"] == "anchor" and r["annotations"]["label_status"] == "anchor_reference"
         else:
             assert r["role"] == "human" and r["annotations"]["label_status"] == "clean_seed_assumed"
+        # positives carry NO constructed gold MQM annotations/scores
+        assert r["annotations"]["errors"] == [] and r["annotations"]["scores"] is None
+        assert "NO constructed gold MQM score" in r["annotations"]["note"]
     for r in better:
         assert r["annotations"]["label_status"] == "agent_claimed_improvement"
+        assert r["annotations"]["errors"] == [] and r["annotations"]["scores"] is None
+        assert "NO constructed gold MQM score" in r["annotations"]["note"]
         assert r["provenance"]["request_id"] in IMPROVE_REQUEST_IDS
         assert r["provenance"]["prompt_version"] == IMPROVE_PROMPT_VERSION
         assert r["validation"]["reconstructs_improved_text"] is True and not r["validation"]["problems"]
@@ -607,8 +612,13 @@ def test_triplets_build_e2e_replay_and_validator(tmp_path, monkeypatch):
     # negatives: every base (24 human + 18 better) has >= 2 valid negatives; CJK/Russian draw on fewer ops
     pert = [r for r in rows if r["candidate_kind"] == "perturbed"]
     assert pert and all(r["annotations"]["label_status"] == "gold_by_construction" for r in pert)
+    assert all(r["annotations"]["errors"] and isinstance(r["annotations"]["scores"], dict) for r in pert)
+    assert all("penalty_total" in r["annotations"]["scores"] for r in pert)
     assert all(r["base_tier"] in ("human", "better") for r in pert)
     assert all(r["perturbation"] != "untranslated_insert" for r in pert)
+    # gold MQM annotations/scores live on perturbed negatives only; never a gold_positive field
+    assert all("gold_positive" not in r for r in rows)
+    assert not any("gold_positive" in json.dumps(r, ensure_ascii=False) for r in rows)
     for lg in LANGS:
         for tier in ("human", "better"):
             if tier not in manifest["negatives"]["pool_sizes"][lg]:
@@ -660,6 +670,7 @@ def test_triplets_build_e2e_replay_and_validator(tmp_path, monkeypatch):
         assert t["gold_negative"]["errors"] == neg_row["annotations"]["errors"]
         assert t["gold_negative"]["scores"] == neg_row["annotations"]["scores"]
         assert t["gold_negative"]["penalty_total"] == neg_row["annotations"]["scores"]["penalty_total"]
+        assert "gold_positive" not in t and "gold_positive" not in json.dumps(t, ensure_ascii=False)
         assert t["source_url"].startswith(f"https://{t['source_lang']}.wikipedia.org/")
         assert t["target_url"].startswith(f"https://{t['target_lang']}.wikipedia.org/")
         assert t["source_revision_id"] and t["target_revision_id"]
@@ -691,8 +702,16 @@ def test_triplets_build_e2e_replay_and_validator(tmp_path, monkeypatch):
     # reader/report exist and mention key facts
     html_text = (out / "reader.html").read_text(encoding="utf-8")
     assert "triplets-toy" in html_text and "anchor" in html_text and "better" in html_text
+    assert "no constructed gold MQM score" in html_text and "Gold MQM annotations/scores exist only on negatives" in html_text
     report = (out / "REPORT.md").read_text(encoding="utf-8")
-    assert "Wikipedia article revisions" in report and "No BETTER" in report or "no BETTER" in report
+    assert "Wikipedia article revisions" in report and ("No BETTER" in report or "no BETTER" in report)
+    assert "Gold MQM annotations/scores exist ONLY on perturbed negatives" in report
+    assert "gold_positive" in report  # states there is no gold_positive field
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert "NO constructed gold MQM score" in manifest["label_trust"]["clean_seed_assumed"]
+    assert "NO constructed gold MQM score" in manifest["label_trust"]["agent_claimed_improvement"]
+    assert "no constructed gold MQM score" in manifest["label_trust"]["anchor_reference"]
+    assert "negatives only" in manifest["label_trust"]["gold_by_construction"]
 
     validator = _load_validator()
     assert validator.validate(out) == []
@@ -870,6 +889,51 @@ def test_validator_negative_cases(valid_toy_dataset, tmp_path, monkeypatch):
     (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
     errs = validator.validate(d)
     assert any("sampling.n_pairs_sampled" in e for e in errs)
+
+    # 11. positive human row carrying a constructed gold/zero score must be rejected
+    d = _copy_dataset(valid_toy_dataset, tmp_path / "human_scores")
+    rows = _jsonl(d / "candidates.jsonl")
+    hrow = next(r for r in rows if r["candidate_kind"] == "human" and r["lang"] == "fr")
+    hrow["annotations"]["scores"] = {"error_count": 0, "penalty_total": 0.0, "words": 3}
+    hrow["annotations"]["errors"] = [{"type": "accuracy/omission", "severity": "minor", "weight": 1.0,
+                                      "span_start": 0, "span_end": 0, "span_text": "", "note": "x"}]
+    _write_jsonl(d / "candidates.jsonl", rows)
+    errs = validator.validate(d)
+    assert any("human row must have annotations.scores == None (positives have no gold MQM score)" in e for e in errs)
+    assert any("human row must have annotations.errors == []" in e for e in errs)
+
+    # 12. positive better row carrying a constructed gold/zero score must be rejected
+    d = _copy_dataset(valid_toy_dataset, tmp_path / "better_scores")
+    rows = _jsonl(d / "candidates.jsonl")
+    brow = next(r for r in rows if r["candidate_kind"] == "better")
+    brow["annotations"]["scores"] = {"error_count": 0, "penalty_total": 0.0, "words": 3}
+    _write_jsonl(d / "candidates.jsonl", rows)
+    errs = validator.validate(d)
+    assert any("better row must have annotations.scores == None (positives have no gold MQM score)" in e for e in errs)
+
+    # 13. forbidden gold_positive field on a triplet (and nested) must be rejected
+    d = _copy_dataset(valid_toy_dataset, tmp_path / "gold_positive")
+    trips = _jsonl(d / "triplets.jsonl")
+    trips[0]["gold_positive"] = {"penalty_total": 0.0, "error_count": 0, "errors": [], "scores": {"penalty_total": 0.0}}
+    _write_jsonl(d / "triplets.jsonl", trips)
+    errs = validator.validate(d)
+    assert any("forbidden field 'gold_positive' present" in e for e in errs)
+    assert any("triplet must not contain gold_positive" in e for e in errs)
+    # nested gold_positive (e.g. under manifest or candidates) is caught too
+    d = _copy_dataset(valid_toy_dataset, tmp_path / "gold_positive_nested")
+    rows = _jsonl(d / "candidates.jsonl")
+    next(r for r in rows if r["candidate_kind"] == "human")["annotations"]["gold_positive"] = {"scores": None}
+    _write_jsonl(d / "candidates.jsonl", rows)
+    errs = validator.validate(d)
+    assert any("candidates.jsonl: forbidden field 'gold_positive' present" in e for e in errs)
+
+    # 14. triplet missing gold_negative must be rejected
+    d = _copy_dataset(valid_toy_dataset, tmp_path / "missing_gold_negative")
+    trips = _jsonl(d / "triplets.jsonl")
+    del trips[0]["gold_negative"]
+    _write_jsonl(d / "triplets.jsonl", trips)
+    errs = validator.validate(d)
+    assert any("triplet missing gold_negative" in e for e in errs)
 
 
 # ------------------------------------------------------------------------------------------------

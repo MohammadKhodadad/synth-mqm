@@ -940,6 +940,229 @@ def _by_tier_pick(by_tier: list[dict[str, Any]], tier: str) -> dict[str, Any] | 
 
 
 # -------------------------------------------------------------------------------------------------
+# Joined pair-level export (one row per unique judged (source_lang, target_lang, source, target))
+# -------------------------------------------------------------------------------------------------
+
+
+JUDGED_PAIRS_SCHEMA_VERSION = "1.0"
+
+
+def _usage_sort_key(usage: dict[str, Any]) -> str:
+    return json.dumps(usage, sort_keys=True, ensure_ascii=False)
+
+
+def build_judged_pairs(dataset_dir: Path, evaluation_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Join a triplet dataset with its evaluation results into one row per unique judged pair.
+
+    Every occurrence (140 triplet positives + 140 triplet negatives + 35 direct human + 35 direct
+    better = 350) is re-keyed from the dataset texts with ``judge_input_key`` and must match its
+    evaluation result's judge key (stale/mismatched evaluations raise ``ValueError``). Occurrences
+    sharing a judge key are merged into one row with sorted unique ``source_record_ids`` /
+    ``candidate_record_ids`` and a sorted ``usages`` list. Unjudged/failed evaluation rows raise
+    (never silently dropped). Rows are sorted by ``judge_key``.
+    """
+    dataset_dir, evaluation_dir = Path(dataset_dir), Path(evaluation_dir)
+    data = load_triplet_dataset(dataset_dir)
+    triplets = data["triplets"]
+    cand_by_id = data["candidates"]
+    docs = data["docs"]
+    summary_path = evaluation_dir / "summary.json"
+    trip_results_path = evaluation_dir / "results" / "triplets.jsonl"
+    direct_results_path = evaluation_dir / "results" / "direct_human_vs_better.jsonl"
+    for p in (summary_path, trip_results_path, direct_results_path):
+        if not p.exists():
+            raise ValueError(f"evaluation artifact missing: {p}")
+    eval_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    prompt_version = str(eval_summary.get("judge_prompt_version") or "")
+    if not prompt_version:
+        raise ValueError(f"{summary_path}: missing judge_prompt_version")
+    trip_results = _read_jsonl(trip_results_path)
+    direct_results = _read_jsonl(direct_results_path)
+    trip_by_id = {str(r.get("triplet_id")): r for r in trip_results}
+    if len(trip_by_id) != len(trip_results):
+        raise ValueError("duplicate triplet_id in evaluation results")
+    dataset_trip_ids = {str(t["triplet_id"]) for t in triplets}
+    if set(trip_by_id) != dataset_trip_ids:
+        missing = sorted(dataset_trip_ids - set(trip_by_id))[:3]
+        extra = sorted(set(trip_by_id) - dataset_trip_ids)[:3]
+        raise ValueError(f"evaluation results do not match dataset triplets (missing={missing}, extra={extra})")
+
+    pairs: dict[str, dict[str, Any]] = {}
+
+    def add_occurrence(
+        *, judge_key: str, source_lang: str, target_lang: str, source_text: str, target_text: str,
+        source_record_id: str, candidate_record_id: str, usage: dict[str, Any], result_row: dict[str, Any],
+        score_field: str, errors_field: str, prov_field: str, request_id_field: str,
+    ) -> None:
+        srow = cand_by_id.get(source_record_id)
+        crow = cand_by_id.get(candidate_record_id)
+        if srow is None or crow is None:
+            raise ValueError(f"usage {usage}: missing candidate record (source={source_record_id!r}, target={candidate_record_id!r})")
+        if str(srow.get("candidate_text")) != source_text or str(srow.get("lang")) != source_lang:
+            raise ValueError(f"usage {usage}: dataset source record {source_record_id!r} text/lang does not match")
+        if str(crow.get("candidate_text")) != target_text or str(crow.get("lang")) != target_lang:
+            raise ValueError(f"usage {usage}: dataset target record {candidate_record_id!r} text/lang does not match")
+        expected_key = judge_input_key(source_lang, target_lang, source_text, target_text)
+        if expected_key != judge_key:
+            raise ValueError(
+                f"usage {usage}: evaluation judge key {judge_key!r} does not match dataset texts ({expected_key!r}); "
+                "evaluation appears stale relative to the dataset"
+            )
+        if not result_row.get("judged") or result_row.get(score_field) is None:
+            raise ValueError(
+                f"usage {usage}: evaluation occurrence was not judged successfully (judge_key {judge_key!r}): "
+                f"{result_row.get('failure') or 'no judge_score'}"
+            )
+        score = result_row[score_field]
+        errors = result_row[errors_field]
+        prov = result_row[prov_field] or {}
+        request_id = result_row[request_id_field]
+        entry = pairs.get(judge_key)
+        if entry is None:
+            entry = {
+                "judge_key": judge_key,
+                "judge_prompt_version": prompt_version,
+                "schema_version": JUDGED_PAIRS_SCHEMA_VERSION,
+                "source_lang": source_lang,
+                "target_lang": target_lang,
+                "source_text": source_text,
+                "target_text": target_text,
+                "source_record_ids": set(),
+                "candidate_record_ids": set(),
+                "usages": [],
+                "judge_score": score,
+                "judge_errors": errors,
+                "judge_provenance": {
+                    "request_id": request_id,
+                    "provider": prov.get("provider"),
+                    "model": prov.get("model"),
+                    "cached": bool(prov.get("cached")),
+                    "attempts": prov.get("attempts"),
+                    "cost_usd": prov.get("cost_usd"),
+                    "usage": prov.get("usage"),
+                },
+            }
+            pairs[judge_key] = entry
+        else:
+            if (entry["source_lang"], entry["target_lang"], entry["source_text"], entry["target_text"]) != (
+                source_lang, target_lang, source_text, target_text
+            ):
+                raise ValueError(f"usage {usage}: judge_key collision with differing language/text")
+            if entry["judge_score"] != score or entry["judge_errors"] != errors:
+                raise ValueError(f"usage {usage}: repeated judge_key {judge_key!r} has inconsistent judge score/errors")
+            if entry["judge_provenance"]["request_id"] != request_id:
+                raise ValueError(f"usage {usage}: repeated judge_key {judge_key!r} has inconsistent request_id")
+        entry["source_record_ids"].add(str(source_record_id))
+        entry["candidate_record_ids"].add(str(candidate_record_id))
+        entry["usages"].append(usage)
+
+    for t in triplets:
+        tid = str(t["triplet_id"])
+        r = trip_by_id[tid]
+        s, g = str(t["source_lang"]), str(t["target_lang"])
+        src = str(t["source_text"])
+        for side, target_field, cand_id_field, score_field, errors_field, prov_field, rid_field in (
+            ("positive", "positive_text", "positive_record_id", "positive_judge_score", "positive_judge_errors",
+             "positive_provenance", "positive_request_id"),
+            ("negative", "negative_text", "negative_record_id", "negative_judge_score", "negative_judge_errors",
+             "negative_provenance", "negative_request_id"),
+        ):
+            add_occurrence(
+                judge_key=str(r[f"{side}_judge_key"]), source_lang=s, target_lang=g,
+                source_text=src, target_text=str(t[target_field]),
+                source_record_id=str(t["source_record_id"]), candidate_record_id=str(t[cand_id_field]),
+                usage={"triplet_id": tid, "side": side}, result_row=r,
+                score_field=score_field, errors_field=errors_field, prov_field=prov_field, request_id_field=rid_field,
+            )
+
+    seen_direct: set[tuple[str, str]] = set()
+    for r in direct_results:
+        aid, lg = str(r["anchor_id"]), str(r["lang"])
+        if (aid, lg) in seen_direct:
+            raise ValueError(f"duplicate direct result for {aid}:{lg}")
+        seen_direct.add((aid, lg))
+        en_doc = docs.get(f"{aid}:en")
+        if en_doc is None:
+            raise ValueError(f"direct result {aid}:{lg}: missing English anchor document {aid}:en")
+        en_text = str(en_doc["text"])
+        for tier, score_field, errors_field, prov_field, rid_field, key_field, rec_field in (
+            ("human", "human_judge_score", "human_judge_errors", "human_provenance", "human_request_id",
+             "human_judge_key", "human_record_id"),
+            ("better", "better_judge_score", "better_judge_errors", "better_provenance", "better_request_id",
+             "better_judge_key", "better_record_id"),
+        ):
+            candidate_id = f"{aid}:{lg}:{tier}"
+            if str(r.get(rec_field) or "") != candidate_id:
+                raise ValueError(f"direct result {aid}:{lg}: {rec_field} {r.get(rec_field)!r} != {candidate_id!r}")
+            crow = cand_by_id.get(candidate_id)
+            if crow is None:
+                raise ValueError(f"direct result {aid}:{lg}: missing candidate record {candidate_id}")
+            add_occurrence(
+                judge_key=str(r[key_field]), source_lang="en", target_lang=lg,
+                source_text=en_text, target_text=str(crow["candidate_text"]),
+                source_record_id=f"{aid}:en:human", candidate_record_id=candidate_id,
+                usage={"direct_anchor_id": aid, "target_lang": lg, "tier": tier}, result_row=r,
+                score_field=score_field, errors_field=errors_field, prov_field=prov_field, request_id_field=rid_field,
+            )
+
+    rows: list[dict[str, Any]] = []
+    seen_usages: set[str] = set()
+    for key in sorted(pairs):
+        e = pairs[key]
+        usages = sorted(e["usages"], key=_usage_sort_key)
+        for u in usages:
+            uk = _usage_sort_key(u)
+            if uk in seen_usages:
+                raise ValueError(f"duplicate usage reference {uk}")
+            seen_usages.add(uk)
+        rows.append({
+            **e,
+            "source_record_ids": sorted(e["source_record_ids"]),
+            "candidate_record_ids": sorted(e["candidate_record_ids"]),
+            "usages": usages,
+        })
+
+    total_occurrences = 2 * len(triplets) + 2 * len(direct_results)
+    counted = sum(len(r["usages"]) for r in rows)
+    if counted != total_occurrences:
+        raise ValueError(f"usage accounting mismatch: {counted} != {total_occurrences}")
+    stats = {
+        "dataset": dataset_dir.name, "dataset_dir": str(dataset_dir), "evaluation_dir": str(evaluation_dir),
+        "judge_prompt_version": prompt_version,
+        "judge_system_prompt_sha256": eval_summary.get("judge_system_prompt_sha256"),
+        "triplets": len(triplets), "direct_docs": len(direct_results),
+        "total_occurrences": total_occurrences,
+        "triplet_positive_occurrences": len(triplets), "triplet_negative_occurrences": len(triplets),
+        "direct_human_occurrences": len(direct_results), "direct_better_occurrences": len(direct_results),
+        "unique_judged_pairs": len(rows),
+        "duplicates_collapsed": total_occurrences - len(rows),
+        "triplet_usages": sum(1 for r in rows for u in r["usages"] if "triplet_id" in u),
+        "direct_usages": sum(1 for r in rows for u in r["usages"] if "direct_anchor_id" in u),
+        "multi_usage_pairs": sum(1 for r in rows if len(r["usages"]) > 1),
+        "max_usages_per_pair": max((len(r["usages"]) for r in rows), default=0),
+    }
+    meta = eval_summary.get("inputs") or {}
+    for stat_key, meta_key in (("unique_judged_pairs", "unique_judge_inputs"),
+                               ("total_occurrences", "total_occurrences"),
+                               ("duplicates_collapsed", "duplicates_collapsed")):
+        if meta.get(meta_key) is not None and stats[stat_key] != meta[meta_key]:
+            raise ValueError(f"dedupe count mismatch vs evaluation summary.inputs.{meta_key}: {stats[stat_key]} != {meta[meta_key]}")
+    return rows, stats
+
+
+def write_judged_pairs(rows: list[dict[str, Any]], out_path: Path) -> Path:
+    """Write judged_pairs.jsonl deterministically (sorted by judge_key; LF newlines; atomic replace)."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(f".{out_path.name}.tmp")
+    with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+        for r in sorted(rows, key=lambda x: str(x["judge_key"])):
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    tmp.replace(out_path)
+    return out_path
+
+
+# -------------------------------------------------------------------------------------------------
 # Markdown rendering
 # -------------------------------------------------------------------------------------------------
 
