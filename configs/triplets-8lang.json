@@ -39,9 +39,7 @@
   },
   "multi_perturbation": {
     "enabled": true,
-    "count": 80,
-    "min_errors": 2,
-    "max_errors": 3,
+    "counts": {"1": "all", "2": 1000, "3": 500, "4": 250},
     "ops": [
       "char_typo",
       "word_drop",
@@ -71,6 +69,7 @@
       "word_drop",
       "word_swap",
       "punct_delete",
+      "punct_add",
       "sentence_delete",
       "sentence_duplicate",
       "sentence_truncate",

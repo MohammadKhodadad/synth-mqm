@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import random
 import shutil
 import sys
@@ -969,9 +970,12 @@ def test_export_triplets_dataset_deterministic_and_verified(valid_toy_dataset, t
 def test_triplets_multi_and_evaluation_config_validation(tmp_path):
     cfg = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang.json")
     mp = cfg["multi_perturbation"]
-    assert mp["enabled"] is True and mp["count"] == 80
-    assert mp["min_errors"] == 2 and mp["max_errors"] == 3 and mp["seed"] == 13
+    assert mp["enabled"] is True
+    assert mp["counts"] == {"1": "all", "2": 1000, "3": 500, "4": 250}
+    assert "count" not in mp and "min_errors" not in mp and "max_errors" not in mp
+    assert mp["seed"] == 13
     assert len(mp["ops"]) == 14 and "punct_add" in mp["ops"] and "untranslated_insert" not in mp["ops"]
+    assert cfg["triplets"]["negative_ops"] == mp["ops"]  # unified ops in counts mode
     assert cfg["triplets"]["multi_negatives_per_positive"] == 1
     ev = cfg["evaluation"]
     assert ev["sample_triplets"] == 60 and ev["sample_direct_pairs"] == 20 and ev["sample_seed"] == 13
@@ -996,11 +1000,12 @@ def test_triplets_multi_and_evaluation_config_validation(tmp_path):
         p.write_text(json.dumps(base), encoding="utf-8")
         return p
 
-    # backward-compatible defaults when new blocks are omitted
+    # backward-compatible legacy defaults when new blocks are omitted (no counts key)
     default_cfg = triplets.load_triplets_config(_bad())
     dmp = default_cfg["multi_perturbation"]
     assert dmp["enabled"] is False and dmp["count"] == 0 and dmp["min_errors"] == 2 and dmp["max_errors"] == 3
     assert dmp["seed"] == 13 and set(dmp["ops"]) == set(triplets.DEFAULT_NEGATIVE_OPS)
+    assert "counts" not in dmp
     assert default_cfg["triplets"]["multi_negatives_per_positive"] == 0
     dev = default_cfg["evaluation"]
     assert dev["sample_triplets"] is None and dev["sample_direct_pairs"] is None
@@ -1009,13 +1014,47 @@ def test_triplets_multi_and_evaluation_config_validation(tmp_path):
     ev0 = triplets.load_triplets_config(_bad(evaluation={"sample_triplets": 0, "sample_direct_pairs": -3}))
     assert ev0["evaluation"]["sample_triplets"] is None and ev0["evaluation"]["sample_direct_pairs"] is None
 
-    # minimal valid enabled multi config
+    # minimal valid legacy enabled multi config (count/min/max) still works
     ok_multi = triplets.load_triplets_config(_bad(**{
         "multi_perturbation": {"enabled": True, "count": 5, "min_errors": 2, "max_errors": 3,
                                "ops": ["char_typo", "word_drop", "punct_add"], "seed": 99},
         "triplets.multi_negatives_per_positive": 1,
     }))
     assert ok_multi["multi_perturbation"]["enabled"] is True and ok_multi["triplets"]["multi_negatives_per_positive"] == 1
+    assert ok_multi["multi_perturbation"]["count"] == 5 and ok_multi["multi_perturbation"]["min_errors"] == 2
+
+    # minimal valid counts config; triplets.negative_ops auto-unifies when omitted from raw
+    counts_ops = ["char_typo", "word_drop", "punct_add"]
+    cfg_path = tmp_path / "counts-raw.json"
+    raw_counts = {
+        "name": "counts", "languages": list(LANGS), "seed": 13,
+        "acquisition": {"source": "wikipedia_pages", "titles": ["X"], "topics": {}},
+        "triplets": {"source_roles": ["human", "better"], "positive_tiers": ["human", "better"],
+                     "pairs_per_anchor": 4, "negatives_per_positive": 2, "multi_negatives_per_positive": 1},
+        "multi_perturbation": {"enabled": True, "counts": {"1": "all", "2": 0, "3": 12}, "ops": counts_ops, "seed": 7},
+        "llm": {"backend": "openai", "model": "gpt-6-luna", "reasoning_effort": "low"},
+    }
+    cfg_path.write_text(json.dumps(raw_counts), encoding="utf-8")
+    ok_counts = triplets.load_triplets_config(cfg_path)
+    assert ok_counts["multi_perturbation"] == {
+        "enabled": True, "counts": {"1": "all", "2": 0, "3": 12}, "ops": counts_ops, "seed": 7,
+    }
+    assert ok_counts["triplets"]["negative_ops"] == counts_ops
+    assert triplets.is_counts_mode(ok_counts) is True
+
+    # duplicate JSON keys are rejected (json.loads object_pairs_hook)
+    dup_path = tmp_path / "dup-counts.json"
+    dup_path.write_text(
+        '{"name":"dup","languages":[' + ",".join(f'"{x}"' for x in LANGS) + '],"seed":13,'
+        '"acquisition":{"source":"wikipedia_pages","titles":["X"],"topics":{}},'
+        '"triplets":{"source_roles":["human"],"positive_tiers":["human"],"pairs_per_anchor":4,'
+        '"negatives_per_positive":2,"negative_ops":["char_typo","word_drop"]},'
+        '"multi_perturbation":{"enabled":true,"counts":{"2":1,"2":2},"ops":["char_typo","word_drop"],"seed":13},'
+        '"llm":{"backend":"openai","model":"gpt-6-luna","reasoning_effort":"low"}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        triplets.load_triplets_config(dup_path)
 
     bad_cases = [
         ({"multi_perturbation": []}, "multi_perturbation must be a JSON object"),
@@ -1042,6 +1081,83 @@ def test_triplets_multi_and_evaluation_config_validation(tmp_path):
     for mut, pat in bad_cases:
         with pytest.raises(ValueError, match=pat):
             triplets.load_triplets_config(_bad(**mut))
+
+    # counts-specific validation errors
+    def _bad_counts(counts=None, ops=None, **extra):
+        raw = {
+            "name": "badc", "languages": list(LANGS), "seed": 13,
+            "acquisition": {"source": "wikipedia_pages", "titles": ["X"], "topics": {}},
+            "triplets": {"source_roles": ["human", "better"], "positive_tiers": ["human", "better"],
+                         "pairs_per_anchor": 4, "negatives_per_positive": 2,
+                         "negative_ops": list(ops) if ops is not None else list(counts_ops)},
+            "multi_perturbation": {"enabled": True, "counts": counts, "ops": list(ops) if ops is not None else list(counts_ops), "seed": 13},
+            "llm": {"backend": "openai", "model": "gpt-6-luna", "reasoning_effort": "low"},
+        }
+        raw["multi_perturbation"].update(extra)
+        p = tmp_path / f"badc-{len(list(tmp_path.glob('badc-*.json')))}.json"
+        p.write_text(json.dumps(raw), encoding="utf-8")
+        return triplets.load_triplets_config(p)
+
+    cbad = [
+        ({"counts": None}, {}, "must be a non-empty JSON object"),
+        ({"counts": []}, {}, "must be a non-empty JSON object"),
+        ({"counts": {}}, {}, "must be a non-empty JSON object"),
+        ({"counts": {"0": 1}}, {}, "key .* invalid"),
+        ({"counts": {"01": 1}}, {}, "key .* invalid"),
+        ({"counts": {"1.0": 1}}, {}, "key .* invalid"),
+        ({"counts": {"x": 1}}, {}, "key .* invalid"),
+        ({"counts": {"-1": 1}}, {}, "key .* invalid"),
+        ({"counts": {"4": 1}}, {}, "exceeds len\\(multi_perturbation.ops\\)"),
+        ({"counts": {"1": "all", "2": -1}}, {}, "must be 'all' or a non-negative integer"),
+        ({"counts": {"2": 1.5}}, {}, "must be 'all' or a non-negative integer"),
+        ({"counts": {"2": True}}, {}, "must be 'all' or a non-negative integer"),
+        ({"counts": {"2": "ALL"}}, {}, "must be 'all' or a non-negative integer"),
+        ({"counts": {"2": None}}, {}, "must be 'all' or a non-negative integer"),
+        ({"counts": {"1": "all"}, "count": 3}, {}, "cannot be combined with legacy"),
+        ({"counts": {"1": "all"}, "min_errors": 2}, {}, "cannot be combined with legacy"),
+        ({"counts": {"1": "all"}, "max_errors": 3}, {}, "cannot be combined with legacy"),
+        ({"counts": {"1": "all"}, "bogus": 1}, {}, "unknown multi_perturbation config key"),
+        ({"counts": {"1": "all"}, "seed": "x"}, {}, "multi_perturbation.seed must be an integer"),
+        ({"counts": {"1": "all"}}, {"ops": ["char_typo", "char_typo", "word_drop"]}, "duplicates"),
+        ({"counts": {"1": "all"}}, {"ops": ["char_typo", "bogus"]}, "unknown (negative_ops|multi_perturbation.ops)"),
+        ({"counts": {"1": "all"}}, {"ops": ["char_typo", "untranslated_insert"]}, "untranslated_insert"),
+    ]
+    for mut, extra_ops, pat in cbad:
+        counts = mut.get("counts")
+        ops = extra_ops.get("ops") if extra_ops else None
+        rest = {k: v for k, v in mut.items() if k != "counts" and k != "ops"}
+        with pytest.raises(ValueError, match=pat):
+            _bad_counts(counts, ops, **rest)
+    # explicit legacy keys in raw multi_perturbation with counts are rejected (raw key check)
+    raw_legacy_counts = {
+        "name": "badleg", "languages": list(LANGS), "seed": 13,
+        "acquisition": {"source": "wikipedia_pages", "titles": ["X"], "topics": {}},
+        "triplets": {"source_roles": ["human", "better"], "positive_tiers": ["human", "better"],
+                     "pairs_per_anchor": 4, "negatives_per_positive": 2, "negative_ops": counts_ops},
+        "multi_perturbation": {"enabled": True, "counts": {"1": "all"}, "count": 5,
+                               "ops": counts_ops, "seed": 13},
+        "llm": {"backend": "openai", "model": "gpt-6-luna", "reasoning_effort": "low"},
+    }
+    p_leg = tmp_path / "badleg.json"
+    p_leg.write_text(json.dumps(raw_legacy_counts), encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot be combined with legacy"):
+        triplets.load_triplets_config(p_leg)
+    # mismatched explicit triplets.negative_ops in counts mode is rejected
+    raw_mismatch = json.loads(p_leg.read_text(encoding="utf-8"))
+    raw_mismatch["multi_perturbation"] = {"enabled": True, "counts": {"1": "all"}, "ops": counts_ops, "seed": 13}
+    raw_mismatch["triplets"]["negative_ops"] = ["char_typo", "word_drop"]
+    p_mm = tmp_path / "badmismatch.json"
+    p_mm.write_text(json.dumps(raw_mismatch), encoding="utf-8")
+    with pytest.raises(ValueError, match="negative_ops must equal multi_perturbation.ops"):
+        triplets.load_triplets_config(p_mm)
+    # enabled must be boolean in counts mode
+    raw_bool = json.loads(p_mm.read_text(encoding="utf-8"))
+    raw_bool["triplets"]["negative_ops"] = counts_ops
+    raw_bool["multi_perturbation"]["enabled"] = "yes"
+    p_bool = tmp_path / "badbool.json"
+    p_bool.write_text(json.dumps(raw_bool), encoding="utf-8")
+    with pytest.raises(ValueError, match="multi_perturbation.enabled must be a boolean"):
+        triplets.load_triplets_config(p_bool)
 
 
 def _mini_multi_fixture():
@@ -1367,3 +1483,277 @@ def test_validator_multi_negative_tamper_cases(tmp_path, monkeypatch):
     (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
     verrs = validator.validate(d)
     assert any("multi_perturbation.enabled != config.multi_perturbation.enabled" in e for e in verrs)
+
+
+# ------------------------------------------------------------------------------------------------
+# Per-error-count negatives (counts mode): all / numeric / no repetition / shortfall / legacy
+# ------------------------------------------------------------------------------------------------
+
+
+COUNTS_TEST_OPS = ["punct_delete", "sentence_delete", "sentence_duplicate", "num_swap"]
+
+
+def _counts_cfg(ops, counts, *, seed=13):
+    return {"multi_perturbation": {"enabled": True, "counts": dict(counts), "ops": list(ops), "seed": seed}}
+
+
+def test_counts_negative_generation_all_numeric_and_shortfall():
+    anchors, base_rows, langs, _ = _mini_multi_fixture()
+    ops = list(COUNTS_TEST_OPS)
+    cfg_all = _counts_cfg(ops, {"1": "all", "2": "all"})
+    rows, info = triplets.build_counts_negative_rows(anchors, base_rows, langs, cfg_all, 13)
+    rows_b, info_b = triplets.build_counts_negative_rows(anchors, base_rows, langs, cfg_all, 13)
+    assert rows == rows_b and info == info_b
+    per = info["multi_perturbation"]["per_n"]
+    assert info["per_n"] is per and info["multi_perturbation"]["counts"] == {"1": "all", "2": "all"}
+    assert info["mode"] == "counts" and info["ops_config"] == ops
+    for n_key in ("1", "2"):
+        st = per[n_key]
+        assert st["mode"] == "all" and st["value"] == "all" and st["requested"] == "all"
+        assert st["shortfall"] == 0 and st["exhausted"] is True and st["discarded_unselected"] == 0
+        assert st["base_rows_total"] == len(base_rows)
+        assert st["total_possible_combinations"] == len(base_rows) * math.comb(len(ops), int(n_key))
+        assert st["combinations_attempted"] == st["total_possible_combinations"]
+        assert st["attempts_total"] == st["generated"] + st["discarded_unselected"] + sum(st["skip_counts"].values())
+        assert st["valid_pool_size"] == st["generated"]
+        assert sum(st["per_base_counts"].values()) == st["generated"]
+        assert sum(st["per_base_attempts"].values()) == st["attempts_total"]
+        assert sum(st["per_base_combinations_attempted"].values()) == st["combinations_attempted"]
+        assert st["ops_combo_counts"] and sum(st["ops_combo_counts"].values()) == st["generated"]
+        assert st["k_distribution"] == ({str(n_key): st["generated"]} if st["generated"] else {})
+        assert st["bases_covered"] == sum(1 for v in st["per_base_counts"].values() if v > 0)
+    # n=1 "all" enumerates every single op on every base (our 4 test ops all apply on the mini fixture)
+    assert per["1"]["generated"] == len(base_rows) * len(ops) == 24
+    assert per["2"]["generated"] > 0 and per["2"]["generated"] <= per["2"]["total_possible_combinations"]
+    # No repetition: unique record id, unique (base, canonical op-subset), unique text per base
+    rows_single = [r for r in rows if r["complexity"] == "single"]
+    rows_multi = [r for r in rows if r["complexity"] == "multi"]
+    assert len(rows_single) == per["1"]["generated"] and len(rows_multi) == per["2"]["generated"]
+    assert len({r["record_id"] for r in rows}) == len(rows)
+    seen_subsets = set()
+    seen_texts: dict[str, set[str]] = {}
+    base_text = {b["record_id"]: b["candidate_text"] for b in base_rows}
+    for r in rows:
+        n = r["n_injected_errors"]
+        assert len(r["perturbation_ops"]) == n and len(r["annotations"]["errors"]) == n
+        assert r["perturbation_ops"] == sorted(r["perturbation_ops"], key=ops.index)  # canonical order
+        assert r["perturbation"] == "+".join(r["perturbation_ops"]) if n >= 2 else r["perturbation"] == r["perturbation_ops"][0]
+        key = (r["base_record_id"], tuple(r["perturbation_ops"]))
+        assert key not in seen_subsets
+        seen_subsets.add(key)
+        texts = seen_texts.setdefault(r["base_record_id"], set())
+        assert r["candidate_text"] not in texts
+        texts.add(r["candidate_text"])
+        assert r["candidate_text"] != base_text[r["base_record_id"]]
+        assert abs(r["annotations"]["scores"]["penalty_total"] - sum(e["weight"] for e in r["annotations"]["errors"])) < 1e-9
+        spans = sorted((e["span_start"], e["span_end"]) for e in r["annotations"]["errors"])
+        for (s1, e1), (s2, e2) in zip(spans, spans[1:], strict=False):
+            assert not triplets.spans_conflict(s1, e1, s2, e2)
+    # n=1 schema is single; n=2 schema is multi with canonical ordered ops
+    assert all(r["complexity"] == "single" and r["record_id"].endswith(":neg_" + r["perturbation"]) for r in rows_single)
+    assert all(r["complexity"] == "multi" and r["record_id"].split(":")[-1].startswith("multi_") for r in rows_multi)
+
+    # Numeric counts: seeded without replacement; n=1 builds valid pool then samples N
+    cfg_num = _counts_cfg(ops, {"1": 3, "2": 4, "3": 999})
+    nrows, ninfo = triplets.build_counts_negative_rows(anchors, base_rows, langs, cfg_num, 13)
+    nrows_b, ninfo_b = triplets.build_counts_negative_rows(anchors, base_rows, langs, cfg_num, 13)
+    assert nrows == nrows_b and ninfo == ninfo_b
+    nper = ninfo["multi_perturbation"]["per_n"]
+    s1 = nper["1"]
+    assert s1["mode"] == "numeric" and s1["value"] == 3 and s1["requested"] == 3
+    assert s1["generated"] == 3 and s1["shortfall"] == 0 and s1["exhausted"] is False
+    assert s1["total_possible_combinations"] == len(base_rows) * len(ops)
+    assert s1["combinations_attempted"] == s1["total_possible_combinations"]
+    assert s1["valid_pool_size"] == s1["generated"] + s1["discarded_unselected"] == 24
+    assert s1["discarded_unselected"] == 21
+    assert s1["attempts_total"] == s1["generated"] + s1["discarded_unselected"] + sum(s1["skip_counts"].values())
+    assert 1 <= s1["bases_covered"] <= 3
+    s2 = nper["2"]
+    assert s2["mode"] == "numeric" and s2["generated"] == 4 and s2["requested"] == 4
+    assert s2["shortfall"] == 0 and s2["exhausted"] is False
+    assert s2["discarded_unselected"] == 0 and s2["valid_pool_size"] == 4
+    assert s2["attempts_total"] == s2["generated"] + sum(s2["skip_counts"].values())
+    assert 1 <= s2["bases_covered"] <= 4
+    assert s2["combinations_attempted"] <= s2["total_possible_combinations"]
+    # shortfall/exhausted honest: n=3 has at most 4*6=24 combinations, request 999 impossible
+    s3 = nper["3"]
+    assert s3["mode"] == "numeric" and s3["requested"] == 999
+    assert s3["total_possible_combinations"] == len(base_rows) * math.comb(len(ops), 3) == 24
+    assert s3["combinations_attempted"] == 24
+    assert s3["generated"] < 999 and s3["shortfall"] == 999 - s3["generated"] and s3["exhausted"] is True
+    assert s3["attempts_total"] == s3["generated"] + s3["discarded_unselected"] + sum(s3["skip_counts"].values())
+    assert len([r for r in nrows if r["n_injected_errors"] == 3]) == s3["generated"]
+    # uniqueness/no repetition for numeric rows too
+    seen_subsets2 = set()
+    texts2: dict[str, set[str]] = {}
+    for r in nrows:
+        assert len(r["perturbation_ops"]) == r["n_injected_errors"] == len(r["annotations"]["errors"])
+        assert r["perturbation_ops"] == sorted(r["perturbation_ops"], key=ops.index)
+        key = (r["base_record_id"], tuple(r["perturbation_ops"]))
+        assert key not in seen_subsets2
+        seen_subsets2.add(key)
+        ts = texts2.setdefault(r["base_record_id"], set())
+        assert r["candidate_text"] not in ts
+        ts.add(r["candidate_text"])
+    # Different seed is deterministic per seed and changes the n>=2 sample
+    cfg_seed2 = _counts_cfg(ops, {"1": 3, "2": 4, "3": 999}, seed=99)
+    nrows2, _ = triplets.build_counts_negative_rows(anchors, base_rows, langs, cfg_seed2, 13)
+    assert nrows2 != nrows
+    # N=0 generates nothing for that n; disabled counts mode generates nothing at all
+    zrows, zinfo = triplets.build_counts_negative_rows(anchors, base_rows, langs, _counts_cfg(ops, {"1": 0, "2": 0}), 13)
+    assert zrows == []
+    for st in zinfo["multi_perturbation"]["per_n"].values():
+        assert st["generated"] == 0 and st["shortfall"] == 0 and st["attempts_total"] == 0 and st["combinations_attempted"] == 0
+        assert st["exhausted"] is False
+    off_cfg = _counts_cfg(ops, {"1": "all", "2": 5})
+    off_cfg["multi_perturbation"]["enabled"] = False
+    orows, oinfo = triplets.build_counts_negative_rows(anchors, base_rows, langs, off_cfg, 13)
+    assert orows == []
+    assert oinfo["multi_perturbation"]["enabled"] is False and oinfo["multi_perturbation"]["total_generated"] == 0
+    assert all(st["generated"] == 0 and st.get("disabled") is True for st in oinfo["multi_perturbation"]["per_n"].values())
+
+
+def test_triplets_build_e2e_counts_mode_and_validator(tmp_path, monkeypatch):
+    fixture = _write_replay_fixture(tmp_path, anchors_n=2)
+    ops = list(COUNTS_TEST_OPS)
+    patch = {
+        "multi_perturbation": {"enabled": True, "counts": {"1": "all", "2": "all"}, "ops": ops, "seed": 13},
+        "triplets": {"multi_negatives_per_positive": 1, "negative_ops": ops},
+        "evaluation": {"sample_triplets": 6, "sample_direct_pairs": 2, "sample_seed": 13,
+                       "stratify_by": ["source_role", "positive_tier", "negative_complexity", "target_lang"]},
+    }
+    out = _build_toy(tmp_path, monkeypatch, anchors_n=2, fixture=fixture, patch=patch)
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    rows = _jsonl(out / "candidates.jsonl")
+    trips = _jsonl(out / "triplets.jsonl")
+    mp = manifest["config"]["multi_perturbation"]
+    assert mp == {"enabled": True, "counts": {"1": "all", "2": "all"}, "ops": ops, "seed": 13}
+    assert manifest["config"]["negative_ops"] == ops
+    assert manifest["negatives"]["mode"] == "counts"
+    mneg = manifest["negatives"]["multi_perturbation"]
+    assert mneg["mode"] == "counts" and mneg["enabled"] is True and mneg["counts"] == {"1": "all", "2": "all"}
+    assert mneg["per_n"] == manifest["negatives"]["per_n"]
+    per = mneg["per_n"]
+    assert set(per) == {"1", "2"}
+    assert mneg["total_generated_single"] == per["1"]["generated"]
+    assert mneg["total_generated_multi"] == per["2"]["generated"]
+    assert mneg["total_generated"] == len(rows) - 28  # 2 anchors x (7 non-EN better): 16 human + 12 better base rows = 28
+    assert mneg["base_rows_total"] == 28
+    assert manifest["counts"]["by_complexity"] == {"single": per["1"]["generated"], "multi": per["2"]["generated"]}
+    assert manifest["counts"]["by_error_count"] == {"1": per["1"]["generated"], "2": per["2"]["generated"]}
+    assert manifest["counts"]["total_candidates"] == 28 + per["1"]["generated"] + per["2"]["generated"]
+    pert = [r for r in rows if r["candidate_kind"] == "perturbed"]
+    assert len(pert) == per["1"]["generated"] + per["2"]["generated"]
+    assert all(r["perturbation_ops"][0] in ops for r in pert)
+    assert all(r["n_injected_errors"] == len(r["perturbation_ops"]) == len(r["annotations"]["errors"]) for r in pert)
+    # triplet quota: 1 multi (n=2 pool) + 1 single per combo; no fallbacks needed here
+    assert len(trips) == 50
+    assert manifest["sampling"]["counts"]["by_negative_complexity"] == {"multi": 25, "single": 25}
+    assert manifest["sampling"]["counts"]["by_negative_error_count"] == {"1": 25, "2": 25}
+    assert manifest["sampling"]["quota_fallbacks"] == {"single_filling_multi_quota": 0, "multi_filling_single_quota": 0}
+    for t in trips:
+        assert t["negative_ops"] and t["negative_op"] == "+".join(t["negative_ops"]) if t["negative_complexity"] == "multi" else t["negative_op"] == t["negative_ops"][0]
+    report = (out / "REPORT.md").read_text(encoding="utf-8")
+    assert "Per-error-count negatives (`multi_perturbation.counts`)" in report
+    assert "Multi-error negatives (random multi-perturbation)" in report
+    assert "no repetition" in report.lower()
+    html_text = (out / "reader.html").read_text(encoding="utf-8")
+    assert "Per-error-count negatives (counts mode; no op repetition)" in html_text
+    assert "multi negatives" in html_text
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert "negatives only" in manifest["label_trust"]["gold_by_construction"]
+    validator = _load_validator()
+    errs = validator.validate(out)
+    assert errs == [], errs[:10]
+
+
+def test_validator_counts_mode_tamper_cases(tmp_path, monkeypatch):
+    fixture = _write_replay_fixture(tmp_path, anchors_n=2)
+    ops = list(COUNTS_TEST_OPS)
+    patch = {
+        "multi_perturbation": {"enabled": True, "counts": {"1": "all", "2": "all"}, "ops": ops, "seed": 13},
+        "triplets": {"multi_negatives_per_positive": 1, "negative_ops": ops},
+    }
+    out = _build_toy(tmp_path, monkeypatch, anchors_n=2, fixture=fixture, patch=patch)
+    validator = _load_validator()
+    assert validator.validate(out) == []
+
+    def _copy(name: str) -> Path:
+        dst = tmp_path / name
+        shutil.copytree(out, dst)
+        return dst
+
+    # 1. duplicate (base, op-subset) combination (mutate a second multi row on the same base)
+    d = _copy("counts_dup_subset")
+    rows = _jsonl(d / "candidates.jsonl")
+    by_base: dict[str, list[dict]] = {}
+    for r in rows:
+        if r.get("candidate_kind") == "perturbed" and r.get("complexity") == "multi":
+            by_base.setdefault(r["base_record_id"], []).append(r)
+    base_with_two = next(v for v in by_base.values() if len(v) >= 2)
+    r1, r2 = base_with_two[0], base_with_two[1]
+    r2["perturbation_ops"] = list(r1["perturbation_ops"])
+    r2["perturbation"] = r1["perturbation"]
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any("duplicate (base, op-subset)" in e for e in verrs), verrs[:10]
+
+    # 2. duplicate candidate_text for a base
+    d = _copy("counts_dup_text")
+    rows = _jsonl(d / "candidates.jsonl")
+    by_base = {}
+    for r in rows:
+        if r.get("candidate_kind") == "perturbed":
+            by_base.setdefault(r["base_record_id"], []).append(r)
+    two = next(v for v in by_base.values() if len(v) >= 2)
+    two[1]["candidate_text"] = two[0]["candidate_text"]
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any("duplicate candidate_text for base" in e for e in verrs), verrs[:10]
+
+    # 3. multi ops not in canonical ops order
+    d = _copy("counts_noncanonical")
+    rows = _jsonl(d / "candidates.jsonl")
+    mrow = next(r for r in rows if r.get("complexity") == "multi")
+    mrow["perturbation_ops"] = list(reversed(mrow["perturbation_ops"]))
+    mrow["perturbation"] = "+".join(mrow["perturbation_ops"])
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any("canonical multi_perturbation.ops order" in e for e in verrs), verrs[:10]
+
+    # 4. per-n manifest stats tampering (+ alias)
+    d = _copy("counts_stats")
+    manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    st2 = manifest["negatives"]["multi_perturbation"]["per_n"]["2"]
+    st2["generated"] = 999
+    st2["shortfall"] = 123
+    st2["ops_distribution"] = {}
+    st2["attempts_total"] = 1
+    manifest["negatives"]["multi_perturbation"]["per_n"]["1"]["shortfall"] = 5
+    (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    verrs = validator.validate(d)
+    assert any("per_n[2].generated" in e for e in verrs)
+    assert any("per_n[2].shortfall" in e for e in verrs)
+    assert any("per_n[2].ops_distribution" in e for e in verrs)
+    assert any("per_n[2].attempts_total" in e or "per_n[2]: attempts_total" in e for e in verrs)
+    assert any("manifest negatives.per_n != multi_perturbation.per_n" in e for e in verrs)
+    assert any("per_n[1].shortfall" in e for e in verrs)
+
+    # 5. counts config tampering
+    d = _copy("counts_cfg_bad")
+    manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    manifest["config"]["multi_perturbation"]["counts"]["2"] = "bogus"
+    (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    verrs = validator.validate(d)
+    assert any("counts['2']" in e or "counts[\\'2\\']" in e or "multi_perturbation.counts" in e for e in verrs)
+
+    # 6. triplet negative/gold tamper on a multi triplet
+    d = _copy("counts_triplet_tamper")
+    trips = _jsonl(d / "triplets.jsonl")
+    trow = next(t for t in trips if t.get("negative_complexity") == "multi")
+    trow["negative_ops"] = [trow["negative_ops"][0]]
+    trow["gold_negative"]["error_count"] = 1
+    _write_jsonl(d / "triplets.jsonl", trips)
+    verrs = validator.validate(d)
+    assert any("negative_ops != negative row perturbation_ops" in e for e in verrs)
+    assert any("gold_negative.error_count mismatch" in e for e in verrs)

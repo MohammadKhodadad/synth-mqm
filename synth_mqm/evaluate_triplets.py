@@ -174,6 +174,16 @@ def _triplet_negative_complexity(t: dict[str, Any]) -> str:
     return "multi" if "+" in str(t.get("negative_op") or "") else "single"
 
 
+def _triplet_negative_error_count(t: dict[str, Any]) -> int:
+    if isinstance(t.get("n_injected_errors"), int) and not isinstance(t.get("n_injected_errors"), bool):
+        return int(t["n_injected_errors"])
+    ops = t.get("negative_ops")
+    if isinstance(ops, list) and ops:
+        return len(ops)
+    n = t.get("negative_op")
+    return len(str(n).split("+")) if n else 1
+
+
 def _triplet_stratum_value(t: dict[str, Any], key: str) -> str:
     if key == "direction":
         return direction_of(str(t.get("source_lang")), str(t.get("target_lang")))
@@ -901,7 +911,13 @@ def triplet_gold_agreement(trip_rows: list[dict[str, Any]]) -> dict[str, Any]:
         by_cx.append({"negative_complexity": cx, **gold_agreement([
             n for n, r in zip(negs, trip_rows, strict=True) if str(r.get("negative_complexity") or "single") == cx
         ])})
-    return {"overall": overall, "by_negative_op": by_op, "by_negative_complexity": by_cx, "by_target_lang": by_lang,
+    by_ec = []
+    for ec in sorted({int(r.get("negative_injected_error_count") or 1) for r in trip_rows}):
+        by_ec.append({"negative_injected_error_count": ec, **gold_agreement([
+            n for n, r in zip(negs, trip_rows, strict=True) if int(r.get("negative_injected_error_count") or 1) == ec
+        ])})
+    return {"overall": overall, "by_negative_op": by_op, "by_negative_complexity": by_cx,
+            "by_negative_injected_error_count": by_ec, "by_target_lang": by_lang,
             "n_occurrences": len(negs), "n_judged": sum(1 for n in negs if n["judged"])}
 
 
@@ -1003,6 +1019,7 @@ def evaluate_triplet_dataset(
             "source_role": t.get("source_role"), "positive_tier": t.get("positive_tier"),
             "negative_op": t.get("negative_op"), "negative_record_id": t.get("negative_record_id"),
             "negative_complexity": _triplet_negative_complexity(t),
+            "negative_injected_error_count": _triplet_negative_error_count(t),
             "negative_ops": list(t.get("negative_ops") or ([t["negative_op"]] if t.get("negative_op") else [])),
             "direction": entry["direction"],
             "source_record_id": t.get("source_record_id"), "positive_record_id": t.get("positive_record_id"),
@@ -1133,6 +1150,7 @@ def evaluate_triplet_dataset(
     by_anchor = group_triplet_table(trip_rows, ["anchor_id"])
     by_tier_dir = group_triplet_table(trip_rows, ["positive_tier", "direction"])
     by_neg_complexity = group_triplet_table(trip_rows, ["negative_complexity"])
+    by_neg_error_count = group_triplet_table(trip_rows, ["negative_injected_error_count"])
     role_cmp = source_role_comparison(trip_rows)
 
     langs_order = list(dict.fromkeys(str(r["lang"]) for r in direct_rows))
@@ -1190,6 +1208,7 @@ def evaluate_triplet_dataset(
             "by_positive_tier": by_tier,
             "by_negative_op": by_op,
             "by_negative_complexity": by_neg_complexity,
+            "by_negative_injected_error_count": by_neg_error_count,
             "by_source_lang": by_src,
             "by_target_lang": by_tgt,
             "by_direction": by_dir,
@@ -1772,6 +1791,10 @@ def triplet_summary_to_markdown(summary: dict[str, Any]) -> str:
     lines.append("")
     lines.append(_triplet_table(tr.get("by_negative_complexity") or [], ["negative_complexity"], ["negative_complexity"]))
     lines.append("")
+    lines.append("### By negative error count (injected errors)")
+    lines.append("")
+    lines.append(_triplet_table(tr.get("by_negative_injected_error_count") or [], ["negative_injected_error_count"], ["negative_injected_error_count"]))
+    lines.append("")
     lines.append("### By source language")
     lines.append("")
     lines.append(_triplet_table(tr["by_source_lang"], ["source_lang"], ["source_lang"]))
@@ -1826,6 +1849,10 @@ def triplet_summary_to_markdown(summary: dict[str, Any]) -> str:
     lines.append("### By negative complexity")
     lines.append("")
     lines.append(_gold_table(g.get("by_negative_complexity") or [], ["negative_complexity"], ["negative_complexity"]))
+    lines.append("")
+    lines.append("### By negative error count")
+    lines.append("")
+    lines.append(_gold_table(g.get("by_negative_injected_error_count") or [], ["negative_injected_error_count"], ["negative_injected_error_count"]))
     lines.append("")
     lines.append("### By target language")
     lines.append("")

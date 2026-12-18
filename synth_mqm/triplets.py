@@ -16,14 +16,22 @@ MediaWiki API; human translations are current Wikipedia article revisions, plain
   assumed-clean/claimed references with NO constructed gold MQM score (blind evaluation found
   residual language-dependent errors in them). There is no ``gold_positive`` field.
 * Deterministic negative pool: for every base row (``human`` for all languages; ``better`` for
-  non-English when present) a configured ordered subset of deterministic perturbations is applied
-  to the base candidate text; each negative carries exact gold MQM errors + scores.
+  non-English when present) perturbations are generated from the base candidate text; each negative
+  carries exact gold MQM errors + scores. In per-error-count mode (``multi_perturbation.counts``)
+  n=1 rows are deterministic single-op perturbations and n>=2 rows sequentially compose n distinct
+  ops (no repetition) in canonical ``multi_perturbation.ops`` order; each n is configured as
+  ``"all"`` (exhaustive unordered op-subset enumeration) or a numeric count N (seeded round-robin
+  sample without replacement, honest shortfall/exhausted). Legacy configs without ``counts`` keep
+  the historical per-op single pool plus ``count`` random multi rows (k in
+  ``[min_errors, max_errors]``).
 * Triplet sampling: ordered language pairs ``s -> t`` (s != t) are sampled deterministically and
   balanced across anchors (``triplets.pairs_per_anchor`` per anchor). For each pair:
   - source role: ``anchor`` if s == "en"; else configured ``human``/``better`` filtered by availability;
   - positive tier: ``human`` if t == "en"; else configured ``human``/``better`` filtered by availability;
   - ``negatives_per_positive`` distinct valid negatives of the target base tier (same tier as the
-    positive) chosen deterministically with a triplet-context seed.
+    positive) chosen deterministically with a triplet-context seed: up to
+    ``multi_negatives_per_positive`` n>=2 multi negatives plus the remainder from the n=1 single
+    pool, with recorded fallbacks when one pool is short.
 * ``triplets.jsonl`` holds self-contained source_text / positive_text / negative_text plus record
   references, gold negative errors/scores and per-language attribution (URL + revision id).
 """
@@ -33,7 +41,9 @@ from __future__ import annotations
 import argparse
 import copy
 import html
+import itertools
 import json
+import math
 import random
 import shutil
 import tempfile
@@ -127,6 +137,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "multi_perturbation": {
         "enabled": False,
+        # Legacy mode (counts absent/None): per-op single pool from triplets.negative_ops plus
+        # `count` random multi rows with k in [min_errors, max_errors].
+        # Counts mode (`counts` object): per-n map n -> "all" | non-negative int.
+        "counts": None,
         "count": 0,
         "min_errors": 2,
         "max_errors": 3,
@@ -183,13 +197,30 @@ def _is_int(x: Any) -> bool:
     return isinstance(x, int) and not isinstance(x, bool)
 
 
+def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key in config: {k!r}")
+        out[k] = v
+    return out
+
+
+def is_counts_mode(cfg: dict[str, Any]) -> bool:
+    """True when the config uses per-error-count generation (`multi_perturbation.counts`)."""
+    mcfg = cfg.get("multi_perturbation") if isinstance(cfg, dict) else None
+    return isinstance(mcfg, dict) and isinstance(mcfg.get("counts"), dict)
+
+
 def load_triplets_config(path: str | Path) -> dict[str, Any]:
     p = Path(path)
     if not p.exists():
         raise ValueError(f"triplets config not found: {p}")
-    raw = json.loads(p.read_text(encoding="utf-8"))
+    raw = json.loads(p.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_json_keys)
     if not isinstance(raw, dict):
         raise ValueError("triplets config must be a JSON object")
+    raw_triplets = raw.get("triplets") if isinstance(raw.get("triplets"), dict) else {}
+    raw_mcfg = raw.get("multi_perturbation") if isinstance(raw.get("multi_perturbation"), dict) else {}
     cfg = _merge(DEFAULT_CONFIG, raw)
     cfg["_config_path"] = str(p)
     if not cfg.get("name") or not isinstance(cfg.get("name"), str):
@@ -283,29 +314,18 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
         )
     tcfg["multi_negatives_per_positive"] = int(mnegpp)
 
-    # -- random multi-error negatives ---------------------------------------------------------
+    # -- deterministic negatives config (legacy count/min/max OR per-error counts) -------------
     mcfg = cfg["multi_perturbation"]
     if not isinstance(mcfg, dict):
         raise ValueError("config.multi_perturbation must be a JSON object")
-    bad_mkeys = sorted(set(mcfg) - {"enabled", "count", "min_errors", "max_errors", "ops", "seed"})
+    allowed_mkeys = {"enabled", "counts", "ops", "seed", "count", "min_errors", "max_errors"}
+    bad_mkeys = sorted(set(mcfg) - allowed_mkeys)
     if bad_mkeys:
         raise ValueError(f"unknown multi_perturbation config key(s): {bad_mkeys}")
     menabled = mcfg.get("enabled", False)
     if not isinstance(menabled, bool):
         raise ValueError("multi_perturbation.enabled must be a boolean")
     mcfg["enabled"] = menabled
-    mcount = mcfg.get("count", 0)
-    if not _is_int(mcount) or int(mcount) < 0:
-        raise ValueError("multi_perturbation.count must be an integer >= 0")
-    mcfg["count"] = int(mcount)
-    min_err = mcfg.get("min_errors", 2)
-    max_err = mcfg.get("max_errors", 3)
-    if not _is_int(min_err) or int(min_err) < 2:
-        raise ValueError("multi_perturbation.min_errors must be an integer >= 2")
-    if not _is_int(max_err) or int(max_err) < int(min_err):
-        raise ValueError("multi_perturbation.max_errors must be an integer >= min_errors")
-    mcfg["min_errors"] = int(min_err)
-    mcfg["max_errors"] = int(max_err)
     mops_raw = mcfg.get("ops")
     if not isinstance(mops_raw, list) or not mops_raw:
         raise ValueError("multi_perturbation.ops must be a non-empty list")
@@ -320,11 +340,6 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
         raise ValueError(
             f"multi_perturbation.ops must not include {excl_mops}: {EXCLUDED_NEGATIVE_OPS[excl_mops[0]]}"
         )
-    if len(mops) < int(max_err):
-        raise ValueError(
-            f"multi_perturbation.ops has {len(mops)} ops, fewer than max_errors={max_err} "
-            "(each multi row needs k distinct ops)"
-        )
     mcfg["ops"] = mops
     mseed = mcfg.get("seed")
     if mseed is None:
@@ -332,6 +347,73 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
     if not _is_int(mseed):
         raise ValueError("multi_perturbation.seed must be an integer")
     mcfg["seed"] = int(mseed)
+    raw_has_counts = "counts" in raw_mcfg
+    if raw_has_counts:
+        legacy_present = sorted(k for k in ("count", "min_errors", "max_errors") if k in raw_mcfg)
+        if legacy_present:
+            raise ValueError(
+                f"multi_perturbation: counts cannot be combined with legacy key(s) {legacy_present}; "
+                "use either per-error counts or legacy count/min_errors/max_errors"
+            )
+        counts_raw = mcfg.get("counts")
+        if not isinstance(counts_raw, dict) or not counts_raw:
+            raise ValueError(
+                "multi_perturbation.counts must be a non-empty JSON object mapping positive integer strings "
+                "('1', '2', ...) to 'all' or non-negative integers"
+            )
+        counts_norm: dict[str, Any] = {}
+        for k, v in counts_raw.items():
+            if not isinstance(k, str) or not k.isdigit() or int(k) < 1 or str(int(k)) != k:
+                raise ValueError(
+                    f"multi_perturbation.counts key {k!r} invalid: keys must be positive integer strings "
+                    "('1', '2', ...) without leading zeros"
+                )
+            n = int(k)
+            if n > len(mops):
+                raise ValueError(
+                    f"multi_perturbation.counts[{k!r}] error count {n} exceeds len(multi_perturbation.ops)={len(mops)}"
+                )
+            if v == "all":
+                val: Any = "all"
+            elif _is_int(v) and int(v) >= 0:
+                val = int(v)
+            else:
+                raise ValueError(
+                    f"multi_perturbation.counts[{k!r}] must be 'all' or a non-negative integer, got {v!r}"
+                )
+            counts_norm[str(n)] = val
+        mcfg["counts"] = {str(n): counts_norm[str(n)] for n in sorted(int(x) for x in counts_norm)}
+        for k in ("count", "min_errors", "max_errors"):
+            mcfg.pop(k, None)
+        # Counts mode unifies n=1 and n>=2 ops on multi_perturbation.ops.
+        if "negative_ops" not in raw_triplets:
+            tcfg["negative_ops"] = list(mops)
+        elif tcfg["negative_ops"] != mops:
+            raise ValueError(
+                "triplets.negative_ops must equal multi_perturbation.ops in counts mode "
+                "(unified ops for all n including n=1)"
+            )
+        if int(negpp) > len(tcfg["negative_ops"]):
+            raise ValueError(f"triplets.negatives_per_positive={negpp} cannot exceed len(triplets.negative_ops)={len(tcfg['negative_ops'])}")
+    else:
+        mcfg.pop("counts", None)
+        mcount = mcfg.get("count", 0)
+        if not _is_int(mcount) or int(mcount) < 0:
+            raise ValueError("multi_perturbation.count must be an integer >= 0")
+        mcfg["count"] = int(mcount)
+        min_err = mcfg.get("min_errors", 2)
+        max_err = mcfg.get("max_errors", 3)
+        if not _is_int(min_err) or int(min_err) < 2:
+            raise ValueError("multi_perturbation.min_errors must be an integer >= 2")
+        if not _is_int(max_err) or int(max_err) < int(min_err):
+            raise ValueError("multi_perturbation.max_errors must be an integer >= min_errors")
+        mcfg["min_errors"] = int(min_err)
+        mcfg["max_errors"] = int(max_err)
+        if len(mops) < int(max_err):
+            raise ValueError(
+                f"multi_perturbation.ops has {len(mops)} ops, fewer than max_errors={max_err} "
+                "(each multi row needs k distinct ops)"
+            )
 
     # -- evaluation subset sampling -----------------------------------------------------------
     ecfg = cfg["evaluation"]
@@ -655,6 +737,35 @@ def _triplet_pools(anchors: list[dict[str, Any]], langs: list[str], seed: int) -
     return pools_by_lang
 
 
+def _build_single_negative_row(
+    base: dict[str, Any], new_text: str, err: dict[str, Any], op: str, seed_key: str,
+) -> dict[str, Any]:
+    """Single-error negative row (complexity='single') with gold-by-construction MQM error/score."""
+    lang, aid, tier, doc_id = base["lang"], base["anchor_id"], base["base_tier"], base["doc_id"]
+    wc = max(1, word_count(new_text))
+    spec = PERTURBATIONS[op]
+    rid = f"{aid}:{lang}:{tier}:neg_{op}"
+    return {
+        **_article_fields({"anchor_id": aid, "topic": base["topic"], "docs": {lang: {
+            "doc_id": doc_id, "title": base["title"], "url": base["url"],
+            "revision_id": base["revision_id"], "timestamp": base["timestamp"],
+        }}}, lang),
+        "record_id": rid,
+        "candidate_kind": "perturbed", "role": "perturbed", "base_tier": tier, "perturbation": op,
+        "perturbation_ops": [op], "n_injected_errors": 1, "complexity": "single",
+        "candidate_text": new_text, "base_text": base["candidate_text"], "base_record_id": base["record_id"],
+        "annotations": {
+            "label_status": "gold_by_construction", "errors": [err], "scores": score_errors([err], wc),
+            "note": f"Deterministic {op} perturbation of {base['record_id']} ({spec['mqm']}, {spec['severity']}); gold by construction.",
+        },
+        "provenance": {
+            "generator": "deterministic", "op": op, "seed_key": seed_key, "base_tier": tier,
+            "base_record_id": base["record_id"], "research": spec["research"], "note": spec["description"],
+        },
+        "schema_version": SCHEMA_VERSION,
+    }
+
+
 def build_negative_rows(
     anchors: list[dict[str, Any]],
     base_rows: list[dict[str, Any]],
@@ -705,27 +816,7 @@ def build_negative_rows(
             seen_texts.add(new_text)
             n_valid += 1
             op_stats[op]["applied"] += 1
-            wc = max(1, word_count(new_text))
-            spec = PERTURBATIONS[op]
-            row = {
-                **_article_fields({"anchor_id": aid, "topic": base["topic"], "docs": {lang: {
-                    "doc_id": doc_id, "title": base["title"], "url": base["url"],
-                    "revision_id": base["revision_id"], "timestamp": base["timestamp"],
-                }}}, lang),
-                "record_id": rid,
-                "candidate_kind": "perturbed", "role": "perturbed", "base_tier": tier, "perturbation": op,
-                "perturbation_ops": [op], "n_injected_errors": 1, "complexity": "single",
-                "candidate_text": new_text, "base_text": base_text, "base_record_id": base["record_id"],
-                "annotations": {
-                    "label_status": "gold_by_construction", "errors": [err], "scores": score_errors([err], wc),
-                    "note": f"Deterministic {op} perturbation of {base['record_id']} ({spec['mqm']}, {spec['severity']}); gold by construction.",
-                },
-                "provenance": {
-                    "generator": "deterministic", "op": op, "seed_key": seed_key, "base_tier": tier,
-                    "base_record_id": base["record_id"], "research": spec["research"], "note": spec["description"],
-                },
-                "schema_version": SCHEMA_VERSION,
-            }
+            row = _build_single_negative_row(base, new_text, err, op, seed_key)
             neg_rows.append(row)
         pool_sizes[lang].setdefault(tier, []).append(n_valid)
 
@@ -1033,6 +1124,466 @@ def build_multi_negative_rows(
                 "non-overlapping gold spans; failed/conflicting attempts are counted in skip_counts.",
     })
     return generated_rows, info
+
+
+# ------------------------------------------------------------------------------------------------
+# Per-error-count negatives (counts mode): n=1 single rows, n>=2 multi rows, no repetition
+# ------------------------------------------------------------------------------------------------
+
+COUNT_COMBO_ATTEMPTS = 3
+_COMBO_NO_RETRY_REASONS = {"skipped_unavailable"}
+
+
+def _pool_summary_from_counts(
+    per_base_counts: Counter[str], base_rows: list[dict[str, Any]], langs: list[str],
+) -> dict[str, dict[str, dict[str, Any]]]:
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for lg in langs:
+        for tier in ("human", "better"):
+            sizes = [
+                int(per_base_counts.get(str(b["record_id"]), 0)) for b in base_rows
+                if str(b["lang"]) == lg and str(b["base_tier"]) == tier
+            ]
+            if not sizes:
+                continue
+            ss = sorted(sizes)
+            out.setdefault(lg, {})[tier] = {
+                "base_rows": len(ss), "min": ss[0], "median": ss[len(ss) // 2], "max": ss[-1], "total": sum(ss),
+            }
+    return out
+
+
+def _attempt_counts_multi_combo(
+    *,
+    base: dict[str, Any],
+    bid: str,
+    combo: tuple[str, ...],
+    n: int,
+    value: Any,
+    stats: dict[str, Any],
+    skipped_examples: list[dict[str, Any]],
+    seen_texts: set[str],
+    base_text: str,
+    ctx: dict[str, Any],
+    seq_by_base: Counter[str],
+    mseed: int,
+) -> dict[str, Any] | None:
+    """Attempt one canonical (base, n-op-subset) combo with bounded deterministic seed retries."""
+    aid, lang, tier = str(base["anchor_id"]), str(base["lang"]), str(base["base_tier"])
+    stats["combinations_attempted"] += 1
+    stats["per_base_combinations_attempted"][bid] += 1
+    combo_label = "+".join(combo)
+    for attempt in range(COUNT_COMBO_ATTEMPTS):
+        rng_seed = f"{mseed}:{aid}:{lang}:{tier}:counts:{n}:{combo_label}:attempt:{attempt}"
+        res, why = _compose_multi_perturbation(base_text, list(combo), rng_seed, ctx)
+        stats["attempts_total"] += 1
+        stats["per_base_attempts"][bid] += 1
+        if res is None:
+            stats["skip_counts"][why] += 1
+            if len(skipped_examples) < 300:
+                skipped_examples.append({
+                    "base_record_id": bid, "lang": lang, "base_tier": tier, "n_errors": n,
+                    "ops": list(combo), "reason": why, "attempt": attempt,
+                })
+            if why in _COMBO_NO_RETRY_REASONS:
+                return None
+            continue
+        final_text, errs = res["text"], res["errors"]
+        if final_text in seen_texts:
+            stats["skip_counts"]["skipped_duplicate"] += 1
+            if len(skipped_examples) < 300:
+                skipped_examples.append({
+                    "base_record_id": bid, "lang": lang, "base_tier": tier, "n_errors": n,
+                    "ops": list(combo), "reason": "skipped_duplicate", "attempt": attempt,
+                })
+            continue
+        wc = max(1, word_count(final_text))
+        scores = score_errors(errs, wc)
+        total_weight = float(sum(float(e["weight"]) for e in errs))
+        if (
+            len(errs) != n or scores["error_count"] != n
+            or abs(float(scores["penalty_total"]) - total_weight) > 1e-9
+        ):
+            stats["skip_counts"]["score_check_failed"] += 1
+            continue
+        seq_by_base[bid] += 1
+        rid = f"{aid}:{lang}:{tier}:multi_{seq_by_base[bid]}_{combo_label}"
+        return {
+            **_article_fields({"anchor_id": aid, "topic": base["topic"], "docs": {lang: {
+                "doc_id": base["doc_id"], "title": base["title"], "url": base["url"],
+                "revision_id": base["revision_id"], "timestamp": base["timestamp"],
+            }}}, lang),
+            "record_id": rid,
+            "candidate_kind": "perturbed", "role": "perturbed", "base_tier": tier, "perturbation": combo_label,
+            "perturbation_ops": list(combo), "n_injected_errors": n, "complexity": "multi",
+            "candidate_text": final_text, "base_text": base_text, "base_record_id": base["record_id"],
+            "annotations": {
+                "label_status": "gold_by_construction", "errors": errs, "scores": scores,
+                "note": f"Deterministic {n}-error multi-perturbation of {base['record_id']} combining {n} "
+                        f"distinct ops ({combo_label}) in canonical ops order; gold errors mapped to final "
+                        "non-overlapping spans; gold by construction.",
+            },
+            "provenance": {
+                "generator": "deterministic_multi", "ops": list(combo), "n_injected_errors": n,
+                "seed_key": rng_seed, "attempt": attempt, "base_tier": tier,
+                "base_record_id": base["record_id"], "selection": "counts",
+                "mode": "all" if value == "all" else "numeric",
+                "research": [PERTURBATIONS[o]["research"] for o in combo],
+                "note": "Sequential composition in canonical ops order with unchanged-prefix/suffix span "
+                        "mapping; conflicting/overlapping attempts rejected and retried with bounded "
+                        "deterministic seeds; each (base, op-subset) used at most once.",
+            },
+            "schema_version": SCHEMA_VERSION,
+        }
+    return None
+
+
+def build_counts_negative_rows(
+    anchors: list[dict[str, Any]],
+    base_rows: list[dict[str, Any]],
+    langs: list[str],
+    cfg: dict[str, Any],
+    seed: int,
+    pools_by_lang: dict[str, dict[str, dict[str, list[str]]]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Deterministic per-error-count negative generation (`multi_perturbation.counts`).
+
+    For every configured error count n (`counts` key): an n-perturbation uses n **distinct**
+    ops (no repetition) from the unified `multi_perturbation.ops` (canonical config order;
+    combinations are unordered op subsets, applied in canonical order so order-permutation
+    duplicates cannot occur). n=1 rows use the single-error schema (`complexity='single'`,
+    `record_id=<anchor>:<lang>:<tier>:neg_<op>`); n>=2 rows use sequential composition with
+    span mapping and the multi schema (`complexity='multi'`, `record_id=<anchor>:<lang>:<tier>:multi_<seq>_<op+...>`).
+
+    `"all"` enumerates every op-subset for every base row (all valid unique rows; `shortfall=0`);
+    a non-negative integer N generates up to N distinct valid rows, seeded and round-robin over
+    shuffled bases without replacement (retrying a conflicting combo with bounded deterministic
+    seeds; if fewer valid instances exist it generates all available and records `shortfall` /
+    `exhausted`). `N=0` generates nothing for that n. No `(base, op-subset)` is repeated and no
+    final candidate text is duplicated per base across all n/single rows.
+    """
+    mcfg = cfg["multi_perturbation"]
+    mseed = int(mcfg["seed"])
+    enabled = bool(mcfg["enabled"])
+    ops_pool = [str(o) for o in mcfg["ops"]]
+    counts_cfg = {str(k): mcfg["counts"][k] for k in sorted(mcfg["counts"], key=lambda x: int(x))}
+    base_ids = [str(b["record_id"]) for b in base_rows]
+    config_info = {"enabled": enabled, "counts": copy.deepcopy(counts_cfg), "ops": list(ops_pool), "seed": mseed}
+
+    def _skeleton(n: int, value: Any) -> dict[str, Any]:
+        mode = "all" if value == "all" else "numeric"
+        combos_per_base = math.comb(len(ops_pool), n) if len(ops_pool) >= n else 0
+        return {
+            "n": n, "mode": mode, "value": value, "requested": value,
+            "generated": 0, "shortfall": 0, "exhausted": False,
+            "total_possible_combinations": len(base_rows) * combos_per_base,
+            "combinations_per_base": combos_per_base,
+            "combinations_attempted": 0, "unattempted_combinations": len(base_rows) * combos_per_base,
+            "attempts_total": 0, "skip_counts": {},
+            "discarded_unselected": 0, "valid_pool_size": 0,
+            "k_distribution": {}, "ops_distribution": {}, "ops_combo_counts": {},
+            "base_rows_total": len(base_rows), "bases_covered": 0,
+            "per_base_counts": {bid: 0 for bid in base_ids},
+            "per_base_attempts": {bid: 0 for bid in base_ids},
+            "per_base_combinations_attempted": {bid: 0 for bid in base_ids},
+            "pool_sizes": {}, "by_lang": {}, "skipped_examples": [],
+        }
+
+    def _finalize(n: int, stats: dict[str, Any], n_rows: list[dict[str, Any]], *,
+                  shortfall: int | None, exhausted: bool, discarded: int = 0,
+                  valid_pool_size: int | None = None, passes: int | None = None) -> None:
+        bid_counts: Counter[str] = Counter(str(r["base_record_id"]) for r in n_rows)
+        ops_dist: Counter[str] = Counter(o for r in n_rows for o in (r.get("perturbation_ops") or []))
+        combo_counts: Counter[str] = Counter("+".join(r.get("perturbation_ops") or []) for r in n_rows)
+        k_dist: Counter[str] = Counter(str(r.get("n_injected_errors")) for r in n_rows)
+        by_lang: dict[str, dict[str, int]] = {}
+        by_lang_keys = sorted({(str(b["lang"]), str(b["base_tier"])) for b in base_rows},
+                              key=lambda x: (langs.index(x[0]) if x[0] in langs else 99, x[1]))
+        for lg, tier in by_lang_keys:
+            by_lang.setdefault(lg, {})[tier] = int(sum(1 for r in n_rows if str(r["lang"]) == lg and str(r["base_tier"]) == tier))
+        gen = len(n_rows)
+        stats.update({
+            "generated": gen,
+            "shortfall": (0 if stats["mode"] == "all" else max(0, int(stats["value"]) - gen)) if shortfall is None else int(shortfall),
+            "exhausted": bool(exhausted),
+            "discarded_unselected": int(discarded),
+            "valid_pool_size": int(valid_pool_size if valid_pool_size is not None else gen + discarded),
+            "unattempted_combinations": max(0, int(stats["total_possible_combinations"]) - int(stats["combinations_attempted"])),
+            "skip_counts": dict(sorted(stats["skip_counts"].items())) if isinstance(stats["skip_counts"], Counter) else stats["skip_counts"],
+            "k_distribution": dict(sorted(k_dist.items())),
+            "ops_distribution": dict(sorted(ops_dist.items())),
+            "ops_combo_counts": dict(sorted(combo_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "bases_covered": sum(1 for v in bid_counts.values() if v > 0),
+            "per_base_counts": {bid: int(bid_counts.get(bid, 0)) for bid in base_ids},
+            "pool_sizes": _pool_summary_from_counts(bid_counts, base_rows, langs),
+            "by_lang": by_lang,
+        })
+        if passes is not None:
+            stats["passes_completed"] = passes
+        stats["note"] = (
+            f"n={n} ({stats['mode']}={stats['value']}): {gen} generated / {stats['shortfall']} shortfall; "
+            f"{stats['attempts_total']} attempts, {stats['combinations_attempted']} combinations attempted of "
+            f"{stats['total_possible_combinations']}; no duplicate (base, op-subset) or per-base candidate text."
+        )
+
+    per_n: dict[str, dict[str, Any]] = {}
+    rows_out: list[dict[str, Any]] = []
+    if not enabled:
+        for k in counts_cfg:
+            st = _skeleton(int(k), counts_cfg[k])
+            st["disabled"] = True
+            st["note"] = f"n={k} not generated: multi_perturbation.enabled=false in counts mode."
+            per_n[k] = st
+        info = {
+            "mode": "counts", "ops_config": list(ops_pool), "counts_config": copy.deepcopy(counts_cfg),
+            "per_n": per_n,
+            "multi_perturbation": {
+                "enabled": False, "mode": "counts", "config": config_info, "counts": copy.deepcopy(counts_cfg),
+                "per_n": per_n, "total_generated": 0, "total_generated_single": 0, "total_generated_multi": 0,
+                "base_rows_total": len(base_rows),
+                "note": "multi_perturbation.enabled=false: counts-mode negative generation disabled (no perturbed rows).",
+            },
+            "note": "multi_perturbation.enabled=false: counts-mode negative generation disabled (no perturbed rows).",
+        }
+        return [], info
+    if not base_rows:
+        for k in counts_cfg:
+            st = _skeleton(int(k), counts_cfg[k])
+            st["exhausted"] = True
+            st["shortfall"] = 0 if st["mode"] == "all" else int(st["value"])
+            st["note"] = f"n={k}: no base rows available."
+            per_n[k] = st
+        info = {
+            "mode": "counts", "ops_config": list(ops_pool), "counts_config": copy.deepcopy(counts_cfg),
+            "per_n": per_n,
+            "multi_perturbation": {
+                "enabled": enabled, "mode": "counts", "config": config_info, "counts": copy.deepcopy(counts_cfg),
+                "per_n": per_n, "total_generated": 0, "total_generated_single": 0, "total_generated_multi": 0,
+                "base_rows_total": 0, "note": "no base rows available",
+            },
+            "note": "no base rows available",
+        }
+        return [], info
+
+    if pools_by_lang is None:
+        pools_by_lang = _triplet_pools(anchors, langs, seed)
+    en_text_by_anchor = {a["anchor_id"]: a["docs"][ANCHOR_LANG]["text"] for a in anchors}
+    base_text_by_id = {str(b["record_id"]): str(b["candidate_text"]) for b in base_rows}
+    base_ctx_by_id: dict[str, dict[str, Any]] = {}
+    for b in base_rows:
+        bid = str(b["record_id"])
+        pool = pools_by_lang[str(b["lang"])][b["doc_id"]]
+        base_ctx_by_id[bid] = {
+            "source_text": en_text_by_anchor[str(b["anchor_id"])],
+            "sentence_pool": pool["sentence_pool"], "entity_pool": pool["entity_pool"],
+        }
+    seen_texts_by_base: dict[str, set[str]] = {bid: {base_text_by_id[bid]} for bid in base_ids}
+    seq_by_base: Counter[str] = Counter()
+
+    for k in counts_cfg:
+        n = int(k)
+        value = counts_cfg[k]
+        stats = _skeleton(n, value)
+        stats["skip_counts"] = Counter()
+        skipped_examples: list[dict[str, Any]] = stats["skipped_examples"]
+        pass_log: dict[str, Any] = {}
+
+        # Numeric zero: no generation / no attempt for this n.
+        if stats["mode"] == "numeric" and int(value) == 0:
+            _finalize(n, stats, [], shortfall=0, exhausted=False, discarded=0, valid_pool_size=0)
+            per_n[k] = stats
+            continue
+
+        if n == 1:
+            # Build the complete valid single-op pool per base (canonical ops order), then either
+            # emit all (`all`) or round-robin sample N distinct rows (`numeric`).
+            pool_by_base: dict[str, list[dict[str, Any]]] = {}
+            for base in base_rows:
+                bid = str(base["record_id"])
+                aid, lang, tier = str(base["anchor_id"]), str(base["lang"]), str(base["base_tier"])
+                base_text = base_text_by_id[bid]
+                ctx = base_ctx_by_id[bid]
+                seen_local = set(seen_texts_by_base[bid])
+                base_pool: list[dict[str, Any]] = []
+                for op in ops_pool:
+                    stats["combinations_attempted"] += 1
+                    stats["per_base_combinations_attempted"][bid] += 1
+                    stats["attempts_total"] += 1
+                    stats["per_base_attempts"][bid] += 1
+                    seed_key = f"{mseed}:{aid}:{lang}:{tier}:neg:{op}"
+                    res, why = _apply_triplet_prose_op(base_text, op, seed_key, ctx)
+                    if res is None:
+                        stats["skip_counts"][why] += 1
+                        if len(skipped_examples) < 300:
+                            skipped_examples.append({
+                                "base_record_id": bid, "lang": lang, "base_tier": tier, "n_errors": 1,
+                                "ops": [op], "reason": why,
+                            })
+                        continue
+                    new_text, err = res["text"], res["error"]
+                    s0, e0 = err["span_start"], err["span_end"]
+                    if not (0 <= s0 <= e0 <= len(new_text)) or new_text[s0:e0] != (err["span_text"] or ""):
+                        stats["skip_counts"]["span_check_failed"] += 1
+                        if len(skipped_examples) < 300:
+                            skipped_examples.append({
+                                "base_record_id": bid, "lang": lang, "base_tier": tier, "n_errors": 1,
+                                "ops": [op], "reason": "span_check_failed",
+                            })
+                        continue
+                    if new_text in seen_local:
+                        stats["skip_counts"]["skipped_duplicate"] += 1
+                        if len(skipped_examples) < 300:
+                            skipped_examples.append({
+                                "base_record_id": bid, "lang": lang, "base_tier": tier, "n_errors": 1,
+                                "ops": [op], "reason": "skipped_duplicate",
+                            })
+                        continue
+                    seen_local.add(new_text)
+                    base_pool.append(_build_single_negative_row(base, new_text, err, op, seed_key))
+                pool_by_base[bid] = base_pool
+            total_valid = sum(len(v) for v in pool_by_base.values())
+            if stats["mode"] == "all":
+                selected_rows = [r for bid in base_ids for r in pool_by_base[bid]]
+                shortfall, exhausted, discarded = 0, True, 0
+            else:
+                want = int(value)
+                rng_bases = random.Random(f"{mseed}:counts:1:bases")
+                idx_order = list(range(len(base_rows)))
+                rng_bases.shuffle(idx_order)
+                queues: dict[int, list[dict[str, Any]]] = {}
+                for idx in idx_order:
+                    bid = str(base_rows[idx]["record_id"])
+                    q = list(pool_by_base[bid])
+                    random.Random(f"{mseed}:counts:1:base:{bid}:instances").shuffle(q)
+                    queues[idx] = q
+                ptr = {idx: 0 for idx in idx_order}
+                selected_rows = []
+                passes = 0
+                while len(selected_rows) < want:
+                    progress = False
+                    passes += 1
+                    for idx in idx_order:
+                        if len(selected_rows) >= want:
+                            break
+                        if ptr[idx] < len(queues[idx]):
+                            selected_rows.append(queues[idx][ptr[idx]])
+                            ptr[idx] += 1
+                            progress = True
+                    if not progress:
+                        break
+                pass_log["selection_passes"] = passes
+                shortfall = max(0, want - len(selected_rows))
+                exhausted = bool(shortfall > 0 or len(selected_rows) >= total_valid)
+                discarded = total_valid - len(selected_rows)
+            for r in selected_rows:
+                rows_out.append(r)
+                seen_texts_by_base[str(r["base_record_id"])].add(str(r["candidate_text"]))
+            _finalize(n, stats, selected_rows, shortfall=shortfall, exhausted=exhausted,
+                      discarded=discarded, valid_pool_size=total_valid,
+                      passes=pass_log.get("selection_passes"))
+            per_n[k] = stats
+            continue
+
+        # n >= 2: canonical unordered op subsets, applied in configured ops order.
+        all_combos = list(itertools.combinations(ops_pool, n))
+        n_rows: list[dict[str, Any]] = []
+
+        if stats["mode"] == "all":
+            for base in base_rows:
+                bid = str(base["record_id"])
+                for combo in all_combos:
+                    row = _attempt_counts_multi_combo(
+                        base=base, bid=bid, combo=combo, n=n, value=value, stats=stats,
+                        skipped_examples=skipped_examples, seen_texts=seen_texts_by_base[bid],
+                        base_text=base_text_by_id[bid], ctx=base_ctx_by_id[bid],
+                        seq_by_base=seq_by_base, mseed=mseed,
+                    )
+                    if row is not None:
+                        n_rows.append(row)
+                        rows_out.append(row)
+                        seen_texts_by_base[bid].add(str(row["candidate_text"]))
+            _finalize(n, stats, n_rows, shortfall=0, exhausted=True, discarded=0, valid_pool_size=len(n_rows))
+            per_n[k] = stats
+            continue
+
+        want = int(value)
+        rng_bases = random.Random(f"{mseed}:counts:{n}:bases")
+        idx_order = list(range(len(base_rows)))
+        rng_bases.shuffle(idx_order)
+        queues_combo: dict[int, list[tuple[str, ...]]] = {}
+        for idx in idx_order:
+            bid = str(base_rows[idx]["record_id"])
+            q = list(all_combos)
+            random.Random(f"{mseed}:counts:{n}:base:{bid}:combos").shuffle(q)
+            queues_combo[idx] = q
+        ptrc = {idx: 0 for idx in idx_order}
+        passes = 0
+        while len(n_rows) < want:
+            active = any(ptrc[idx] < len(queues_combo[idx]) for idx in idx_order)
+            if not active:
+                break
+            passes += 1
+            progress = False
+            for idx in idx_order:
+                if len(n_rows) >= want:
+                    break
+                if ptrc[idx] >= len(queues_combo[idx]):
+                    continue
+                base = base_rows[idx]
+                bid = str(base["record_id"])
+                while ptrc[idx] < len(queues_combo[idx]):
+                    combo = queues_combo[idx][ptrc[idx]]
+                    ptrc[idx] += 1
+                    row = _attempt_counts_multi_combo(
+                        base=base, bid=bid, combo=combo, n=n, value=value, stats=stats,
+                        skipped_examples=skipped_examples, seen_texts=seen_texts_by_base[bid],
+                        base_text=base_text_by_id[bid], ctx=base_ctx_by_id[bid],
+                        seq_by_base=seq_by_base, mseed=mseed,
+                    )
+                    if row is not None:
+                        n_rows.append(row)
+                        rows_out.append(row)
+                        seen_texts_by_base[bid].add(str(row["candidate_text"]))
+                        progress = True
+                        break
+            if not progress:
+                break
+        shortfall = max(0, want - len(n_rows))
+        exhausted = bool(shortfall > 0 or stats["combinations_attempted"] >= stats["total_possible_combinations"])
+        _finalize(n, stats, n_rows, shortfall=shortfall, exhausted=exhausted, discarded=0,
+                  valid_pool_size=len(n_rows), passes=passes)
+        per_n[k] = stats
+
+    multi_counts: Counter[str] = Counter(
+        str(r["base_record_id"]) for r in rows_out if r.get("complexity") == "multi"
+    )
+    info = {
+        "mode": "counts",
+        "ops_config": list(ops_pool),
+        "counts_config": copy.deepcopy(counts_cfg),
+        "per_n": per_n,
+        "multi_pool_sizes": _pool_summary_from_counts(multi_counts, base_rows, langs),
+        "multi_perturbation": {
+            "enabled": enabled,
+            "mode": "counts",
+            "config": config_info,
+            "counts": copy.deepcopy(counts_cfg),
+            "per_n": per_n,
+            "total_generated": len(rows_out),
+            "total_generated_single": sum(1 for r in rows_out if r.get("complexity") == "single"),
+            "total_generated_multi": sum(1 for r in rows_out if r.get("complexity") == "multi"),
+            "base_rows_total": len(base_rows),
+            "note": "Per-error-count deterministic negatives: unified multi_perturbation.ops, n distinct ops per "
+                    "row (no repetition) in canonical ops order, unordered op-subset combinations; counts[n] is "
+                    "'all' (exhaustive op-subset enumeration) or N (seeded round-robin sample without replacement, "
+                    "honest shortfall/exhausted); at most one row per (base, op-subset) and no duplicate candidate "
+                    "text per base across all n; n=1 uses single-row schema, n>=2 uses sequential composition "
+                    "with mapped non-overlapping gold spans.",
+        },
+        "note": "Counts-mode negatives: unified ops, per-error-count generation without repetition, "
+                "stats in multi_perturbation.per_n (aliased at negatives.per_n).",
+    }
+    return rows_out, info
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1411,27 +1962,42 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
         )
     better_by_id = {r["record_id"]: r for r in better_rows}
 
-    # -- 3. deterministic negatives (single + random multi) -------------------------------------
+    # -- 3. deterministic negatives (legacy single+multi OR per-error counts) --------------------
     base_rows = [*human_rows, *better_rows]
     pools_by_lang = _triplet_pools(anchors, langs, seed)
-    single_neg_rows, negatives_info = build_negative_rows(anchors, base_rows, langs, cfg, seed, pools_by_lang=pools_by_lang)
-    multi_neg_rows, multi_info = build_multi_negative_rows(
-        anchors, base_rows, langs, cfg, seed, pools_by_lang=pools_by_lang, existing_single_rows=single_neg_rows,
-    )
-    negatives_info["multi_perturbation"] = multi_info
-    negatives_info["multi_pool_sizes"] = multi_info.get("pool_sizes", {})
-    negatives_info["note"] = (
-        "Deterministic perturbations with gold-by-construction MQM errors. Single-error negatives: every configured op "
-        "per base row (ops that cannot apply are skipped and recorded in by_lang). Random multi-error negatives: seeded "
-        "round-robin over base rows, k distinct ops per row (k in [min_errors, max_errors]) with unchanged-region span "
-        "mapping and non-overlapping gold spans; requested/generated/shortfall/skips/distributions are in "
-        "multi_perturbation. Positives (human/better) carry no gold MQM scores."
-    )
-    neg_rows = [*single_neg_rows, *multi_neg_rows]
-    pool_min = min((v["min"] for lg in negatives_info["pool_sizes"].values() for v in lg.values()), default=0)
-    print(f"[negatives] {len(neg_rows)} perturbed rows = {len(single_neg_rows)} single + {len(multi_neg_rows)} multi "
-          f"(requested multi={multi_info.get('requested')}, shortfall={multi_info.get('shortfall')}; base rows={len(base_rows)}; "
-          f"min single pool per base={pool_min}; ops={len(cfg['triplets']['negative_ops'])})", flush=True)
+    if is_counts_mode(cfg):
+        neg_rows, negatives_info = build_counts_negative_rows(
+            anchors, base_rows, langs, cfg, seed, pools_by_lang=pools_by_lang,
+        )
+        single_neg_rows = [r for r in neg_rows if r.get("complexity") == "single"]
+        multi_neg_rows = [r for r in neg_rows if r.get("complexity") == "multi"]
+        per_n = (negatives_info.get("multi_perturbation") or {}).get("per_n") or {}
+        per_n_summary = ", ".join(
+            f"n={n}: {st.get('generated')}/{st.get('value')} (shortfall {st.get('shortfall')}, exhausted={st.get('exhausted')})"
+            for n, st in sorted(per_n.items(), key=lambda kv: int(kv[0]))
+        )
+        print(f"[negatives] {len(neg_rows)} perturbed rows = {len(single_neg_rows)} single + {len(multi_neg_rows)} multi "
+              f"(base rows={len(base_rows)}; counts mode: {per_n_summary}; "
+              f"ops={len(cfg['multi_perturbation']['ops'])})", flush=True)
+    else:
+        single_neg_rows, negatives_info = build_negative_rows(anchors, base_rows, langs, cfg, seed, pools_by_lang=pools_by_lang)
+        multi_neg_rows, multi_info = build_multi_negative_rows(
+            anchors, base_rows, langs, cfg, seed, pools_by_lang=pools_by_lang, existing_single_rows=single_neg_rows,
+        )
+        negatives_info["multi_perturbation"] = multi_info
+        negatives_info["multi_pool_sizes"] = multi_info.get("pool_sizes", {})
+        negatives_info["note"] = (
+            "Deterministic perturbations with gold-by-construction MQM errors. Single-error negatives: every configured op "
+            "per base row (ops that cannot apply are skipped and recorded in by_lang). Random multi-error negatives: seeded "
+            "round-robin over base rows, k distinct ops per row (k in [min_errors, max_errors]) with unchanged-region span "
+            "mapping and non-overlapping gold spans; requested/generated/shortfall/skips/distributions are in "
+            "multi_perturbation. Positives (human/better) carry no gold MQM scores."
+        )
+        neg_rows = [*single_neg_rows, *multi_neg_rows]
+        pool_min = min((v["min"] for lg in negatives_info["pool_sizes"].values() for v in lg.values()), default=0)
+        print(f"[negatives] {len(neg_rows)} perturbed rows = {len(single_neg_rows)} single + {len(multi_neg_rows)} multi "
+              f"(requested multi={multi_info.get('requested')}, shortfall={multi_info.get('shortfall')}; base rows={len(base_rows)}; "
+              f"min single pool per base={pool_min}; ops={len(cfg['triplets']['negative_ops'])})", flush=True)
 
     # -- 4. sample pairs + triplets ------------------------------------------------------------
     sampled_pairs = sample_pairs(anchors, langs, int(cfg["triplets"]["pairs_per_anchor"]), seed)
@@ -1777,7 +2343,7 @@ def _write_triplet_outputs(
             "agent_claimed_improvement": "BETTER minimal-edit improvement over the human translation against the English "
                                          "anchor (non-English only); claimed, pending independent audit; positive "
                                          "candidate with NO constructed gold MQM score or annotation",
-            "gold_by_construction": "deterministic single-error or random multi-error perturbation (negatives only); "
+            "gold_by_construction": "deterministic per-error-count perturbations (1..n injected errors; negatives only); "
                                     "error type/severity/span/score fixed by construction — the only rows carrying "
                                     "constructed gold MQM annotations/scores",
         },
@@ -1925,41 +2491,74 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
                  "construction on perturbed negatives only (single- and multi-error); positives (`human`/`better`) carry no gold MQM "
                  "annotations or scores.")
     lines.append("")
-    lines.append("### Single-error negative pool")
-    lines.append("")
-    op_header = ["lang", "base_tier", "base_rows", "pool min/median/max"] + [f"`{op}`" for op in negs["ops_config"]]
-    op_rows = []
-    for lg in manifest["languages"]:
-        for tier in ("human", "better"):
-            if tier not in negs.get("by_lang", {}).get(lg, {}):
-                continue
-            ps = negs["pool_sizes"].get(lg, {}).get(tier, {})
-            st = negs["by_lang"][lg][tier]
-            op_rows.append([lg, tier, ps.get("base_rows"), f"{ps.get('min')}/{ps.get('median')}/{ps.get('max')}"] + [st.get(op, {}).get("applied", 0) for op in negs["ops_config"]])
-    lines.append(_md_table(op_header, op_rows))
-    lines.append("")
-    lines.append("Skipped counts by op (unavailable / non-prose / duplicate) are recorded in `manifest.json` → `negatives.by_lang` and example skips in `negatives.skipped_examples`.")
-    lines.append("")
     mneg = negs.get("multi_perturbation") or {}
     mcfg = mneg.get("config") or {}
-    lines.append("### Multi-error negatives (random multi-perturbation)")
-    lines.append("")
-    lines.append("Multi-error negatives are composed on a single base row by applying `k` distinct ops sequentially "
-                 "(`k` in `[min_errors, max_errors]`), mapping earlier gold error spans through the unchanged prefix/suffix "
-                 "around each edit (`spans_conflict`/threshold checks reject overlapping or touching spans) and rejecting any "
-                 "attempt whose existing error touches the changed region. `count` rows are distributed across base rows by "
-                 "seeded round-robin over a shuffled base list; single-error rows are retained as controls.")
-    lines.append("")
-    lines.append(_md_table(["metric", "value"], [
-        ["enabled", mcfg.get("enabled")], ["requested", mneg.get("requested")], ["generated", mneg.get("generated")],
-        ["shortfall", mneg.get("shortfall")], ["attempts", mneg.get("attempts_total")],
-        ["base rows", mneg.get("base_rows_total")], ["bases covered", mneg.get("bases_covered")],
-        ["k distribution", json.dumps(mneg.get("k_distribution") or {})],
-        ["ops distribution", json.dumps(mneg.get("ops_distribution") or {})],
-        ["skip reasons", json.dumps(mneg.get("skip_counts") or {})],
-        ["config", json.dumps(mcfg, ensure_ascii=False)],
-    ]))
-    lines.append("")
+    if negs.get("mode") == "counts":
+        per_n = mneg.get("per_n") or {}
+        lines.append("### Per-error-count negatives (`multi_perturbation.counts`)")
+        lines.append("")
+        lines.append("Counts mode uses unified `multi_perturbation.ops`; each n-perturbation applies n **distinct** ops "
+                     "(no repetition) in canonical configured ops order (unordered op-subset combinations, so no "
+                     "order-permutation duplicates). `all` exhaustively enumerates every n-op subset for every base row; "
+                     "a numeric N samples up to N distinct valid rows seeded and round-robin over shuffled bases without "
+                     "replacement (bounded deterministic retries for conflicts; honest shortfall/exhausted if fewer valid "
+                     "rows exist); `0` generates none for that n. At most one row per (base, op-subset) and no duplicate "
+                     "final candidate text per base across all n/single rows. n=1 rows use the single-error schema; n>=2 "
+                     "rows use sequential composition with unchanged-prefix/suffix span mapping and non-overlapping gold "
+                     "spans. Gold MQM annotations/scores exist only on negatives; positives carry no gold scores.")
+        lines.append("")
+        lines.append(_md_table(
+            ["n", "mode/value", "requested", "generated", "shortfall", "exhausted", "total possible combos",
+             "combos attempted", "attempts", "skips (reasons)", "bases covered", "ops distribution"],
+            [[n, f"{st.get('mode')}={st.get('value')}", st.get("requested"), st.get("generated"),
+              st.get("shortfall"), st.get("exhausted"), st.get("total_possible_combinations"),
+              st.get("combinations_attempted"), st.get("attempts_total"),
+              json.dumps(st.get("skip_counts") or {}), st.get("bases_covered"),
+              json.dumps(st.get("ops_distribution") or {})]
+             for n, st in sorted(per_n.items(), key=lambda kv: int(kv[0]))],
+        ))
+        lines.append("")
+        lines.append("### Multi-error negatives (random multi-perturbation)")
+        lines.append("")
+        lines.append(f"- Enabled: `{mcfg.get('enabled')}` · counts: `{json.dumps(mneg.get('counts') or mcfg.get('counts') or {}, ensure_ascii=False)}` · "
+                     f"total generated: `{mneg.get('total_generated')}` (single `{mneg.get('total_generated_single')}`, multi `{mneg.get('total_generated_multi')}`)")
+        lines.append(f"- Config: `{json.dumps(mcfg, ensure_ascii=False)}`")
+        lines.append("- Per-n pool sizes, per-base counts/attempts, skip reasons and ordered op-subset combo counts are recorded in `manifest.json` → `negatives.multi_perturbation.per_n` (aliased at `negatives.per_n`).")
+        lines.append("")
+    else:
+        lines.append("### Single-error negative pool")
+        lines.append("")
+        op_header = ["lang", "base_tier", "base_rows", "pool min/median/max"] + [f"`{op}`" for op in negs["ops_config"]]
+        op_rows = []
+        for lg in manifest["languages"]:
+            for tier in ("human", "better"):
+                if tier not in negs.get("by_lang", {}).get(lg, {}):
+                    continue
+                ps = negs["pool_sizes"].get(lg, {}).get(tier, {})
+                st = negs["by_lang"][lg][tier]
+                op_rows.append([lg, tier, ps.get("base_rows"), f"{ps.get('min')}/{ps.get('median')}/{ps.get('max')}"] + [st.get(op, {}).get("applied", 0) for op in negs["ops_config"]])
+        lines.append(_md_table(op_header, op_rows))
+        lines.append("")
+        lines.append("Skipped counts by op (unavailable / non-prose / duplicate) are recorded in `manifest.json` → `negatives.by_lang` and example skips in `negatives.skipped_examples`.")
+        lines.append("")
+        lines.append("### Multi-error negatives (random multi-perturbation)")
+        lines.append("")
+        lines.append("Multi-error negatives are composed on a single base row by applying `k` distinct ops sequentially "
+                     "(`k` in `[min_errors, max_errors]`), mapping earlier gold error spans through the unchanged prefix/suffix "
+                     "around each edit (`spans_conflict`/threshold checks reject overlapping or touching spans) and rejecting any "
+                     "attempt whose existing error touches the changed region. `count` rows are distributed across base rows by "
+                     "seeded round-robin over a shuffled base list; single-error rows are retained as controls.")
+        lines.append("")
+        lines.append(_md_table(["metric", "value"], [
+            ["enabled", mcfg.get("enabled")], ["requested", mneg.get("requested")], ["generated", mneg.get("generated")],
+            ["shortfall", mneg.get("shortfall")], ["attempts", mneg.get("attempts_total")],
+            ["base rows", mneg.get("base_rows_total")], ["bases covered", mneg.get("bases_covered")],
+            ["k distribution", json.dumps(mneg.get("k_distribution") or {})],
+            ["ops distribution", json.dumps(mneg.get("ops_distribution") or {})],
+            ["skip reasons", json.dumps(mneg.get("skip_counts") or {})],
+            ["config", json.dumps(mcfg, ensure_ascii=False)],
+        ]))
+        lines.append("")
     lines.append("## Sampled language pairs (balanced, deterministic)")
     lines.append("")
     lines.append(f"- Total possible ordered pairs (`s≠t`): {samp['total_possible_pairs']} · sampled pairs: {samp['n_pairs_sampled']} ({samp['pairs_per_anchor']} per anchor) · seed {samp['seed']}")
@@ -2114,13 +2713,32 @@ def render_triplets_reader(out_dir: Path) -> Path:
                        ("multi negatives", complexity_counts.get("multi", 0))):
         parts.append(f"<div class='stat'><div class='v'>{val}</div><div class='l'>{esc(label)}</div></div>")
     parts.append("</div>")
+    neg_obj = manifest.get("negatives") or {}
+    counts_mode = neg_obj.get("mode") == "counts"
+    if counts_mode:
+        per_n_r = ((neg_obj.get("multi_perturbation") or {}).get("per_n") or {})
+        parts.append("<h3 class='sec-title'>Per-error-count negatives (counts mode; no op repetition)</h3>")
+        parts.append("<p class='note'>Counts mode: n-perturbation = n distinct ops in canonical order (unordered op subsets); "
+                     "no <code>(base, op-subset)</code> repeat and no duplicate candidate text per base across all n. "
+                     "<code>all</code> enumerates every op subset per base; numeric N samples distinct valid rows seeded round-robin "
+                     "without replacement; shortfall/exhausted are recorded honestly. Per-n details (per-base pool sizes, attempts, "
+                     "skip reasons, ordered combo counts) are in <code>manifest.json</code> → <code>negatives.multi_perturbation.per_n</code>.</p>")
+        parts.append("<table class='edits'><tr><th>n</th><th>mode/value</th><th>requested</th><th>generated</th><th>shortfall</th>"
+                     "<th>exhausted</th><th>total combos</th><th>combos attempted</th><th>attempts</th><th>bases covered</th><th>skip reasons</th></tr>")
+        for n_key, st in sorted(per_n_r.items(), key=lambda kv: int(kv[0])):
+            parts.append(f"<tr><td>{esc(n_key)}</td><td>{esc(st.get('mode'))}={esc(st.get('value'))}</td>"
+                         f"<td>{esc(st.get('requested'))}</td><td>{st.get('generated')}</td><td>{st.get('shortfall')}</td>"
+                         f"<td>{esc(st.get('exhausted'))}</td><td>{st.get('total_possible_combinations')}</td>"
+                         f"<td>{st.get('combinations_attempted')}</td><td>{st.get('attempts_total')}</td>"
+                         f"<td>{st.get('bases_covered')}</td><td>{esc(json.dumps(st.get('skip_counts') or {}, ensure_ascii=False))}</td></tr>")
+        parts.append("</table>")
     parts.append("<div class='note'><b>Roles.</b> Source role <code>anchor</code> = English anchor article (only when source lang is en). "
                  "Non-English sources are <code>human</code> (Wikipedia translation) or <code>better</code> (LLM minimal-edit improvement against the English anchor). "
                  "Positive tier is the target candidate type (<code>human</code> or <code>better</code>; en target only <code>human</code>). "
                  "Positives (<code>human</code>/<code>better</code>) are assumed-clean/claimed texts with no constructed gold MQM score "
                  "(residual errors may exist). Gold MQM annotations/scores exist only on negatives: deterministic perturbations of the "
-                 "same base tier, single-error and random multi-error (k distinct ops, non-overlapping gold spans), gold errors/scores "
-                 "by construction. English never has a BETTER candidate.</div>")
+                 "same base tier, single-error and multi-error (n distinct ops in canonical order, non-overlapping gold spans; "
+                 "counts mode enumerates/samples per injected-error count), gold errors/scores by construction. English never has a BETTER candidate.</div>")
     # counts tables
     parts.append("<h3 class='sec-title'>Counts by pair (source→target)</h3>")
     langs = manifest["languages"]

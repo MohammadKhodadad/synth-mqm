@@ -11,12 +11,17 @@ Checks:
   NO gold MQM annotations/scores (errors == [], scores is None)
 - better rows: non-English only; edit replay reproduces candidate_text; no-op edits absent;
   validation flags true; provenance prompt_version matches; NO gold MQM scores (errors == [], scores is None)
-- perturbed rows: single-error (complexity='single', perturbation_ops=[op]) and random multi-error
-  (complexity='multi', 2..max_errors distinct ops composed sequentially) rows; base row exists and
+- perturbed rows: single-error (complexity='single', perturbation_ops=[op]) and multi-error
+  (complexity='multi', k distinct ops, sequential composition) rows; in counts mode
+  (multi_perturbation.counts) n=1 uses the single schema and n>=2 multi with canonical
+  ops-list order and no repeated ops; legacy mode allows 2..max_errors; base row exists and
   matches base_text; per-error span/type/severity/weight/removed/original semantics; op-specific
   replay checks for single rows; non-overlapping gold spans (adjacent non-empty spans allowed); gold
   error_count == n_injected_errors == len(errors), penalty sum == sum weights; scores recomputed from
-  errors match; base_tier matches base row; record_id/perturbation/perturbation_ops consistency
+  errors match; base_tier matches base row; record_id/perturbation/perturbation_ops consistency; in
+  counts mode no duplicate (base, op-subset), no duplicate candidate text per base, and per-n
+  manifest stats/invariants (mode/value/requested/generated/shortfall/exhausted/attempts/skips/
+  distributions/coverage) match actual rows
 - triplets: s != t; refs exist; texts match referenced rows; role/tier rules (en only anchor/human;
   no better for en); negative base_tier == positive tier; op/perturbation_ops/complexity match;
   `gold_negative` present and matches the negative row (errors/scores/penalty/count); NO
@@ -33,6 +38,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 from collections import Counter
@@ -288,6 +294,25 @@ def _check_scores(rid: str, row: dict[str, Any], text: str, errors: list[dict[st
     return problems
 
 
+def _counts_pool_sizes(
+    base_rows: list[dict[str, Any]], languages: list[str], per_base_counts: Counter[str],
+) -> dict[str, dict[str, dict[str, Any]]]:
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for lg in languages:
+        for tier in ("human", "better"):
+            sizes = [
+                int(per_base_counts.get(str(b.get("record_id")), 0)) for b in base_rows
+                if str(b.get("lang")) == lg and str(b.get("base_tier")) == tier
+            ]
+            if not sizes:
+                continue
+            ss = sorted(sizes)
+            out.setdefault(lg, {})[tier] = {
+                "base_rows": len(ss), "min": ss[0], "median": ss[len(ss) // 2], "max": ss[-1], "total": sum(ss),
+            }
+    return out
+
+
 def validate(dataset_dir: Path) -> list[str]:
     errors: list[str] = []
     dataset_dir = Path(dataset_dir)
@@ -355,18 +380,6 @@ def validate(dataset_dir: Path) -> list[str]:
         mcfg = {}
     if "enabled" in mcfg and not isinstance(mcfg.get("enabled"), bool):
         errors.append("manifest config.multi_perturbation.enabled must be boolean")
-    mcount = mcfg.get("count", 0)
-    if not isinstance(mcount, int) or isinstance(mcount, bool) or mcount < 0:
-        errors.append(f"manifest config.multi_perturbation.count invalid: {mcount!r}")
-        mcount = 0
-    mmin = mcfg.get("min_errors", 2)
-    mmax = mcfg.get("max_errors", 3)
-    if not isinstance(mmin, int) or isinstance(mmin, bool) or mmin < 2:
-        errors.append(f"manifest config.multi_perturbation.min_errors invalid: {mmin!r}")
-        mmin = 2
-    if not isinstance(mmax, int) or isinstance(mmax, bool) or mmax < mmin:
-        errors.append(f"manifest config.multi_perturbation.max_errors invalid: {mmax!r}")
-        mmax = max(mmin, 2)
     mops_cfg = mcfg.get("ops") or []
     if not isinstance(mops_cfg, list) or not mops_cfg:
         errors.append("manifest config.multi_perturbation.ops must be a non-empty list")
@@ -378,10 +391,56 @@ def validate(dataset_dir: Path) -> list[str]:
             errors.append(f"manifest config.multi_perturbation.ops unknown op {op!r}")
         if op == "untranslated_insert":
             errors.append("manifest config.multi_perturbation.ops must not contain untranslated_insert")
-    if len(mops_cfg) < mmax:
-        errors.append(f"manifest config.multi_perturbation.ops has {len(mops_cfg)} ops < max_errors={mmax}")
     if mcfg.get("seed") is not None and (not isinstance(mcfg.get("seed"), int) or isinstance(mcfg.get("seed"), bool)):
         errors.append("manifest config.multi_perturbation.seed must be an integer")
+    counts_mode = isinstance(mcfg.get("counts"), dict)
+    counts_valid: dict[str, Any] | None = None
+    mcount = 0
+    mmin, mmax = 2, 3
+    if counts_mode:
+        bad_ckey = sorted(set(mcfg) - {"enabled", "counts", "ops", "seed"})
+        if bad_ckey:
+            errors.append(f"manifest config.multi_perturbation counts mode has unexpected key(s): {bad_ckey}")
+        if list(neg_ops_cfg) != list(mops_cfg):
+            errors.append("manifest config.triplets.negative_ops must equal multi_perturbation.ops in counts mode")
+        craw = mcfg.get("counts") or {}
+        if not craw:
+            errors.append("manifest config.multi_perturbation.counts must be a non-empty object")
+        counts_valid = {}
+        for ck, cv in craw.items():
+            if not isinstance(ck, str) or not ck.isdigit() or int(ck) < 1 or str(int(ck)) != ck:
+                errors.append(f"manifest config.multi_perturbation.counts key {ck!r} invalid")
+                continue
+            if int(ck) > len(mops_cfg):
+                errors.append(f"manifest config.multi_perturbation.counts key {ck!r} exceeds len(ops)={len(mops_cfg)}")
+                continue
+            if cv == "all":
+                counts_valid[str(int(ck))] = "all"
+            elif isinstance(cv, int) and not isinstance(cv, bool) and cv >= 0:
+                counts_valid[str(int(ck))] = int(cv)
+            else:
+                errors.append(f"manifest config.multi_perturbation.counts[{ck!r}] value invalid: {cv!r}")
+        mmin, mmax = 2, max(2, len(mops_cfg))
+    else:
+        if mcfg.get("counts") is not None:
+            errors.append("manifest config.multi_perturbation.counts must be an object or null")
+        bad_mkeys = sorted(set(mcfg) - {"enabled", "count", "min_errors", "max_errors", "ops", "seed", "counts"})
+        if bad_mkeys:
+            errors.append(f"manifest config.multi_perturbation has unknown key(s): {bad_mkeys}")
+        mcount = mcfg.get("count", 0)
+        if not isinstance(mcount, int) or isinstance(mcount, bool) or mcount < 0:
+            errors.append(f"manifest config.multi_perturbation.count invalid: {mcount!r}")
+            mcount = 0
+        mmin = mcfg.get("min_errors", 2)
+        mmax = mcfg.get("max_errors", 3)
+        if not isinstance(mmin, int) or isinstance(mmin, bool) or mmin < 2:
+            errors.append(f"manifest config.multi_perturbation.min_errors invalid: {mmin!r}")
+            mmin = 2
+        if not isinstance(mmax, int) or isinstance(mmax, bool) or mmax < mmin:
+            errors.append(f"manifest config.multi_perturbation.max_errors invalid: {mmax!r}")
+            mmax = max(mmin, 2)
+        if len(mops_cfg) < mmax:
+            errors.append(f"manifest config.multi_perturbation.ops has {len(mops_cfg)} ops < max_errors={mmax}")
     ecfg = cfg.get("evaluation")
     if ecfg is not None:
         if not isinstance(ecfg, dict):
@@ -667,6 +726,11 @@ def validate(dataset_dir: Path) -> list[str]:
                     continue
                 if op not in neg_ops_cfg:
                     errors.append(f"{rid}: op {op!r} not in configured negative_ops")
+                if counts_mode and counts_valid is not None:
+                    if "1" not in counts_valid:
+                        errors.append(f"{rid}: single row present but multi_perturbation.counts has no '1' entry")
+                    elif counts_valid["1"] != "all" and int(counts_valid["1"]) == 0:
+                        errors.append(f"{rid}: single row present but multi_perturbation.counts['1'] == 0")
                 expected_rid = f"{aid}:{lg}:{tier}:neg_{op}"
                 if rid != expected_rid:
                     errors.append(f"{rid}: perturbed record_id must be {expected_rid!r}")
@@ -676,12 +740,30 @@ def validate(dataset_dir: Path) -> list[str]:
             else:
                 if op != "+".join(ops_field):
                     errors.append(f"{rid}: multi perturbation {op!r} must equal '+'.join(perturbation_ops) {('+'.join(ops_field))!r}")
-                if k < max(2, mmin) or k > max(mmax, 2):
-                    errors.append(f"{rid}: multi row has {k} injected errors, outside configured [{max(2, mmin)}, {mmax}]")
-                if mops_cfg:
-                    bad_ops = [o for o in ops_field if o not in mops_cfg]
-                    if bad_ops:
-                        errors.append(f"{rid}: multi perturbation_ops not in configured multi_perturbation.ops: {bad_ops}")
+                if counts_mode:
+                    if k < 2:
+                        errors.append(f"{rid}: multi row must have at least 2 injected errors, got {k}")
+                    if counts_valid is not None:
+                        ckey = str(k)
+                        if ckey not in counts_valid:
+                            errors.append(f"{rid}: multi row error count {k} is not configured in multi_perturbation.counts")
+                        elif counts_valid[ckey] != "all" and int(counts_valid[ckey]) == 0:
+                            errors.append(f"{rid}: multi row error count {k} present but multi_perturbation.counts[{ckey!r}] == 0")
+                    if mops_cfg:
+                        bad_ops = [o for o in ops_field if o not in mops_cfg]
+                        if bad_ops:
+                            errors.append(f"{rid}: multi perturbation_ops not in configured multi_perturbation.ops: {bad_ops}")
+                        else:
+                            idxs = [mops_cfg.index(o) for o in ops_field]
+                            if idxs != sorted(idxs):
+                                errors.append(f"{rid}: perturbation_ops are not in canonical multi_perturbation.ops order")
+                else:
+                    if k < max(2, mmin) or k > max(mmax, 2):
+                        errors.append(f"{rid}: multi row has {k} injected errors, outside configured [{max(2, mmin)}, {mmax}]")
+                    if mops_cfg:
+                        bad_ops = [o for o in ops_field if o not in mops_cfg]
+                        if bad_ops:
+                            errors.append(f"{rid}: multi perturbation_ops not in configured multi_perturbation.ops: {bad_ops}")
                 prefix = f"{aid}:{lg}:{tier}:multi_"
                 if not str(rid).startswith(prefix):
                     errors.append(f"{rid}: multi perturbed record_id must start with {prefix!r}")
@@ -747,6 +829,35 @@ def validate(dataset_dir: Path) -> list[str]:
     for aid, lg in sorted(expected_human):
         if (aid, lg) not in seen_human:
             errors.append(f"missing human candidate row for {aid}:{lg}")
+    if counts_mode:
+        seen_base_subsets: dict[tuple[str, tuple[str, ...]], str] = {}
+        seen_base_texts: dict[str, dict[str, str]] = {}
+        for r in rows:
+            if r.get("candidate_kind") != "perturbed":
+                continue
+            rid = str(r.get("record_id"))
+            base_rid = str(r.get("base_record_id"))
+            ops_list = [str(o) for o in (r.get("perturbation_ops") or [])]
+            subset_key = (base_rid, tuple(sorted(ops_list)))
+            prev_rid = seen_base_subsets.get(subset_key)
+            if prev_rid is not None:
+                errors.append(
+                    f"{rid}: duplicate (base, op-subset) combination with {prev_rid} for base {base_rid!r}: {subset_key[1]!r}"
+                )
+            else:
+                seen_base_subsets[subset_key] = rid
+            text = r.get("candidate_text")
+            if isinstance(text, str):
+                base_texts = seen_base_texts.setdefault(base_rid, {})
+                if text in base_texts:
+                    errors.append(
+                        f"{rid}: duplicate candidate_text for base {base_rid!r} (also {base_texts[text]})"
+                    )
+                else:
+                    base_texts[text] = rid
+                brow = row_by_id.get(base_rid)
+                if brow is not None and text == brow.get("candidate_text"):
+                    errors.append(f"{rid}: perturbed candidate_text is identical to base row {base_rid!r}")
     # ---- triplets ----------------------------------------------------------------------------
     seen_tid: set[str] = set()
     anchor_by_triplet: dict[str, str] = {}
@@ -1086,80 +1197,208 @@ def validate(dataset_dir: Path) -> list[str]:
     negs = manifest.get("negatives") or {}
     if negs.get("ops_config") != neg_ops_cfg:
         errors.append("manifest negatives.ops_config != config.negative_ops")
-    actual_pert = Counter(
-        (r.get("lang"), r.get("base_tier"), r.get("perturbation"))
-        for r in rows if r.get("candidate_kind") == "perturbed" and r.get("complexity", "single") == "single"
-    )
-    byl = negs.get("by_lang") or {}
-    for (lg, tier, op), n in actual_pert.items():
-        if (byl.get(lg) or {}).get(tier, {}).get(op, {}).get("applied") != n:
-            errors.append(f"manifest negatives.by_lang[{lg}][{tier}][{op}].applied != {n}")
-    for lg, tiers in byl.items():
-        for tier, ops in tiers.items():
-            for op, st in ops.items():
-                n = actual_pert.get((lg, tier, op), 0)
-                if st.get("applied") != n:
-                    errors.append(f"manifest negatives.by_lang[{lg}][{tier}][{op}].applied {st.get('applied')} != {n}")
-    # ---- multi perturbation block -------------------------------------------------------------
-    mneg = negs.get("multi_perturbation")
-    if not isinstance(mneg, dict):
-        errors.append("manifest negatives.multi_perturbation missing")
-    else:
-        if mneg.get("config") != mcfg:
-            errors.append("manifest negatives.multi_perturbation.config != manifest config.multi_perturbation")
+    if counts_mode:
+        mneg = negs.get("multi_perturbation")
+        base_rows_all = [r for r in rows if r.get("candidate_kind") in ("human", "better")]
+        base_ids_all = [str(r.get("record_id")) for r in base_rows_all]
+        pert_rows = [r for r in rows if r.get("candidate_kind") == "perturbed"]
         exp_enabled = bool(mcfg.get("enabled", False))
-        exp_requested = mcount if exp_enabled else 0
-        multi_rows = [r for r in rows if r.get("candidate_kind") == "perturbed" and r.get("complexity") == "multi"]
-        if mneg.get("enabled") != exp_enabled:
-            errors.append("manifest negatives.multi_perturbation.enabled != config.multi_perturbation.enabled")
-        if mneg.get("requested") != exp_requested:
-            errors.append(f"manifest negatives.multi_perturbation.requested {mneg.get('requested')} != {exp_requested}")
-        if mneg.get("generated") != len(multi_rows):
-            errors.append(f"manifest negatives.multi_perturbation.generated {mneg.get('generated')} != {len(multi_rows)} multi rows")
-        if mneg.get("shortfall") != exp_requested - len(multi_rows):
-            errors.append("manifest negatives.multi_perturbation.shortfall != requested - generated")
-        if exp_enabled and len(multi_rows) != exp_requested:
-            errors.append(f"multi_perturbation enabled with count={exp_requested} but generated {len(multi_rows)} multi rows")
-        if negs.get("multi_pool_sizes") != (mneg.get("pool_sizes") or {}):
-            errors.append("manifest negatives.multi_pool_sizes != multi_perturbation.pool_sizes")
-        # row-derived distributions
-        k_dist: Counter = Counter()
-        ops_dist: Counter = Counter()
-        combo_counts: Counter = Counter()
-        per_base: Counter = Counter()
-        byl_multi: dict[str, dict[str, int]] = {}
-        for mr in multi_rows:
-            mops = mr.get("perturbation_ops") or []
-            k_dist[str(len(mops))] += 1
-            ops_dist.update(mops)
-            combo_counts["+".join(mops)] += 1
-            per_base[str(mr.get("base_record_id"))] += 1
-            byl_multi.setdefault(str(mr.get("lang")), {})[str(mr.get("base_tier"))] = (
-                byl_multi.setdefault(str(mr.get("lang")), {}).get(str(mr.get("base_tier")), 0) + 1
-            )
-        if mneg.get("k_distribution") != dict(sorted(k_dist.items())):
-            errors.append("manifest negatives.multi_perturbation.k_distribution != actual multi rows")
-        if mneg.get("ops_distribution") != dict(sorted(ops_dist.items())):
-            errors.append("manifest negatives.multi_perturbation.ops_distribution != actual multi rows")
-        if mneg.get("ops_combo_counts") != dict(sorted(combo_counts.items(), key=lambda kv: (-kv[1], kv[0]))):
-            errors.append("manifest negatives.multi_perturbation.ops_combo_counts != actual multi rows")
-        if mneg.get("by_lang") != byl_multi:
-            errors.append("manifest negatives.multi_perturbation.by_lang != actual multi rows")
-        pbc = mneg.get("per_base_counts") or {}
-        if any(int(pbc.get(str(b.get("record_id")), 0)) != int(per_base.get(str(b.get("record_id")), 0))
-               for b in rows if b.get("candidate_kind") in ("human", "better")):
-            errors.append("manifest negatives.multi_perturbation.per_base_counts != actual multi rows")
-        if sum(int(v) for v in per_base.values()) != len(multi_rows):
-            errors.append("internal: multi per-base count sum mismatch")
-        if mneg.get("bases_covered") != len(per_base):
-            errors.append("manifest negatives.multi_perturbation.bases_covered != bases with multi rows")
-        if not isinstance(mneg.get("attempts_total"), int) or int(mneg.get("attempts_total", -1)) < len(multi_rows):
-            errors.append("manifest negatives.multi_perturbation.attempts_total invalid (< generated)")
-        if sum(int(v) for v in (mneg.get("skip_counts") or {}).values()) != int(mneg.get("attempts_total", 0)) - len(multi_rows):
-            errors.append("manifest negatives.multi_perturbation skip counts + generated != attempts_total")
-        pba = mneg.get("per_base_attempts") or {}
-        if sum(int(v) for v in pba.values()) != int(mneg.get("attempts_total", -1)):
-            errors.append("manifest negatives.multi_perturbation.per_base_attempts sum != attempts_total")
+        if not isinstance(mneg, dict):
+            errors.append("manifest negatives.multi_perturbation missing")
+        else:
+            if mneg.get("config") != mcfg:
+                errors.append("manifest negatives.multi_perturbation.config != manifest config.multi_perturbation")
+            if mneg.get("mode") != "counts":
+                errors.append("manifest negatives.multi_perturbation.mode must be 'counts' in counts mode")
+            if mneg.get("enabled") != exp_enabled:
+                errors.append("manifest negatives.multi_perturbation.enabled != config.multi_perturbation.enabled")
+            per_n = mneg.get("per_n")
+            if not isinstance(per_n, dict):
+                errors.append("manifest negatives.multi_perturbation.per_n missing")
+                per_n = {}
+            elif counts_valid is not None and set(per_n) != set(counts_valid):
+                errors.append("manifest negatives.multi_perturbation.per_n keys != config counts keys")
+            if "per_n" in negs and negs.get("per_n") != per_n:
+                errors.append("manifest negatives.per_n != multi_perturbation.per_n")
+            if not exp_enabled:
+                if pert_rows:
+                    errors.append("counts mode enabled=false must have no perturbed rows")
+                for n_key, st in per_n.items():
+                    if isinstance(st, dict) and st.get("generated") != 0:
+                        errors.append(f"counts per_n[{n_key}] generated must be 0 when enabled=false")
+            elif counts_valid is not None:
+                for n_key in sorted(counts_valid, key=int):
+                    n = int(n_key)
+                    exp_val = counts_valid[n_key]
+                    st = per_n.get(n_key)
+                    if not isinstance(st, dict):
+                        errors.append(f"manifest negatives.multi_perturbation.per_n[{n_key!r}] missing")
+                        continue
+                    exp_mode = "all" if exp_val == "all" else "numeric"
+                    if st.get("n") != n:
+                        errors.append(f"per_n[{n_key}].n mismatch")
+                    if st.get("mode") != exp_mode:
+                        errors.append(f"per_n[{n_key}].mode {st.get('mode')!r} != {exp_mode!r}")
+                    if st.get("value") != exp_val or st.get("requested") != exp_val:
+                        errors.append(f"per_n[{n_key}] value/requested != config value {exp_val!r}")
+                    n_rows = [r for r in pert_rows if r.get("n_injected_errors") == n]
+                    gen = len(n_rows)
+                    if st.get("generated") != gen:
+                        errors.append(f"per_n[{n_key}].generated {st.get('generated')} != actual {gen} rows")
+                    if exp_mode == "all":
+                        if st.get("shortfall") != 0:
+                            errors.append(f"per_n[{n_key}].shortfall must be 0 in all mode")
+                        if st.get("exhausted") is not True:
+                            errors.append(f"per_n[{n_key}].exhausted must be true in all mode")
+                    else:
+                        want = int(exp_val)
+                        if gen > want:
+                            errors.append(f"per_n[{n_key}] generated {gen} exceeds requested {want}")
+                        exp_short = max(0, want - gen)
+                        if st.get("shortfall") != exp_short:
+                            errors.append(f"per_n[{n_key}].shortfall {st.get('shortfall')} != {exp_short}")
+                        if exp_short > 0 and st.get("exhausted") is not True:
+                            errors.append(f"per_n[{n_key}].exhausted must be true when shortfall > 0")
+                    total_possible = len(base_rows_all) * math.comb(len(mops_cfg), n) if len(mops_cfg) >= n else 0
+                    if st.get("total_possible_combinations") != total_possible:
+                        errors.append(f"per_n[{n_key}].total_possible_combinations != {total_possible}")
+                    if st.get("combinations_per_base") != (math.comb(len(mops_cfg), n) if len(mops_cfg) >= n else 0):
+                        errors.append(f"per_n[{n_key}].combinations_per_base mismatch")
+                    attempts = st.get("attempts_total")
+                    if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < gen:
+                        errors.append(f"per_n[{n_key}].attempts_total invalid (< generated)")
+                        attempts = gen
+                    skips = st.get("skip_counts")
+                    if not isinstance(skips, dict) or any(not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in skips.values()):
+                        errors.append(f"per_n[{n_key}].skip_counts invalid")
+                        skips = {}
+                    discarded = st.get("discarded_unselected", 0)
+                    if not isinstance(discarded, int) or isinstance(discarded, bool) or discarded < 0:
+                        errors.append(f"per_n[{n_key}].discarded_unselected invalid")
+                        discarded = 0
+                    vpool = st.get("valid_pool_size")
+                    if vpool != gen + discarded:
+                        errors.append(f"per_n[{n_key}].valid_pool_size != generated + discarded_unselected")
+                    if attempts != gen + discarded + sum(int(v) for v in skips.values()):
+                        errors.append(f"per_n[{n_key}]: attempts_total != generated + discarded_unselected + sum(skip_counts)")
+                    catt = st.get("combinations_attempted")
+                    if not isinstance(catt, int) or isinstance(catt, bool) or catt < 0 or catt > total_possible:
+                        errors.append(f"per_n[{n_key}].combinations_attempted invalid")
+                        catt = 0
+                    if st.get("unattempted_combinations") != total_possible - catt:
+                        errors.append(f"per_n[{n_key}].unattempted_combinations mismatch")
+                    if exp_mode == "all" and (catt != total_possible or discarded != 0):
+                        errors.append(f"per_n[{n_key}] all mode must attempt every combination and discard 0")
+                    k_dist = Counter(str(int(r.get("n_injected_errors", 0))) for r in n_rows)
+                    if st.get("k_distribution") != dict(sorted(k_dist.items())):
+                        errors.append(f"per_n[{n_key}].k_distribution != actual rows")
+                    ops_dist = Counter(o for r in n_rows for o in (r.get("perturbation_ops") or []))
+                    if st.get("ops_distribution") != dict(sorted(ops_dist.items())):
+                        errors.append(f"per_n[{n_key}].ops_distribution != actual rows")
+                    combos_cnt = Counter("+".join(r.get("perturbation_ops") or []) for r in n_rows)
+                    if st.get("ops_combo_counts") != dict(sorted(combos_cnt.items(), key=lambda kv: (-kv[1], kv[0]))):
+                        errors.append(f"per_n[{n_key}].ops_combo_counts != actual rows")
+                    if st.get("base_rows_total") != len(base_rows_all):
+                        errors.append(f"per_n[{n_key}].base_rows_total mismatch")
+                    pbc = st.get("per_base_counts") or {}
+                    pba = st.get("per_base_attempts") or {}
+                    pbca = st.get("per_base_combinations_attempted") or {}
+                    bc_actual = Counter(str(r.get("base_record_id")) for r in n_rows)
+                    if any(int(pbc.get(bid, 0)) != int(bc_actual.get(bid, 0)) for bid in base_ids_all):
+                        errors.append(f"per_n[{n_key}].per_base_counts != actual rows")
+                    if sum(int(v) for v in pbc.values()) != gen:
+                        errors.append(f"per_n[{n_key}].per_base_counts sum != generated")
+                    if st.get("bases_covered") != sum(1 for v in bc_actual.values() if v > 0):
+                        errors.append(f"per_n[{n_key}].bases_covered != bases with rows")
+                    if sum(int(v) for v in pba.values()) != attempts:
+                        errors.append(f"per_n[{n_key}].per_base_attempts sum != attempts_total")
+                    if sum(int(v) for v in pbca.values()) != catt:
+                        errors.append(f"per_n[{n_key}].per_base_combinations_attempted sum != combinations_attempted")
+                    exp_pool = _counts_pool_sizes(base_rows_all, languages, Counter(bc_actual))
+                    if st.get("pool_sizes") != exp_pool:
+                        errors.append(f"per_n[{n_key}].pool_sizes != actual rows")
+                    exp_by_lang: dict[str, dict[str, int]] = {}
+                    for r in base_rows_all:
+                        exp_by_lang.setdefault(str(r.get("lang")), {}).setdefault(str(r.get("base_tier")), 0)
+                    for r in n_rows:
+                        exp_by_lang[str(r.get("lang"))][str(r.get("base_tier"))] += 1
+                    if st.get("by_lang") != exp_by_lang:
+                        errors.append(f"per_n[{n_key}].by_lang != actual rows")
+    else:
+        actual_pert = Counter(
+            (r.get("lang"), r.get("base_tier"), r.get("perturbation"))
+            for r in rows if r.get("candidate_kind") == "perturbed" and r.get("complexity", "single") == "single"
+        )
+        byl = negs.get("by_lang") or {}
+        for (lg, tier, op), n in actual_pert.items():
+            if (byl.get(lg) or {}).get(tier, {}).get(op, {}).get("applied") != n:
+                errors.append(f"manifest negatives.by_lang[{lg}][{tier}][{op}].applied != {n}")
+        for lg, tiers in byl.items():
+            for tier, ops in tiers.items():
+                for op, st in ops.items():
+                    n = actual_pert.get((lg, tier, op), 0)
+                    if st.get("applied") != n:
+                        errors.append(f"manifest negatives.by_lang[{lg}][{tier}][{op}].applied {st.get('applied')} != {n}")
+        # ---- multi perturbation block (legacy) ------------------------------------------------
+        mneg = negs.get("multi_perturbation")
+        if not isinstance(mneg, dict):
+            errors.append("manifest negatives.multi_perturbation missing")
+        else:
+            if mneg.get("config") != mcfg:
+                errors.append("manifest negatives.multi_perturbation.config != manifest config.multi_perturbation")
+            exp_enabled = bool(mcfg.get("enabled", False))
+            exp_requested = mcount if exp_enabled else 0
+            multi_rows = [r for r in rows if r.get("candidate_kind") == "perturbed" and r.get("complexity") == "multi"]
+            if mneg.get("enabled") != exp_enabled:
+                errors.append("manifest negatives.multi_perturbation.enabled != config.multi_perturbation.enabled")
+            if mneg.get("requested") != exp_requested:
+                errors.append(f"manifest negatives.multi_perturbation.requested {mneg.get('requested')} != {exp_requested}")
+            if mneg.get("generated") != len(multi_rows):
+                errors.append(f"manifest negatives.multi_perturbation.generated {mneg.get('generated')} != {len(multi_rows)} multi rows")
+            if mneg.get("shortfall") != exp_requested - len(multi_rows):
+                errors.append("manifest negatives.multi_perturbation.shortfall != requested - generated")
+            if exp_enabled and len(multi_rows) != exp_requested:
+                errors.append(f"multi_perturbation enabled with count={exp_requested} but generated {len(multi_rows)} multi rows")
+            if negs.get("multi_pool_sizes") != (mneg.get("pool_sizes") or {}):
+                errors.append("manifest negatives.multi_pool_sizes != multi_perturbation.pool_sizes")
+            # row-derived distributions
+            k_dist = Counter()
+            ops_dist = Counter()
+            combo_counts = Counter()
+            per_base = Counter()
+            byl_multi: dict[str, dict[str, int]] = {}
+            for mr in multi_rows:
+                mops = mr.get("perturbation_ops") or []
+                k_dist[str(len(mops))] += 1
+                ops_dist.update(mops)
+                combo_counts["+".join(mops)] += 1
+                per_base[str(mr.get("base_record_id"))] += 1
+                byl_multi.setdefault(str(mr.get("lang")), {})[str(mr.get("base_tier"))] = (
+                    byl_multi.setdefault(str(mr.get("lang")), {}).get(str(mr.get("base_tier")), 0) + 1
+                )
+            if mneg.get("k_distribution") != dict(sorted(k_dist.items())):
+                errors.append("manifest negatives.multi_perturbation.k_distribution != actual multi rows")
+            if mneg.get("ops_distribution") != dict(sorted(ops_dist.items())):
+                errors.append("manifest negatives.multi_perturbation.ops_distribution != actual multi rows")
+            if mneg.get("ops_combo_counts") != dict(sorted(combo_counts.items(), key=lambda kv: (-kv[1], kv[0]))):
+                errors.append("manifest negatives.multi_perturbation.ops_combo_counts != actual multi rows")
+            if mneg.get("by_lang") != byl_multi:
+                errors.append("manifest negatives.multi_perturbation.by_lang != actual multi rows")
+            pbc = mneg.get("per_base_counts") or {}
+            if any(int(pbc.get(str(b.get("record_id")), 0)) != int(per_base.get(str(b.get("record_id")), 0))
+                   for b in rows if b.get("candidate_kind") in ("human", "better")):
+                errors.append("manifest negatives.multi_perturbation.per_base_counts != actual multi rows")
+            if sum(int(v) for v in per_base.values()) != len(multi_rows):
+                errors.append("internal: multi per-base count sum mismatch")
+            if mneg.get("bases_covered") != len(per_base):
+                errors.append("manifest negatives.multi_perturbation.bases_covered != bases with multi rows")
+            if not isinstance(mneg.get("attempts_total"), int) or int(mneg.get("attempts_total", -1)) < len(multi_rows):
+                errors.append("manifest negatives.multi_perturbation.attempts_total invalid (< generated)")
+            if sum(int(v) for v in (mneg.get("skip_counts") or {}).values()) != int(mneg.get("attempts_total", 0)) - len(multi_rows):
+                errors.append("manifest negatives.multi_perturbation skip counts + generated != attempts_total")
+            pba = mneg.get("per_base_attempts") or {}
+            if sum(int(v) for v in pba.values()) != int(mneg.get("attempts_total", -1)):
+                errors.append("manifest negatives.multi_perturbation.per_base_attempts sum != attempts_total")
 
     # ---- better block ------------------------------------------------------------------------
     better_rows = [r for r in rows if r.get("candidate_kind") == "better"]
