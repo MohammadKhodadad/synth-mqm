@@ -1272,9 +1272,15 @@ def _usage_sort_key(usage: dict[str, Any]) -> str:
 def build_judged_pairs(dataset_dir: Path, evaluation_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Join a triplet dataset with its evaluation results into one row per unique judged pair.
 
-    Every occurrence (140 triplet positives + 140 triplet negatives + 35 direct human + 35 direct
-    better = 350) is re-keyed from the dataset texts with ``judge_input_key`` and must match its
-    evaluation result's judge key (stale/mismatched evaluations raise ``ValueError``). Occurrences
+    Every occurrence in the judged result files (triplet positives/negatives and direct
+    human-vs-better comparisons) is re-keyed from the dataset texts with ``judge_input_key`` and
+    must match its evaluation result's judge key (stale/mismatched evaluations raise
+    ``ValueError``). A full evaluation covers all dataset triplets and direct docs; a sampled or
+    partial evaluation covers only the selected rows that were judged (for example, the current
+    60-triplet / 20-direct-doc sampled run has 160 occurrences, 120 triplet usages + 40 direct
+    usages). When ``evaluation_sampling`` is present in the evaluation summary, result triplet ids
+    and direct ``(anchor_id, lang)`` pairs must exactly match its ``selected_ids`` (top-level and
+    ``inputs`` copies must agree), and unknown/stale result rows or keys are rejected. Occurrences
     sharing a judge key are merged into one row with sorted unique ``source_record_ids`` /
     ``candidate_record_ids`` and a sorted ``usages`` list. Unjudged/failed evaluation rows raise
     (never silently dropped). Rows are sorted by ``judge_key``.
