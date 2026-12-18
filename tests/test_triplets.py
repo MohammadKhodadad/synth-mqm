@@ -15,6 +15,7 @@ from synth_mqm import cli, triplets, wikipages
 from synth_mqm.improve import _lang_name, build_improve_system_prompt
 from synth_mqm.perturb import apply_perturbation, split_sentences, word_count
 from synth_mqm.pipeline import IMPROVE_PROMPT_VERSION
+from synth_mqm.scoring import error_weight
 
 REPO = Path(__file__).resolve().parents[1]
 LANGS = ["en", "fr", "de", "pt", "es", "zh", "ja", "ru"]
@@ -156,7 +157,7 @@ def _fake_get_json(session, url, params, **kwargs):
 
 
 def _toy_config(tmp_path: Path, *, fixture: Path | None = None, titles: list[str] | None = None, backend: str | None = None,
-                anchors_n: int = 3, **llm_extra) -> Path:
+                anchors_n: int = 3, patch: dict | None = None, **llm_extra) -> Path:
     titles = titles or ANCHOR_TITLES[:anchors_n]
     cfg = {
         "name": "triplets-toy",
@@ -193,6 +194,11 @@ def _toy_config(tmp_path: Path, *, fixture: Path | None = None, titles: list[str
         },
         "output": {"out_dir": None},
     }
+    for pk, pv in (patch or {}).items():
+        if isinstance(pv, dict) and isinstance(cfg.get(pk), dict):
+            cfg[pk].update(pv)
+        else:
+            cfg[pk] = pv
     p = tmp_path / "triplets.json"
     p.write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
     return p
@@ -230,11 +236,11 @@ def _write_replay_fixture(tmp_path: Path, anchors_n: int = 3, reject: set[str] |
 
 
 def _build_toy(tmp_path: Path, monkeypatch, *, anchors_n: int = 3, fixture: Path | None = None, no_llm: bool = False,
-               build_dir: str = "out"):
+               build_dir: str = "out", patch: dict | None = None):
     monkeypatch.setattr(wikipages, "_get_json", _fake_get_json)
     data_dir = tmp_path / "data"
     out = tmp_path / build_dir
-    cfg_path = _toy_config(tmp_path, fixture=fixture, anchors_n=anchors_n)
+    cfg_path = _toy_config(tmp_path, fixture=fixture, anchors_n=anchors_n, patch=patch)
     argv = ["build-triplets", "--config", str(cfg_path), "--data-dir", str(data_dir), "--out-dir", str(out), "--concurrency", "1"]
     if no_llm:
         argv.append("--no-llm")
@@ -953,3 +959,411 @@ def test_export_triplets_dataset_deterministic_and_verified(valid_toy_dataset, t
     zip_path2, sha2 = exporter.export_zip(valid_toy_dataset, out_dir=out_dir, name="again")
     assert sha2 == sha and zip_path2.read_bytes() == zip_path.read_bytes()
     assert exporter.verify_zip(valid_toy_dataset, zip_path2) == []
+
+
+# ------------------------------------------------------------------------------------------------
+# Multi-error negatives + evaluation sampling config
+# ------------------------------------------------------------------------------------------------
+
+
+def test_triplets_multi_and_evaluation_config_validation(tmp_path):
+    cfg = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang.json")
+    mp = cfg["multi_perturbation"]
+    assert mp["enabled"] is True and mp["count"] == 80
+    assert mp["min_errors"] == 2 and mp["max_errors"] == 3 and mp["seed"] == 13
+    assert len(mp["ops"]) == 14 and "punct_add" in mp["ops"] and "untranslated_insert" not in mp["ops"]
+    assert cfg["triplets"]["multi_negatives_per_positive"] == 1
+    ev = cfg["evaluation"]
+    assert ev["sample_triplets"] == 60 and ev["sample_direct_pairs"] == 20 and ev["sample_seed"] == 13
+    assert ev["stratify_by"] == ["source_role", "positive_tier", "negative_complexity", "target_lang"]
+
+    def _bad(**mut):
+        base = {
+            "name": "bad", "languages": list(LANGS), "seed": 13,
+            "acquisition": {"source": "wikipedia_pages", "titles": ["X"], "topics": {}},
+            "triplets": {"source_roles": ["human", "better"], "positive_tiers": ["human", "better"],
+                         "pairs_per_anchor": 4, "negatives_per_positive": 2,
+                         "negative_ops": ["char_typo", "word_drop", "num_swap"]},
+            "llm": {"backend": "openai", "model": "gpt-6-luna", "reasoning_effort": "low"},
+        }
+        for k, v in mut.items():
+            parts = k.split(".")
+            d = base
+            for part in parts[:-1]:
+                d = d.setdefault(part, {})
+            d[parts[-1]] = v
+        p = tmp_path / f"bad-ev-{len(list(tmp_path.glob('bad-ev-*.json')))}.json"
+        p.write_text(json.dumps(base), encoding="utf-8")
+        return p
+
+    # backward-compatible defaults when new blocks are omitted
+    default_cfg = triplets.load_triplets_config(_bad())
+    dmp = default_cfg["multi_perturbation"]
+    assert dmp["enabled"] is False and dmp["count"] == 0 and dmp["min_errors"] == 2 and dmp["max_errors"] == 3
+    assert dmp["seed"] == 13 and set(dmp["ops"]) == set(triplets.DEFAULT_NEGATIVE_OPS)
+    assert default_cfg["triplets"]["multi_negatives_per_positive"] == 0
+    dev = default_cfg["evaluation"]
+    assert dev["sample_triplets"] is None and dev["sample_direct_pairs"] is None
+    assert dev["sample_seed"] == 13 and "negative_complexity" in dev["stratify_by"]
+    # <=0 sample sizes normalize to None (evaluate all)
+    ev0 = triplets.load_triplets_config(_bad(evaluation={"sample_triplets": 0, "sample_direct_pairs": -3}))
+    assert ev0["evaluation"]["sample_triplets"] is None and ev0["evaluation"]["sample_direct_pairs"] is None
+
+    # minimal valid enabled multi config
+    ok_multi = triplets.load_triplets_config(_bad(**{
+        "multi_perturbation": {"enabled": True, "count": 5, "min_errors": 2, "max_errors": 3,
+                               "ops": ["char_typo", "word_drop", "punct_add"], "seed": 99},
+        "triplets.multi_negatives_per_positive": 1,
+    }))
+    assert ok_multi["multi_perturbation"]["enabled"] is True and ok_multi["triplets"]["multi_negatives_per_positive"] == 1
+
+    bad_cases = [
+        ({"multi_perturbation": []}, "multi_perturbation must be a JSON object"),
+        ({"multi_perturbation": {"enabled": "yes"}}, "multi_perturbation.enabled must be a boolean"),
+        ({"multi_perturbation": {"count": -1}}, "multi_perturbation.count"),
+        ({"multi_perturbation": {"min_errors": 1}}, "min_errors must be an integer >= 2"),
+        ({"multi_perturbation": {"min_errors": 4, "max_errors": 3}}, "max_errors"),
+        ({"multi_perturbation": {"ops": ["char_typo", "char_typo", "word_drop"]}}, "duplicates"),
+        ({"multi_perturbation": {"ops": ["char_typo", "bogus"]}}, "unknown multi_perturbation.ops"),
+        ({"multi_perturbation": {"ops": ["char_typo", "untranslated_insert", "word_drop"]}}, "untranslated_insert"),
+        ({"multi_perturbation": {"ops": ["char_typo", "word_drop"]}}, "fewer than max_errors"),
+        ({"multi_perturbation": {"seed": "x"}}, "multi_perturbation.seed"),
+        ({"triplets.multi_negatives_per_positive": -1}, "multi_negatives_per_positive"),
+        ({"triplets.multi_negatives_per_positive": 3}, "cannot exceed negatives_per_positive"),
+        ({"evaluation": []}, "evaluation must be a JSON object"),
+        ({"evaluation": {"sample_triplets": "5"}}, "sample_triplets must be null or an integer"),
+        ({"evaluation": {"sample_triplets": True}}, "sample_triplets must be null or an integer"),
+        ({"evaluation": {"sample_seed": "x"}}, "sample_seed must be an integer"),
+        ({"evaluation": {"stratify_by": "source_role"}}, "stratify_by must be a list"),
+        ({"evaluation": {"stratify_by": ["source_role", "source_role"]}}, "stratify_by contains duplicates"),
+        ({"evaluation": {"stratify_by": ["bogus"]}}, "stratify_by unknown key"),
+        ({"evaluation": {"bogus": 1}}, "unknown evaluation config key"),
+    ]
+    for mut, pat in bad_cases:
+        with pytest.raises(ValueError, match=pat):
+            triplets.load_triplets_config(_bad(**mut))
+
+
+def _mini_multi_fixture():
+    langs = ["en", "fr", "de"]
+    anchors = []
+    base_rows = []
+    for title, aid in (("Test Article", "en:test-article"), ("Second Article", "en:second-article")):
+        docs = {}
+        for lg in langs:
+            docs[lg] = {"doc_id": f"{aid}:{lg}", "text": TEXTS[title][lg], "title": title,
+                        "url": f"https://{lg}.wikipedia.org/wiki/{title}", "revision_id": 1,
+                        "timestamp": "2026-12-16T12:00:00Z"}
+        anchors.append({"anchor_id": aid, "topic": "t", "docs": docs})
+        for lg in langs:
+            base_rows.append({
+                "record_id": f"{aid}:{lg}:human", "anchor_id": aid, "lang": lg, "base_tier": "human",
+                "doc_id": f"{aid}:{lg}", "topic": "t", "title": title,
+                "url": f"https://{lg}.wikipedia.org/wiki/{title}", "revision_id": 1,
+                "timestamp": "2026-12-16T12:00:00Z", "candidate_text": TEXTS[title][lg],
+            })
+    cfg = {
+        "triplets": {"multi_negatives_per_positive": 0},
+        "multi_perturbation": {"enabled": True, "count": 4, "min_errors": 2, "max_errors": 3,
+                               "ops": list(triplets.DEFAULT_NEGATIVE_OPS) + ["punct_add"], "seed": 13},
+    }
+    return anchors, base_rows, langs, cfg
+
+
+def test_multi_negatives_determinism_schema_and_stats():
+    anchors, base_rows, langs, cfg = _mini_multi_fixture()
+    rows1, info1 = triplets.build_multi_negative_rows(anchors, base_rows, langs, cfg, 13)
+    rows2, info2 = triplets.build_multi_negative_rows(anchors, base_rows, langs, cfg, 13)
+    assert rows1 == rows2 and info1 == info2
+    assert len(rows1) == 4 and info1["requested"] == 4 and info1["generated"] == 4 and info1["shortfall"] == 0
+    assert info1["enabled"] is True and info1["config"]["enabled"] is True
+    assert info1["attempts_total"] >= 4
+    assert sum(info1["skip_counts"].values()) + info1["generated"] == info1["attempts_total"]
+    assert sum(info1["per_base_counts"].values()) == 4
+    assert sum(info1["per_base_attempts"].values()) == info1["attempts_total"]
+    assert sum(int(v) for v in info1["k_distribution"].values()) == 4
+    assert sum(info1["ops_distribution"].values()) == sum(int(k) * v for k, v in info1["k_distribution"].items())
+    assert sum(info1["ops_combo_counts"].values()) == 4
+    base_ids = {b["record_id"] for b in base_rows}
+    assert set(info1["per_base_counts"]) == base_ids
+    covered = {k for k, v in info1["per_base_counts"].items() if v > 0}
+    assert info1["bases_covered"] == len(covered)
+    seen_texts = set()
+    for r in rows1:
+        assert r["candidate_kind"] == "perturbed" and r["complexity"] == "multi"
+        ops = r["perturbation_ops"]
+        k = r["n_injected_errors"]
+        assert 2 <= len(ops) <= 3 and len(set(ops)) == len(ops) == k
+        assert r["perturbation"] == "+".join(ops)
+        assert r["record_id"].startswith(f"{r['anchor_id']}:{r['lang']}:{r['base_tier']}:multi_")
+        seq, rest = r["record_id"].rsplit(":multi_", 1)[1].split("_", 1)
+        assert seq.isdigit() and int(seq) >= 1
+        assert rest == "+".join(ops)
+        assert r["base_record_id"] in base_ids and r["base_tier"] == "human"
+        base = next(b for b in base_rows if b["record_id"] == r["base_record_id"])
+        assert r["base_text"] == base["candidate_text"]
+        assert r["candidate_text"] != r["base_text"]
+        assert r["candidate_text"] not in seen_texts
+        seen_texts.add(r["candidate_text"])
+        errs = r["annotations"]["errors"]
+        assert len(errs) == k and r["annotations"]["scores"]["error_count"] == k
+        assert [e["perturbation"] for e in errs] == ops
+        assert abs(r["annotations"]["scores"]["penalty_total"] - sum(e["weight"] for e in errs)) < 1e-9
+        spans = sorted((e["span_start"], e["span_end"]) for e in errs)
+        for (s1, e1), (s2, e2) in zip(spans, spans[1:], strict=False):
+            assert not triplets.spans_conflict(s1, e1, s2, e2)
+        for e in errs:
+            assert e["type"] == f"{e['category']}/{e['subcategory']}"
+            assert e["weight"] == error_weight(e["category"], e["subcategory"], e["severity"])
+            s, en = e["span_start"], e["span_end"]
+            assert 0 <= s <= en <= len(r["candidate_text"])
+            assert r["candidate_text"][s:en] == e["span_text"]
+            if en == s:
+                assert e["span_text"] == "" and e["removed_text"]
+            else:
+                assert e["span_text"] and not e["removed_text"]
+    # disabled -> no rows, zero stats, clean shortfall
+    cfg_off = {**cfg, "multi_perturbation": {**cfg["multi_perturbation"], "enabled": False}}
+    off_rows, off_info = triplets.build_multi_negative_rows(anchors, base_rows, langs, cfg_off, 13)
+    assert off_rows == [] and off_info["generated"] == 0 and off_info["requested"] == 0 and off_info["shortfall"] == 0
+    # spans_conflict rule: adjacent non-empty spans allowed; zero-length point touching a span conflicts
+    assert triplets.spans_conflict(0, 3, 3, 5) is False
+    assert triplets.spans_conflict(0, 2, 2, 4) is False
+    assert triplets.spans_conflict(2, 2, 1, 3) is True
+    assert triplets.spans_conflict(3, 3, 1, 3) is True
+    assert triplets.spans_conflict(2, 3, 2, 3) is True
+
+
+def _neg_row(aid, lang, tier, suffix, complexity, ops):
+    op = "+".join(ops) if complexity == "multi" else ops[0]
+    k = len(ops)
+    errs = []
+    for i, o in enumerate(ops):
+        errs.append({"perturbation": o, "category": "fluency", "subcategory": "spelling", "type": "fluency/spelling",
+                     "severity": "minor", "weight": 1.0, "span_start": i, "span_end": i, "span_text": "",
+                     "original_span_text": None, "removed_text": "x", "note": "t"})
+    return {
+        "record_id": f"{aid}:{lang}:{tier}:{suffix}", "anchor_id": aid, "lang": lang, "base_tier": tier,
+        "candidate_kind": "perturbed", "perturbation": op, "perturbation_ops": list(ops),
+        "n_injected_errors": k, "complexity": complexity, "candidate_text": f"text-{suffix}-{aid}-{lang}-{tier}",
+        "annotations": {"errors": errs, "scores": {"penalty_total": float(k), "error_count": k, "words": 3}},
+    }
+
+
+def test_triplet_negative_quota_and_fallbacks():
+    langs = ["en", "fr", "de"]
+    def _doc(aid, lg):
+        return {"doc_id": f"{aid}:{lg}", "title": f"{lg}-title", "url": f"https://{lg}.wikipedia.org/wiki/{aid}",
+                "revision_id": 1, "timestamp": "2026-01-01T00:00:00Z"}
+    anchors = [{"anchor_id": "a1", "topic": "t", "docs": {lg: _doc("a1", lg) for lg in langs}}]
+    def _row(rid, kind, text):
+        return {"record_id": rid, "candidate_text": text}
+    human_by_id = {"a1:en:human": _row("a1:en:human", "human", "EN"), "a1:fr:human": _row("a1:fr:human", "human", "HFR"),
+                   "a1:de:human": _row("a1:de:human", "human", "HDE")}
+    better_by_id = {"a1:fr:better": _row("a1:fr:better", "better", "BFR")}
+    negs = []
+    # fr/human: 3 multi + 3 single -> quota 1 multi + 1 single, no fallback
+    for i, ops in enumerate([["char_typo", "word_drop"], ["punct_add", "num_swap"], ["span_repeat", "case_error"]], 1):
+        negs.append(_neg_row("a1", "fr", "human", f"multi_{i}_{'+'.join(ops)}", "multi", ops))
+    for op in ("char_typo", "word_drop", "num_swap"):
+        negs.append(_neg_row("a1", "fr", "human", f"neg_{op}", "single", [op]))
+    # fr/better: 2 multi + 0 single -> quota 1 multi + 1 single, multi fills single quota
+    for i, ops in enumerate([["char_typo", "word_drop"], ["punct_add", "num_swap"]], 1):
+        negs.append(_neg_row("a1", "fr", "better", f"multi_{i}_{'+'.join(ops)}", "multi", ops))
+    # de/human only 1 single -> insufficient pool -> skipped combo
+    negs.append(_neg_row("a1", "de", "human", "neg_char_typo", "single", ["char_typo"]))
+    # de/better: 0 multi + 3 single -> quota 1 multi + 1 single, single fills multi quota
+    for op in ("char_typo", "word_drop", "num_swap"):
+        negs.append(_neg_row("a1", "de", "better", f"neg_{op}", "single", [op]))
+    cfg = {"triplets": {
+        "source_roles": ["human", "better"], "positive_tiers": ["human", "better"],
+        "pairs_per_anchor": 4, "negatives_per_positive": 2, "multi_negatives_per_positive": 1,
+        "negative_ops": ["char_typo", "word_drop", "num_swap", "punct_add", "span_repeat", "case_error"],
+    }}
+    pairs = [{"anchor_id": "a1", "source_lang": "en", "target_lang": "fr"},
+             {"anchor_id": "a1", "source_lang": "en", "target_lang": "de"}]
+    trips, pairs_meta, skipped = triplets.build_triplets(anchors, langs, pairs, human_by_id, better_by_id, negs, cfg, 13)
+    fr_pair = next(pm for pm in pairs_meta if pm["target_lang"] == "fr")
+    human_combo = next(c for c in fr_pair["combos"] if c["positive_tier"] == "human")
+    better_combo = next(c for c in fr_pair["combos"] if c["positive_tier"] == "better")
+    assert human_combo["quota"] == {"multi": 1, "single": 1}
+    assert human_combo["available"] == {"multi": 3, "single": 3}
+    assert human_combo["selected"] == {"multi": 1, "single": 1}
+    assert human_combo["fallback_single_for_multi"] == 0 and human_combo["fallback_multi_for_single"] == 0
+    assert sorted(human_combo["negative_complexities"]) == ["multi", "single"]
+    assert better_combo["available"] == {"multi": 2, "single": 0}
+    assert better_combo["selected"] == {"multi": 2, "single": 0}
+    assert better_combo["fallback_multi_for_single"] == 1 and better_combo["fallback_single_for_multi"] == 0
+    de_pair = next(pm for pm in pairs_meta if pm["target_lang"] == "de")
+    # en->de: no better positive tier (no better row for de), human combo skipped due to <2 negatives
+    de_human = next(c for c in de_pair["combos"] if c["positive_tier"] == "human")
+    assert de_human["skipped"] is True and de_human["n_triplets"] == 0
+    assert any(sc["target_lang"] == "de" for sc in skipped)
+    # every emitted triplet has negative_ops/negative_complexity and unique id suffix
+    for t in trips:
+        assert t["negative_complexity"] in ("single", "multi")
+        assert isinstance(t["negative_ops"], list) and t["negative_ops"]
+        if t["negative_complexity"] == "multi":
+            assert t["negative_op"] == "+".join(t["negative_ops"])
+        else:
+            assert t["negative_op"] == t["negative_ops"][0]
+        assert t["triplet_id"].endswith(":" + t["negative_record_id"].rsplit(":", 1)[-1])
+    multi_trips = [t for t in trips if t["negative_complexity"] == "multi"]
+    single_trips = [t for t in trips if t["negative_complexity"] == "single"]
+    assert len(multi_trips) == 3 and len(single_trips) == 1  # fr human 1, fr better 2, de better? de better has no positive tier; total 3 multi + 1 single
+    # de/better combo exists when better_by_id has de better? not present, so only fr pair combos above; check total
+    assert fr_pair["n_triplets"] == 4
+    # single fallback case: build a second config with only single negatives in fr/human
+    negs2 = [n for n in negs if not (n["lang"] == "fr" and n["base_tier"] == "human" and n["complexity"] == "multi")]
+    trips2, pairs_meta2, _ = triplets.build_triplets(anchors, langs, [pairs[0]], human_by_id, better_by_id, negs2, cfg, 13)
+    hc2 = next(c for c in pairs_meta2[0]["combos"] if c["positive_tier"] == "human")
+    assert hc2["selected"] == {"multi": 0, "single": 2}
+    assert hc2["fallback_single_for_multi"] == 1 and hc2["fallback_multi_for_single"] == 0
+
+
+def test_triplets_build_e2e_multi_and_validator(tmp_path, monkeypatch):
+    fixture = _write_replay_fixture(tmp_path, anchors_n=2)
+    patch = {
+        "multi_perturbation": {"enabled": True, "count": 24, "min_errors": 2, "max_errors": 3,
+                               "ops": list(triplets.DEFAULT_NEGATIVE_OPS) + ["punct_add"], "seed": 13},
+        "triplets": {"multi_negatives_per_positive": 1},
+        "evaluation": {"sample_triplets": 6, "sample_direct_pairs": 2, "sample_seed": 13,
+                       "stratify_by": ["source_role", "positive_tier", "negative_complexity", "target_lang"]},
+    }
+    out = _build_toy(tmp_path, monkeypatch, anchors_n=2, fixture=fixture, patch=patch)
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    rows = _jsonl(out / "candidates.jsonl")
+    trips = _jsonl(out / "triplets.jsonl")
+    mp = manifest["config"]["multi_perturbation"]
+    assert mp["enabled"] is True and mp["count"] == 24 and mp["seed"] == 13
+    assert manifest["config"]["multi_negatives_per_positive"] == 1
+    assert manifest["config"]["evaluation"]["sample_triplets"] == 6
+    assert manifest["config"]["evaluation"]["sample_direct_pairs"] == 2
+    pert = [r for r in rows if r["candidate_kind"] == "perturbed"]
+    single = [r for r in pert if r["complexity"] == "single"]
+    multi = [r for r in pert if r["complexity"] == "multi"]
+    assert len(multi) == 24 and len(single) == manifest["counts"]["by_complexity"]["single"]
+    assert manifest["counts"]["by_complexity"] == {"single": len(single), "multi": 24}
+    assert manifest["counts"]["by_error_count"]["2"] + manifest["counts"]["by_error_count"]["3"] == 24
+    assert manifest["counts"]["by_error_count"]["1"] == len(single)
+    minfo = manifest["negatives"]["multi_perturbation"]
+    assert minfo["enabled"] is True and minfo["requested"] == 24 and minfo["generated"] == 24 and minfo["shortfall"] == 0
+    assert minfo["bases_covered"] >= 1 and minfo["attempts_total"] >= 24
+    assert manifest["negatives"]["multi_pool_sizes"] == minfo["pool_sizes"]
+    for r in pert:
+        assert r["complexity"] in ("single", "multi")
+        assert isinstance(r["perturbation_ops"], list) and r["n_injected_errors"] == len(r["annotations"]["errors"])
+        assert len(r["perturbation_ops"]) == r["n_injected_errors"]
+        if r["complexity"] == "single":
+            assert r["perturbation_ops"] == [r["perturbation"]] and r["n_injected_errors"] == 1
+        else:
+            assert r["perturbation"] == "+".join(r["perturbation_ops"])
+            assert r["record_id"].split(":")[-1].startswith("multi_")
+    for t in trips:
+        assert t["negative_ops"] and t["negative_complexity"] in ("multi", "single")
+        neg_row = next(r for r in rows if r["record_id"] == t["negative_record_id"])
+        assert t["negative_ops"] == neg_row["perturbation_ops"]
+        assert t["negative_complexity"] == neg_row["complexity"]
+    assert any(t["negative_complexity"] == "multi" for t in trips)
+    assert manifest["sampling"]["multi_negatives_per_positive"] == 1
+    assert "quota_fallbacks" in manifest["sampling"]
+    assert manifest["counts"]["by_triplet_negative_complexity"].get("multi", 0) >= 1
+    report = (out / "REPORT.md").read_text(encoding="utf-8")
+    assert "Multi-error negatives (random multi-perturbation)" in report
+    assert "multi negatives" in (out / "reader.html").read_text(encoding="utf-8").lower() or "multi negatives" in (out / "reader.html").read_text(encoding="utf-8")
+    validator = _load_validator()
+    errs = validator.validate(out)
+    assert errs == [], errs[:10]
+
+
+def test_validator_multi_negative_tamper_cases(tmp_path, monkeypatch):
+    fixture = _write_replay_fixture(tmp_path, anchors_n=2)
+    patch = {
+        "multi_perturbation": {"enabled": True, "count": 12, "min_errors": 2, "max_errors": 3,
+                               "ops": list(triplets.DEFAULT_NEGATIVE_OPS) + ["punct_add"], "seed": 13},
+        "triplets": {"multi_negatives_per_positive": 1},
+    }
+    out = _build_toy(tmp_path, monkeypatch, anchors_n=2, fixture=fixture, patch=patch)
+    validator = _load_validator()
+    assert validator.validate(out) == []
+
+    def _copy(name: str) -> Path:
+        dst = tmp_path / name
+        shutil.copytree(out, dst)
+        return dst
+
+    # 1. overlapping spans on a multi negative row
+    d = _copy("multi_overlap")
+    rows = _jsonl(d / "candidates.jsonl")
+    mrow = next(r for r in rows if r.get("complexity") == "multi")
+    errs = mrow["annotations"]["errors"]
+    errs[1]["span_start"] = errs[0]["span_start"]
+    errs[1]["span_end"] = max(errs[1]["span_start"], errs[0]["span_end"])
+    errs[1]["span_text"] = mrow["candidate_text"][errs[1]["span_start"]:errs[1]["span_end"]]
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any("overlapping gold error spans" in e for e in verrs), verrs[:10]
+
+    # 2. multi row field inconsistencies: n_injected_errors + wrong perturbation_ops/record_id
+    d = _copy("multi_schema")
+    rows = _jsonl(d / "candidates.jsonl")
+    mrow = next(r for r in rows if r.get("complexity") == "multi")
+    mrow["n_injected_errors"] = 99
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any("n_injected_errors 99 != len(perturbation_ops)" in e for e in verrs)
+
+    d = _copy("multi_ops")
+    rows = _jsonl(d / "candidates.jsonl")
+    mrow = next(r for r in rows if r.get("complexity") == "multi")
+    mrow["perturbation_ops"] = [mrow["perturbation_ops"][0]] * 2
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any("perturbation_ops contains duplicates" in e for e in verrs)
+
+    # 3. error type/severity/weight tampering
+    d = _copy("multi_err_semantics")
+    rows = _jsonl(d / "candidates.jsonl")
+    mrow = next(r for r in rows if r.get("complexity") == "multi")
+    mrow["annotations"]["errors"][0]["severity"] = "critical"
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any("error severity" in e for e in verrs)
+
+    # 4. triplet negative_ops/complexity/gold mismatch
+    d = _copy("multi_triplet_fields")
+    trips = _jsonl(d / "triplets.jsonl")
+    trow = next(t for t in trips if t.get("negative_complexity") == "multi")
+    trow["negative_complexity"] = "single"
+    trow["negative_ops"] = [trow["negative_op"]]
+    _write_jsonl(d / "triplets.jsonl", trips)
+    verrs = validator.validate(d)
+    assert any("negative_complexity != negative row complexity" in e for e in verrs)
+    assert any("negative_ops != negative row perturbation_ops" in e for e in verrs)
+
+    d = _copy("multi_triplet_gold")
+    trips = _jsonl(d / "triplets.jsonl")
+    trow = next(t for t in trips if t.get("negative_complexity") == "multi")
+    trow["gold_negative"]["error_count"] = 1
+    trow["gold_negative"]["penalty_total"] = 0.0
+    _write_jsonl(d / "triplets.jsonl", trips)
+    verrs = validator.validate(d)
+    assert any("gold_negative.error_count mismatch" in e for e in verrs) or any("gold_negative.penalty_total mismatch" in e for e in verrs)
+
+    # 5. manifest multi stats tampered (generated/shortfall/k_distribution)
+    d = _copy("multi_manifest_stats")
+    manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    manifest["negatives"]["multi_perturbation"]["generated"] = 999
+    manifest["negatives"]["multi_perturbation"]["k_distribution"] = {"9": 1}
+    (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    verrs = validator.validate(d)
+    assert any("multi_perturbation.generated" in e for e in verrs)
+    assert any("multi_perturbation.k_distribution" in e for e in verrs)
+
+    # 6. multi disabled config but multi rows present / shortfall etc.
+    d = _copy("multi_disabled_stats")
+    manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    manifest["config"]["multi_perturbation"]["enabled"] = False
+    (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    verrs = validator.validate(d)
+    assert any("multi_perturbation.enabled != config.multi_perturbation.enabled" in e for e in verrs)

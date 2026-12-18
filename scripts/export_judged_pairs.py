@@ -8,8 +8,11 @@ Usage:
 
 Every occurrence in the evaluation results (triplet positive/negative, direct human/better) is
 re-keyed from the dataset texts with `judge_input_key(source_lang, target_lang, source_text,
-target_text)`; stale/mismatched evaluations, unjudged occurrences and duplicate usages raise an
-error (nothing is silently dropped). Occurrences sharing a judge key collapse into one row:
+target_text)`; stale/mismatched evaluations, unknown result rows/keys, unjudged occurrences and
+duplicate usages raise an error (nothing is silently dropped). Sampled/partial evaluations are
+supported: result rows must match the evaluation summary's `evaluation_sampling` selected triplet
+ids and direct `(anchor_id, lang)` pairs (and all result ids/keys must exist in the dataset); the
+stats include dataset totals, evaluated counts, excluded counts and `partial`. Occurrences sharing a judge key collapse into one row:
 
   judge_key, judge_prompt_version, schema_version, source_lang, target_lang, source_text,
   target_text, source_record_ids (sorted unique), candidate_record_ids (sorted unique),
@@ -60,6 +63,8 @@ def main(argv: list[str] | None = None) -> int:
         f"(triplet usages {stats['triplet_usages']}, direct usages {stats['direct_usages']}, "
         f"duplicates collapsed {stats['duplicates_collapsed']}, multi-usage pairs {stats['multi_usage_pairs']}, "
         f"max usages/pair {stats['max_usages_per_pair']}); {len(data)} bytes; sha256 {sha}; judge {stats['judge_prompt_version']}"
+        + (f"; partial sampled evaluation: {stats['triplets']}/{stats['dataset_triplets_total']} triplets, "
+           f"{stats['direct_docs']}/{stats['dataset_direct_docs_total']} direct docs" if stats.get("partial") else "")
     )
     print(json.dumps(stats, ensure_ascii=False))
     return 0

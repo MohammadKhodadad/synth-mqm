@@ -37,11 +37,35 @@
     "min_words": 100,
     "max_words": 26000
   },
+  "multi_perturbation": {
+    "enabled": true,
+    "count": 80,
+    "min_errors": 2,
+    "max_errors": 3,
+    "ops": [
+      "char_typo",
+      "word_drop",
+      "word_swap",
+      "punct_delete",
+      "punct_add",
+      "sentence_delete",
+      "sentence_duplicate",
+      "sentence_truncate",
+      "span_repeat",
+      "num_swap",
+      "case_error",
+      "ne_swap",
+      "parenthetical_delete",
+      "unrelated_insert"
+    ],
+    "seed": 13
+  },
   "triplets": {
     "source_roles": ["human", "better"],
     "positive_tiers": ["human", "better"],
     "pairs_per_anchor": 4,
     "negatives_per_positive": 2,
+    "multi_negatives_per_positive": 1,
     "negative_ops": [
       "char_typo",
       "word_drop",
@@ -57,6 +81,12 @@
       "parenthetical_delete",
       "unrelated_insert"
     ]
+  },
+  "evaluation": {
+    "sample_triplets": 60,
+    "sample_direct_pairs": 20,
+    "sample_seed": 13,
+    "stratify_by": ["source_role", "positive_tier", "negative_complexity", "target_lang"]
   },
   "llm": {
     "backend": "openai",

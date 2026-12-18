@@ -11,13 +11,18 @@ Checks:
   NO gold MQM annotations/scores (errors == [], scores is None)
 - better rows: non-English only; edit replay reproduces candidate_text; no-op edits absent;
   validation flags true; provenance prompt_version matches; NO gold MQM scores (errors == [], scores is None)
-- perturbed rows: base row exists and matches base_text; exact gold span; op-specific replay checks;
-  non-empty gold errors + scores recomputed from errors match; base_tier matches base row
+- perturbed rows: single-error (complexity='single', perturbation_ops=[op]) and random multi-error
+  (complexity='multi', 2..max_errors distinct ops composed sequentially) rows; base row exists and
+  matches base_text; per-error span/type/severity/weight/removed/original semantics; op-specific
+  replay checks for single rows; non-overlapping gold spans (adjacent non-empty spans allowed); gold
+  error_count == n_injected_errors == len(errors), penalty sum == sum weights; scores recomputed from
+  errors match; base_tier matches base row; record_id/perturbation/perturbation_ops consistency
 - triplets: s != t; refs exist; texts match referenced rows; role/tier rules (en only anchor/human;
-  no better for en); negative base_tier == positive tier; op matches; `gold_negative` present and
-  matches the negative row; NO `gold_positive` field anywhere; attribution URLs/revision ids match
-  documents; unique triplet_id
-- sampling counts / pairs / negatives match manifest
+  no better for en); negative base_tier == positive tier; op/perturbation_ops/complexity match;
+  `gold_negative` present and matches the negative row (errors/scores/penalty/count); NO
+  `gold_positive` field anywhere; attribution URLs/revision ids match documents; unique triplet_id
+- sampling counts / pairs / combo quota+selected+fallbacks / negatives match manifest; multi
+  perturbation stats in manifest match actual multi rows
 - usage/failures/manifest consistency; prompt versions; batch == false
 - secret scan with current OPENAI_API_KEY (never printed)
 Returns exit code 0 when everything passes.
@@ -54,6 +59,12 @@ SOURCE_ROLES = {"human", "better"}
 POSITIVE_TIERS = {"human", "better"}
 DELETION_OPS = {"punct_delete", "sentence_delete", "word_drop", "parenthetical_delete"}
 REPLACEMENT_REPLAY_OPS = {"num_swap", "ne_swap", "word_swap", "char_typo", "punct_add", "case_error", "span_repeat"}
+ADDITION_OPS = {"sentence_duplicate", "unrelated_insert"}
+TRUNCATE_OPS = {"sentence_truncate"}
+ALLOWED_EVAL_STRATA = (
+    "source_role", "positive_tier", "negative_complexity", "source_lang", "target_lang", "negative_op",
+    "anchor_id", "direction",
+)
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -71,6 +82,135 @@ def _contains_key(obj: Any, target: str) -> bool:
     if isinstance(obj, list):
         return any(_contains_key(v, target) for v in obj)
     return False
+
+
+def _spans_conflict(s1: int, e1: int, s2: int, e2: int) -> bool:
+    """Same overlap rule as synth_mqm.triplets.spans_conflict: non-empty half-open spans may be adjacent,
+    a zero-length span is a point that conflicts with any span containing it inclusively."""
+    if e1 == s1 and e2 == s2:
+        return s1 == s2
+    if e1 == s1:
+        return s2 <= s1 <= e2
+    if e2 == s2:
+        return s1 <= s2 <= e1
+    return s1 < e2 and s2 < e1
+
+
+def _check_error_semantics(rid: str, op: str, base: str, cand: str, err: dict[str, Any], *, multi: bool) -> list[str]:
+    """Per-error structure + type/severity/weight/removed/original semantics for one gold error."""
+    problems: list[str] = []
+    if not isinstance(err, dict):
+        return [f"{rid}: gold error is not an object"]
+    eop = err.get("perturbation")
+    if op not in PERTURBATIONS:
+        return [f"{rid}: gold error perturbation {eop!r} unknown"]
+    if eop != op:
+        problems.append(f"{rid}: error.perturbation {eop!r} != expected op {op!r}")
+    mqm = PERTURBATIONS[op]["mqm"]
+    category, _, subcategory = mqm.partition("/")
+    severity = PERTURBATIONS[op]["severity"]
+    if err.get("category") != category or err.get("subcategory") != subcategory:
+        problems.append(f"{rid}: error category/subcategory {err.get('category')!r}/{err.get('subcategory')!r} != {mqm!r}")
+    if err.get("type") != f"{err.get('category')}/{err.get('subcategory')}":
+        problems.append(f"{rid}: error type mismatch")
+    if err.get("severity") != severity:
+        problems.append(f"{rid}: error severity {err.get('severity')!r} != {severity!r} for {op}")
+    w = error_weight(str(err.get("category", "")), str(err.get("subcategory", "")), str(err.get("severity", "")))
+    if abs(float(err.get("weight", -1)) - float(w)) > 1e-9:
+        problems.append(f"{rid}: error weight {err.get('weight')} != computed {w}")
+    s, e = err.get("span_start"), err.get("span_end")
+    if not (isinstance(s, int) and isinstance(e, int) and 0 <= s <= e <= len(cand)):
+        return problems + [f"{rid}: bad span offsets {s}:{e} for len {len(cand)}"]
+    span_text = err.get("span_text")
+    if not isinstance(span_text, str) or cand[s:e] != span_text:
+        problems.append(f"{rid}: span text mismatch at {s}:{e}")
+    orig = err.get("original_span_text")
+    removed = err.get("removed_text")
+    if orig is not None and not isinstance(orig, str):
+        problems.append(f"{rid}: original_span_text must be a string or null")
+        orig = None
+    if removed is not None and not isinstance(removed, str):
+        problems.append(f"{rid}: removed_text must be a string or null")
+        removed = None
+    # span shape: deletion at a point (s == e, empty span) vs replacement/insertion (s < e, non-empty span)
+    if e == s:
+        if span_text != "":
+            problems.append(f"{rid}: zero-length span must have empty span_text")
+        if not removed:
+            problems.append(f"{rid}: deletion span requires non-empty removed_text")
+        if op not in TRUNCATE_OPS and orig not in (None, ""):
+            problems.append(f"{rid}: deletion op {op} must not carry original_span_text")
+    else:
+        if not span_text:
+            problems.append(f"{rid}: non-empty span must have non-empty span_text")
+        if removed not in (None, ""):
+            problems.append(f"{rid}: replacement/insertion op {op} must not carry removed_text")
+        if op == "punct_delete":
+            problems.append(f"{rid}: punct_delete must be a zero-length deletion span")
+        if op not in ADDITION_OPS and orig in (None, ""):
+            problems.append(f"{rid}: replacement op {op} requires non-empty original_span_text")
+    if op in ADDITION_OPS and orig not in (None, ""):
+        problems.append(f"{rid}: addition op {op} must not carry original_span_text")
+    if op == "punct_delete":
+        if e != s or removed not in (".", "。"):
+            problems.append(f"{rid}: punct_delete semantics invalid")
+    elif op == "word_swap":
+        if e == s or not orig or cand[s:e] == orig:
+            problems.append(f"{rid}: word_swap semantics invalid")
+    elif op in ("num_swap", "ne_swap", "char_typo", "punct_add", "case_error"):
+        if e == s or not orig or cand[s:e] == orig:
+            problems.append(f"{rid}: {op} replacement semantics invalid")
+    elif op == "span_repeat":
+        if e == s or not orig or not span_text.startswith(orig) or len(span_text) <= len(orig):
+            problems.append(f"{rid}: span_repeat semantics invalid")
+    elif op == "sentence_truncate":
+        if e != s or not orig or not removed or removed not in orig:
+            problems.append(f"{rid}: sentence_truncate semantics invalid")
+    elif op in ("word_drop", "parenthetical_delete", "sentence_delete"):
+        if e != s or not removed:
+            problems.append(f"{rid}: {op} deletion semantics invalid")
+        elif op == "parenthetical_delete" and not removed.lstrip().startswith("("):
+            problems.append(f"{rid}: parenthetical_delete removed_text not a parenthetical")
+    # Every perturbing op changed some text; for single rows the exact base->cand replay is checked
+    # separately; for multi rows verify each error's removed/original text is grounded in base_text
+    # and that candidate differs from base.
+    if cand == base:
+        problems.append(f"{rid}: perturbation did not change the text")
+    if op in ("sentence_duplicate", "unrelated_insert") and not span_text:
+        problems.append(f"{rid}: {op} inserted span is empty")
+    # For single-error rows the op was applied directly to base_text, so removed/original/inserted text
+    # must be grounded there (exact base->cand replay is also checked separately). For multi-error rows
+    # the op was applied to an intermediate composed text, so only final-candidate span semantics apply.
+    if not multi:
+        if op in ("punct_delete", "word_drop", "parenthetical_delete", "sentence_delete"):
+            if removed and removed not in base:
+                problems.append(f"{rid}: {op} removed_text not found in base_text")
+        elif op in TRUNCATE_OPS:
+            if orig and orig not in base:
+                problems.append(f"{rid}: sentence_truncate original_span_text not found in base_text")
+        elif op in REPLACEMENT_REPLAY_OPS:
+            if orig and orig not in base:
+                problems.append(f"{rid}: {op} original_span_text not found in base_text")
+        elif op in ("sentence_duplicate", "unrelated_insert"):
+            if op == "sentence_duplicate" and span_text not in base:
+                problems.append(f"{rid}: {op} inserted span not grounded in base_text")
+    return problems
+
+
+def _check_no_overlap(rid: str, errors: list[dict[str, Any]]) -> list[str]:
+    """Gold spans must not overlap (sorted by start/end; adjacent non-empty spans allowed)."""
+    problems: list[str] = []
+    spans = []
+    for e in errors:
+        s, en = e.get("span_start"), e.get("span_end")
+        if isinstance(s, int) and isinstance(en, int):
+            spans.append((s, en))
+    spans.sort()
+    for a, b in zip(spans, spans[1:], strict=False):
+        if _spans_conflict(a[0], a[1], b[0], b[1]):
+            problems.append(f"{rid}: overlapping gold error spans {a} and {b}")
+            break
+    return problems
 
 
 def _check_perturbation_replay(op: str, base: str, cand: str, s: int, e: int, err: dict[str, Any]) -> list[str]:
@@ -203,6 +343,63 @@ def validate(dataset_dir: Path) -> list[str]:
     negpp = int(cfg.get("negatives_per_positive") or 0)
     if negpp < 1:
         errors.append("manifest config.negatives_per_positive must be >= 1")
+    mnegpp = cfg.get("multi_negatives_per_positive", 0)
+    if not isinstance(mnegpp, int) or isinstance(mnegpp, bool) or mnegpp < 0:
+        errors.append(f"manifest config.multi_negatives_per_positive invalid: {mnegpp!r}")
+        mnegpp = 0
+    if mnegpp > negpp:
+        errors.append(f"manifest config.multi_negatives_per_positive={mnegpp} exceeds negatives_per_positive={negpp}")
+    mcfg = cfg.get("multi_perturbation") or {}
+    if not isinstance(mcfg, dict):
+        errors.append("manifest config.multi_perturbation must be an object")
+        mcfg = {}
+    if "enabled" in mcfg and not isinstance(mcfg.get("enabled"), bool):
+        errors.append("manifest config.multi_perturbation.enabled must be boolean")
+    mcount = mcfg.get("count", 0)
+    if not isinstance(mcount, int) or isinstance(mcount, bool) or mcount < 0:
+        errors.append(f"manifest config.multi_perturbation.count invalid: {mcount!r}")
+        mcount = 0
+    mmin = mcfg.get("min_errors", 2)
+    mmax = mcfg.get("max_errors", 3)
+    if not isinstance(mmin, int) or isinstance(mmin, bool) or mmin < 2:
+        errors.append(f"manifest config.multi_perturbation.min_errors invalid: {mmin!r}")
+        mmin = 2
+    if not isinstance(mmax, int) or isinstance(mmax, bool) or mmax < mmin:
+        errors.append(f"manifest config.multi_perturbation.max_errors invalid: {mmax!r}")
+        mmax = max(mmin, 2)
+    mops_cfg = mcfg.get("ops") or []
+    if not isinstance(mops_cfg, list) or not mops_cfg:
+        errors.append("manifest config.multi_perturbation.ops must be a non-empty list")
+        mops_cfg = []
+    if len(set(mops_cfg)) != len(mops_cfg):
+        errors.append("manifest config.multi_perturbation.ops contains duplicates")
+    for op in mops_cfg:
+        if op not in PERTURBATIONS:
+            errors.append(f"manifest config.multi_perturbation.ops unknown op {op!r}")
+        if op == "untranslated_insert":
+            errors.append("manifest config.multi_perturbation.ops must not contain untranslated_insert")
+    if len(mops_cfg) < mmax:
+        errors.append(f"manifest config.multi_perturbation.ops has {len(mops_cfg)} ops < max_errors={mmax}")
+    if mcfg.get("seed") is not None and (not isinstance(mcfg.get("seed"), int) or isinstance(mcfg.get("seed"), bool)):
+        errors.append("manifest config.multi_perturbation.seed must be an integer")
+    ecfg = cfg.get("evaluation")
+    if ecfg is not None:
+        if not isinstance(ecfg, dict):
+            errors.append("manifest config.evaluation must be an object")
+        else:
+            for key in ("sample_triplets", "sample_direct_pairs"):
+                val = ecfg.get(key)
+                if val is not None and (not isinstance(val, int) or isinstance(val, bool) or val < 1):
+                    errors.append(f"manifest config.evaluation.{key} must be null or an integer >= 1")
+            if "sample_seed" in ecfg and (not isinstance(ecfg.get("sample_seed"), int) or isinstance(ecfg.get("sample_seed"), bool)):
+                errors.append("manifest config.evaluation.sample_seed must be an integer")
+            strata = ecfg.get("stratify_by", [])
+            if not isinstance(strata, list) or len(set(strata)) != len(strata):
+                errors.append("manifest config.evaluation.stratify_by must be a list without duplicates")
+            else:
+                for sk in strata:
+                    if sk not in ALLOWED_EVAL_STRATA:
+                        errors.append(f"manifest config.evaluation.stratify_by unknown key {sk!r}")
     if not (isinstance(triplets, list) and isinstance(rows, list) and isinstance(docs, list) and isinstance(anchors, list)):
         return errors + ["top-level JSONL structure invalid"]
 
@@ -440,38 +637,66 @@ def validate(dataset_dir: Path) -> list[str]:
             if tier not in ("human", "better"):
                 errors.append(f"{rid}: perturbed base_tier invalid: {tier!r}")
                 continue
-            if op not in PERTURBATIONS:
-                errors.append(f"{rid}: unknown perturbation op {op!r}")
-                continue
-            if op == "untranslated_insert":
-                errors.append(f"{rid}: untranslated_insert is not allowed in the triplet negative pool")
-                continue
             if lg == "en" and tier == "better":
                 errors.append(f"{rid}: better-base negative row must NOT exist for English")
-            expected_rid = f"{aid}:{lg}:{tier}:neg_{op}"
-            if rid != expected_rid:
-                errors.append(f"{rid}: perturbed record_id must be {expected_rid!r}")
             if status != "gold_by_construction":
                 errors.append(f"{rid}: perturbed label_status must be 'gold_by_construction'")
-            if op not in neg_ops_cfg:
-                errors.append(f"{rid}: op {op!r} not in configured negative_ops")
-            if len(errs) != 1:
-                errors.append(f"{rid}: expected exactly 1 gold error, got {len(errs)}")
+            # ---- single/multi schema field consistency ---------------------------------------
+            ops_field = r.get("perturbation_ops")
+            n_inj = r.get("n_injected_errors")
+            complexity = r.get("complexity")
+            if complexity not in ("single", "multi"):
+                errors.append(f"{rid}: perturbed complexity must be 'single' or 'multi', got {complexity!r}")
                 continue
-            e = errs[0]
-            w = error_weight(e.get("category", ""), e.get("subcategory", ""), e.get("severity", ""))
-            if abs(float(e.get("weight", -1)) - float(w)) > 1e-9:
-                errors.append(f"{rid}: error weight {e.get('weight')} != computed {w}")
-            if e.get("type") != f"{e.get('category')}/{e.get('subcategory')}":
-                errors.append(f"{rid}: error type mismatch")
-            if e.get("perturbation") != op:
-                errors.append(f"{rid}: error.perturbation != row.perturbation")
-            s, en = e.get("span_start"), e.get("span_end")
-            if not (isinstance(s, int) and isinstance(en, int) and 0 <= s <= en <= len(text)):
-                errors.append(f"{rid}: bad span offsets {s}:{en} for len {len(text)}")
+            if not isinstance(ops_field, list) or not ops_field or any(not isinstance(o, str) or o not in PERTURBATIONS for o in ops_field):
+                errors.append(f"{rid}: perturbed perturbation_ops invalid: {ops_field!r}")
                 continue
-            if text[s:en] != (e.get("span_text") or ""):
-                errors.append(f"{rid}: span text mismatch at {s}:{en}")
+            if len(set(ops_field)) != len(ops_field):
+                errors.append(f"{rid}: perturbation_ops contains duplicates: {ops_field!r}")
+            if "untranslated_insert" in ops_field:
+                errors.append(f"{rid}: untranslated_insert is not allowed in the triplet negative pool")
+                continue
+            k = len(ops_field)
+            if not isinstance(n_inj, int) or isinstance(n_inj, bool) or n_inj != k:
+                errors.append(f"{rid}: n_injected_errors {n_inj!r} != len(perturbation_ops) {k}")
+            if complexity == "single":
+                if k != 1 or ops_field[0] != op:
+                    errors.append(f"{rid}: single row requires perturbation_ops == [perturbation]")
+                if op not in PERTURBATIONS:
+                    errors.append(f"{rid}: unknown perturbation op {op!r}")
+                    continue
+                if op not in neg_ops_cfg:
+                    errors.append(f"{rid}: op {op!r} not in configured negative_ops")
+                expected_rid = f"{aid}:{lg}:{tier}:neg_{op}"
+                if rid != expected_rid:
+                    errors.append(f"{rid}: perturbed record_id must be {expected_rid!r}")
+                if len(errs) != 1:
+                    errors.append(f"{rid}: single row expected exactly 1 gold error, got {len(errs)}")
+                    continue
+            else:
+                if op != "+".join(ops_field):
+                    errors.append(f"{rid}: multi perturbation {op!r} must equal '+'.join(perturbation_ops) {('+'.join(ops_field))!r}")
+                if k < max(2, mmin) or k > max(mmax, 2):
+                    errors.append(f"{rid}: multi row has {k} injected errors, outside configured [{max(2, mmin)}, {mmax}]")
+                if mops_cfg:
+                    bad_ops = [o for o in ops_field if o not in mops_cfg]
+                    if bad_ops:
+                        errors.append(f"{rid}: multi perturbation_ops not in configured multi_perturbation.ops: {bad_ops}")
+                prefix = f"{aid}:{lg}:{tier}:multi_"
+                if not str(rid).startswith(prefix):
+                    errors.append(f"{rid}: multi perturbed record_id must start with {prefix!r}")
+                else:
+                    suffix = str(rid)[len(prefix):]
+                    seq, _, rest = suffix.partition("_")
+                    if not seq.isdigit() or int(seq) < 1 or rest != "+".join(ops_field):
+                        errors.append(f"{rid}: multi record_id suffix must be 'multi_<seq>_<ops>' with ops {('+'.join(ops_field))!r}")
+                if len(errs) != k:
+                    errors.append(f"{rid}: multi row expected {k} gold errors (len(perturbation_ops)), got {len(errs)}")
+                    continue
+                # gold errors are in application/gold order (one per op in perturbation_ops)
+                if [e.get("perturbation") if isinstance(e, dict) else None for e in errs] != ops_field:
+                    errors.append(f"{rid}: multi gold error perturbations do not match perturbation_ops order/list")
+            # ---- base row ---------------------------------------------------------------------
             base_rid = r.get("base_record_id")
             base_row = row_by_id.get(str(base_rid))
             base_text = r.get("base_text")
@@ -486,9 +711,35 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append(f"{rid}: base_record_id must be {aid}:{lg}:{tier}")
             if not isinstance(base_text, str) or not base_text:
                 errors.append(f"{rid}: base_text missing")
-            else:
-                for prob in _check_perturbation_replay(op, base_text, text, s, en, e):
-                    errors.append(f"{rid}: {prob}")
+                base_text = ""
+            # ---- per-error semantics + replay/non-overlap ------------------------------------
+            for perr in errs:
+                if not isinstance(perr, dict):
+                    errors.append(f"{rid}: gold error is not an object")
+                    continue
+                eop = perr.get("perturbation")
+                if eop not in ops_field:
+                    errors.append(f"{rid}: gold error perturbation {eop!r} not in perturbation_ops {ops_field!r}")
+                    continue
+                errors.extend(_check_error_semantics(rid, str(eop), base_text, text, perr, multi=(complexity == "multi")))
+            if complexity == "single" and len(errs) == 1 and isinstance(errs[0], dict):
+                e = errs[0]
+                s, en = e.get("span_start"), e.get("span_end")
+                if isinstance(s, int) and isinstance(en, int) and 0 <= s <= en <= len(text) and base_text:
+                    for prob in _check_perturbation_replay(str(op), base_text, text, s, en, e):
+                        errors.append(f"{rid}: {prob}")
+            if complexity == "multi":
+                errors.extend(_check_no_overlap(rid, [e for e in errs if isinstance(e, dict)]))
+            # ---- score consistency -----------------------------------------------------------
+            try:
+                wt_sum = float(sum(float(e.get("weight", 0)) for e in errs if isinstance(e, dict)))
+                sc_obj = (ann.get("scores") or {}) if isinstance(ann.get("scores"), dict) else {}
+                if abs(float(sc_obj.get("penalty_total", -1)) - wt_sum) > 1e-9:
+                    errors.append(f"{rid}: scores.penalty_total {sc_obj.get('penalty_total')} != sum weights {wt_sum}")
+                if sc_obj.get("error_count") != len(errs):
+                    errors.append(f"{rid}: scores.error_count {sc_obj.get('error_count')} != len(errors) {len(errs)}")
+            except (TypeError, ValueError):
+                errors.append(f"{rid}: cannot verify score penalty sum")
             errors.extend(_check_scores(rid, r, text, errs))
         else:
             errors.append(f"{rid}: unknown candidate_kind {kind!r}")
@@ -573,8 +824,34 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append(f"{tid}: negative_op {op!r} != negative row perturbation {neg_row.get('perturbation')!r}")
             if neg_row.get("lang") != g or neg_row.get("anchor_id") != aid:
                 errors.append(f"{tid}: negative row lang/anchor mismatch")
-            if neg_row.get("record_id") != f"{aid}:{g}:{tier}:neg_{op}":
-                errors.append(f"{tid}: negative_record_id does not match pattern <anchor>:<target>:<tier>:neg_<op>")
+            neg_ops = neg_row.get("perturbation_ops")
+            neg_complexity = neg_row.get("complexity")
+            if t.get("negative_ops") != neg_ops:
+                errors.append(f"{tid}: triplet negative_ops != negative row perturbation_ops")
+            if t.get("negative_complexity") != neg_complexity:
+                errors.append(f"{tid}: triplet negative_complexity != negative row complexity")
+            if neg_complexity not in ("single", "multi"):
+                errors.append(f"{tid}: negative row complexity invalid: {neg_complexity!r}")
+            elif neg_complexity == "single":
+                expected_neg_id = f"{aid}:{g}:{tier}:neg_{op}"
+                if neg_row.get("record_id") != expected_neg_id:
+                    errors.append(f"{tid}: negative_record_id does not match pattern <anchor>:<target>:<tier>:neg_<op>")
+            else:
+                nrid = str(neg_row.get("record_id") or "")
+                prefix = f"{aid}:{g}:{tier}:multi_"
+                exp_ops = "+".join(neg_ops) if isinstance(neg_ops, list) else ""
+                if not nrid.startswith(prefix):
+                    errors.append(f"{tid}: multi negative_record_id must start with {prefix!r}")
+                else:
+                    seq, _, rest = nrid[len(prefix):].partition("_")
+                    if not seq.isdigit() or int(seq) < 1 or rest != exp_ops:
+                        errors.append(f"{tid}: multi negative_record_id suffix must be 'multi_<seq>_<ops>' with ops {exp_ops!r}")
+                if not isinstance(neg_ops, list) or len(neg_ops) != (neg_row.get("n_injected_errors")):
+                    errors.append(f"{tid}: multi negative_ops/n_injected_errors mismatch on negative row")
+            # triplet_id suffix must identify the chosen negative row suffix
+            neg_suffix = str(neg_row.get("record_id") or "").rsplit(":", 1)[-1]
+            if str(tid) != f"{aid}:{s}>{g}:{role}>{tier}:{neg_suffix}":
+                errors.append(f"{tid}: triplet_id must equal <anchor>:<s>>{g}:<role>><tier>:<negative_suffix> ({neg_suffix!r})")
             gold = t.get("gold_negative")
             nann = neg_row.get("annotations") or {}
             if not isinstance(gold, dict) or not gold:
@@ -590,6 +867,19 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append(f"{tid}: gold_negative.penalty_total mismatch")
             if gold.get("error_count") != len(gold.get("errors") or []):
                 errors.append(f"{tid}: gold_negative.error_count mismatch")
+            if gold.get("error_count") != neg_row.get("n_injected_errors") or gold.get("error_count") != len(neg_ops or []):
+                errors.append(f"{tid}: gold_negative.error_count != negative row n_injected_errors/len(negative_ops)")
+            gold_errors = gold.get("errors") or []
+            if gold_errors and isinstance(gold_errors, list):
+                errors.extend(_check_no_overlap(tid, [e for e in gold_errors if isinstance(e, dict)]))
+                for ge in gold_errors:
+                    if not isinstance(ge, dict):
+                        continue
+                    gs, gen = ge.get("span_start"), ge.get("span_end")
+                    if not (isinstance(gs, int) and isinstance(gen, int) and 0 <= gs <= gen <= len(str(t.get("negative_text") or ""))):
+                        errors.append(f"{tid}: gold_negative bad span offsets {gs}:{gen}")
+                    elif str(t.get("negative_text") or "")[gs:gen] != (ge.get("span_text") or ""):
+                        errors.append(f"{tid}: gold_negative span text mismatch at {gs}:{gen}")
         # attribution
         sdoc, tdoc = doc_by_id.get(f"{aid}:{s}"), doc_by_id.get(f"{aid}:{g}")
         if t.get("source_doc_id") != f"{aid}:{s}" or t.get("target_doc_id") != f"{aid}:{g}":
@@ -650,6 +940,8 @@ def validate(dataset_dir: Path) -> list[str]:
             if c.get("skipped"):
                 if neg_ids or c_trips:
                     errors.append(f"sampling pair {key}: skipped combo has triplets/negatives")
+                if c.get("n_triplets") not in (0, None):
+                    errors.append(f"sampling pair {key}: skipped combo has nonzero n_triplets")
                 continue
             if len(neg_ids) != negpp or len(set(neg_ids)) != len(neg_ids):
                 errors.append(f"sampling pair {key} combo {c.get('source_role')}/{c.get('positive_tier')}: negatives count {len(neg_ids)} != {negpp} or duplicates")
@@ -657,10 +949,56 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append(f"sampling pair {key} combo {c.get('source_role')}/{c.get('positive_tier')}: n_triplets mismatch")
             if sorted(t.get("negative_record_id") for t in c_trips) != sorted(neg_ids):
                 errors.append(f"sampling pair {key} combo {c.get('source_role')}/{c.get('positive_tier')}: triplet negative ids != combo negative_record_ids")
+            # quota / selected / available / fallback consistency
+            quota = c.get("quota")
+            selected = c.get("selected")
+            available = c.get("available")
+            if not isinstance(quota, dict) or not isinstance(selected, dict) or not isinstance(available, dict):
+                errors.append(f"sampling pair {key} combo {c.get('source_role')}/{c.get('positive_tier')}: missing quota/selected/available metadata")
+            else:
+                try:
+                    qm, qs = int(quota.get("multi")), int(quota.get("single"))
+                    sm, ss = int(selected.get("multi")), int(selected.get("single"))
+                    am, asg = int(available.get("multi")), int(available.get("single"))
+                    if qm < 0 or qs < 0 or qm + qs != negpp:
+                        errors.append(f"sampling pair {key} combo: quota multi+single {qm}+{qs} != negatives_per_positive {negpp}")
+                    if sm + ss != negpp or sm < 0 or ss < 0:
+                        errors.append(f"sampling pair {key} combo: selected multi+single {sm}+{ss} != {negpp}")
+                    if qm != min(mnegpp, negpp):
+                        errors.append(f"sampling pair {key} combo: quota.multi {qm} != min(multi_negatives_per_positive={mnegpp}, negpp)")
+                    if am < sm or asg < ss:
+                        errors.append(f"sampling pair {key} combo: selected exceeds available pool sizes")
+                    # expected selection: fill quota from each pool, then fall back to the other pool
+                    exp_m = min(qm, am) + max(0, min(qs - asg, am - min(qm, am)))
+                    exp_s = min(qs, asg) + max(0, min(qm - am, asg - min(qs, asg)))
+                    exp_s = negpp - exp_m
+                    if sm != exp_m or ss != exp_s:
+                        errors.append(f"sampling pair {key} combo: selected {sm}/{ss} != quota-fill expectation {exp_m}/{exp_s} from available {am}/{asg}")
+                    fb_s = max(0, qm - am)
+                    fb_m = max(0, qs - asg)
+                    if c.get("fallback_single_for_multi") != fb_s or c.get("fallback_multi_for_single") != fb_m:
+                        errors.append(f"sampling pair {key} combo: fallback metadata mismatch")
+                except (TypeError, ValueError):
+                    errors.append(f"sampling pair {key} combo: invalid quota/selected/available values")
+            neg_rows_c = [row_by_id.get(str(nid)) for nid in neg_ids]
+            neg_rows_c = [nr for nr in neg_rows_c if nr is not None]
+            actual_complexities = [str(nr.get("complexity", "single")) for nr in neg_rows_c]
+            actual_err_counts = [nr.get("n_injected_errors") for nr in neg_rows_c]
+            if c.get("negative_complexities") != actual_complexities:
+                errors.append(f"sampling pair {key} combo: negative_complexities != chosen negatives")
+            if c.get("negative_error_counts") != actual_err_counts:
+                errors.append(f"sampling pair {key} combo: negative_error_counts != chosen negatives")
             for t in c_trips:
                 if t.get("negative_op") == "untranslated_insert":
                     errors.append(f"triplet {t.get('triplet_id')}: untranslated_insert not allowed")
-                if t.get("positive_tier") != c.get("positive_tier") or t.get("negative_op") not in neg_ops_cfg:
+                t_cx = t.get("negative_complexity")
+                if t_cx == "multi":
+                    t_neg_ops = t.get("negative_ops") or []
+                    op_bad = (not t_neg_ops or any(o not in mops_cfg for o in t_neg_ops)
+                              or t.get("negative_op") != "+".join(str(o) for o in t_neg_ops))
+                else:
+                    op_bad = t.get("negative_op") not in neg_ops_cfg
+                if t.get("positive_tier") != c.get("positive_tier") or op_bad:
                     errors.append(f"triplet {t.get('triplet_id')}: tier/op mismatch with combo/config")
             if len(c_trips) != len(neg_ids):
                 errors.append(f"sampling pair {key} combo: number of triplets != number of chosen negatives")
@@ -692,10 +1030,23 @@ def validate(dataset_dir: Path) -> list[str]:
             "en->non_en" if t.get("source_lang") == "en" else ("non_en->en" if t.get("target_lang") == "en" else "non_en->non_en")
             for t in triplets)),
         "by_role_tier": {f"{r}|{tier}": n for (r, tier), n in sorted(Counter((t.get("source_role"), t.get("positive_tier")) for t in triplets).items())},
+        "by_negative_complexity": dict(Counter(t.get("negative_complexity") for t in triplets)),
+        "by_negative_error_count": {
+            str(k): v for k, v in sorted(Counter(len(t.get("negative_ops") or [t.get("negative_op")]) for t in triplets).items())
+        },
     }
     for key, val in actual_counts.items():
         if scounts.get(key) != val:
             errors.append(f"manifest sampling.counts.{key} != actual triplets")
+    if samp.get("multi_negatives_per_positive") != mnegpp:
+        errors.append("manifest sampling.multi_negatives_per_positive != config.multi_negatives_per_positive")
+    combos_all = [c for p in pairs for c in (p.get("combos") or [])]
+    exp_fallbacks = {
+        "single_filling_multi_quota": sum(int(c.get("fallback_single_for_multi") or 0) for c in combos_all),
+        "multi_filling_single_quota": sum(int(c.get("fallback_multi_for_single") or 0) for c in combos_all),
+    }
+    if samp.get("quota_fallbacks") != exp_fallbacks:
+        errors.append(f"manifest sampling.quota_fallbacks != sum of combo fallbacks ({exp_fallbacks})")
     if samp.get("source_pair_counts") != {lg: sum(1 for p in pairs if p.get("source_lang") == lg) for lg in languages}:
         errors.append("manifest sampling.source_pair_counts mismatch")
     if samp.get("target_pair_counts") != {lg: sum(1 for p in pairs if p.get("target_lang") == lg) for lg in languages}:
@@ -710,8 +1061,13 @@ def validate(dataset_dir: Path) -> list[str]:
         "by_label_status": dict(Counter((r.get("annotations") or {}).get("label_status") for r in rows)),
         "by_lang": dict(Counter(r.get("lang") for r in rows)),
         "by_anchor": dict(Counter(r.get("anchor_id") for r in rows)),
+        "perturbed_total": sum(1 for r in rows if r.get("candidate_kind") == "perturbed"),
         "by_base_tier_perturbed": dict(Counter(r.get("base_tier") for r in rows if r.get("candidate_kind") == "perturbed")),
         "by_perturbation": dict(Counter(r.get("perturbation") for r in rows if r.get("candidate_kind") == "perturbed")),
+        "by_complexity": dict(Counter(r.get("complexity") for r in rows if r.get("candidate_kind") == "perturbed")),
+        "by_error_count": {
+            str(k): v for k, v in sorted(Counter(int(r.get("n_injected_errors", 0)) for r in rows if r.get("candidate_kind") == "perturbed").items())
+        },
         "by_triplet_source_lang": actual_counts["by_source_lang"],
         "by_triplet_target_lang": actual_counts["by_target_lang"],
         "by_source_role": actual_counts["by_source_role"],
@@ -719,6 +1075,8 @@ def validate(dataset_dir: Path) -> list[str]:
         "by_negative_op": actual_counts["by_negative_op"],
         "by_pair": actual_counts["by_pair"],
         "by_direction": actual_counts["by_direction"],
+        "by_triplet_negative_complexity": actual_counts["by_negative_complexity"],
+        "by_triplet_negative_error_count": actual_counts["by_negative_error_count"],
     }
     for key, val in actual_c.items():
         if counts.get(key) != val:
@@ -728,7 +1086,10 @@ def validate(dataset_dir: Path) -> list[str]:
     negs = manifest.get("negatives") or {}
     if negs.get("ops_config") != neg_ops_cfg:
         errors.append("manifest negatives.ops_config != config.negative_ops")
-    actual_pert = Counter((r.get("lang"), r.get("base_tier"), r.get("perturbation")) for r in rows if r.get("candidate_kind") == "perturbed")
+    actual_pert = Counter(
+        (r.get("lang"), r.get("base_tier"), r.get("perturbation"))
+        for r in rows if r.get("candidate_kind") == "perturbed" and r.get("complexity", "single") == "single"
+    )
     byl = negs.get("by_lang") or {}
     for (lg, tier, op), n in actual_pert.items():
         if (byl.get(lg) or {}).get(tier, {}).get(op, {}).get("applied") != n:
@@ -739,6 +1100,66 @@ def validate(dataset_dir: Path) -> list[str]:
                 n = actual_pert.get((lg, tier, op), 0)
                 if st.get("applied") != n:
                     errors.append(f"manifest negatives.by_lang[{lg}][{tier}][{op}].applied {st.get('applied')} != {n}")
+    # ---- multi perturbation block -------------------------------------------------------------
+    mneg = negs.get("multi_perturbation")
+    if not isinstance(mneg, dict):
+        errors.append("manifest negatives.multi_perturbation missing")
+    else:
+        if mneg.get("config") != mcfg:
+            errors.append("manifest negatives.multi_perturbation.config != manifest config.multi_perturbation")
+        exp_enabled = bool(mcfg.get("enabled", False))
+        exp_requested = mcount if exp_enabled else 0
+        multi_rows = [r for r in rows if r.get("candidate_kind") == "perturbed" and r.get("complexity") == "multi"]
+        if mneg.get("enabled") != exp_enabled:
+            errors.append("manifest negatives.multi_perturbation.enabled != config.multi_perturbation.enabled")
+        if mneg.get("requested") != exp_requested:
+            errors.append(f"manifest negatives.multi_perturbation.requested {mneg.get('requested')} != {exp_requested}")
+        if mneg.get("generated") != len(multi_rows):
+            errors.append(f"manifest negatives.multi_perturbation.generated {mneg.get('generated')} != {len(multi_rows)} multi rows")
+        if mneg.get("shortfall") != exp_requested - len(multi_rows):
+            errors.append("manifest negatives.multi_perturbation.shortfall != requested - generated")
+        if exp_enabled and len(multi_rows) != exp_requested:
+            errors.append(f"multi_perturbation enabled with count={exp_requested} but generated {len(multi_rows)} multi rows")
+        if negs.get("multi_pool_sizes") != (mneg.get("pool_sizes") or {}):
+            errors.append("manifest negatives.multi_pool_sizes != multi_perturbation.pool_sizes")
+        # row-derived distributions
+        k_dist: Counter = Counter()
+        ops_dist: Counter = Counter()
+        combo_counts: Counter = Counter()
+        per_base: Counter = Counter()
+        byl_multi: dict[str, dict[str, int]] = {}
+        for mr in multi_rows:
+            mops = mr.get("perturbation_ops") or []
+            k_dist[str(len(mops))] += 1
+            ops_dist.update(mops)
+            combo_counts["+".join(mops)] += 1
+            per_base[str(mr.get("base_record_id"))] += 1
+            byl_multi.setdefault(str(mr.get("lang")), {})[str(mr.get("base_tier"))] = (
+                byl_multi.setdefault(str(mr.get("lang")), {}).get(str(mr.get("base_tier")), 0) + 1
+            )
+        if mneg.get("k_distribution") != dict(sorted(k_dist.items())):
+            errors.append("manifest negatives.multi_perturbation.k_distribution != actual multi rows")
+        if mneg.get("ops_distribution") != dict(sorted(ops_dist.items())):
+            errors.append("manifest negatives.multi_perturbation.ops_distribution != actual multi rows")
+        if mneg.get("ops_combo_counts") != dict(sorted(combo_counts.items(), key=lambda kv: (-kv[1], kv[0]))):
+            errors.append("manifest negatives.multi_perturbation.ops_combo_counts != actual multi rows")
+        if mneg.get("by_lang") != byl_multi:
+            errors.append("manifest negatives.multi_perturbation.by_lang != actual multi rows")
+        pbc = mneg.get("per_base_counts") or {}
+        if any(int(pbc.get(str(b.get("record_id")), 0)) != int(per_base.get(str(b.get("record_id")), 0))
+               for b in rows if b.get("candidate_kind") in ("human", "better")):
+            errors.append("manifest negatives.multi_perturbation.per_base_counts != actual multi rows")
+        if sum(int(v) for v in per_base.values()) != len(multi_rows):
+            errors.append("internal: multi per-base count sum mismatch")
+        if mneg.get("bases_covered") != len(per_base):
+            errors.append("manifest negatives.multi_perturbation.bases_covered != bases with multi rows")
+        if not isinstance(mneg.get("attempts_total"), int) or int(mneg.get("attempts_total", -1)) < len(multi_rows):
+            errors.append("manifest negatives.multi_perturbation.attempts_total invalid (< generated)")
+        if sum(int(v) for v in (mneg.get("skip_counts") or {}).values()) != int(mneg.get("attempts_total", 0)) - len(multi_rows):
+            errors.append("manifest negatives.multi_perturbation skip counts + generated != attempts_total")
+        pba = mneg.get("per_base_attempts") or {}
+        if sum(int(v) for v in pba.values()) != int(mneg.get("attempts_total", -1)):
+            errors.append("manifest negatives.multi_perturbation.per_base_attempts sum != attempts_total")
 
     # ---- better block ------------------------------------------------------------------------
     better_rows = [r for r in rows if r.get("candidate_kind") == "better"]

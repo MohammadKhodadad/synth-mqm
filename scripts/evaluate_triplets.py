@@ -2,10 +2,19 @@
 
 Usage:
   uv run python scripts/evaluate_triplets.py --dataset data/datasets/triplets-8lang-5docs-v1 \
+      --config configs/triplets-8lang.json \
       --backend openai --model gpt-6-luna --reasoning-effort low --concurrency 6 \
       --out-dir data/evaluations/triplets-8lang-5docs-v1
   uv run python scripts/evaluate_triplets.py --dataset triplets-8lang-5docs-v1 --backend replay \
       --replay-file data/evaluations/triplets-8lang-5docs-v1/judge_replay.jsonl --out-dir <tmp>
+
+Sampling config: `evaluation` block read from `--config PATH` if given (otherwise from the dataset
+`manifest.config.evaluation`), with defaults `< none` (evaluate all). CLI overrides:
+`--sample-triplets N`, `--sample-direct-pairs N` (null/<=0 = all), `--sample-seed S`, `--no-stratify`.
+Selection is deterministic: strata are shuffled with the seed, items within each stratum are shuffled
+with the seed, and items are taken round-robin across strata; unsupported strata keys map via
+`target_lang`->doc lang and `anchor_id` for direct human-vs-BETTER docs. Only sampled rows are judged;
+summary/usage/tables/results record the sampling metadata plus total/selected/excluded counts.
 
 Outputs under --out-dir (default <data-dir>/evaluations/<dataset-name>/):
   results/triplets.jsonl                  one row per triplet (positive + negative judge results, gold)
@@ -48,6 +57,16 @@ def _resolve_dataset(item: str, data_dir: Path) -> Path:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Blind MQM-judge evaluation for synth-mqm triplet datasets.")
     ap.add_argument("--dataset", required=True, help="triplet dataset folder (or name under <data-dir>/datasets)")
+    ap.add_argument("--config", default=None,
+                    help="triplet config JSON whose evaluation block supplies sampling defaults "
+                         "(default: dataset manifest.config.evaluation, else evaluate all)")
+    ap.add_argument("--sample-triplets", type=int, default=None,
+                    help="override number of triplets to evaluate (null/<=0 = all; default: config or all)")
+    ap.add_argument("--sample-direct-pairs", type=int, default=None,
+                    help="override number of direct human-vs-BETTER docs to evaluate (null/<=0 = all; default: config or all)")
+    ap.add_argument("--sample-seed", type=int, default=None, help="override evaluation sampling seed (default: config)")
+    ap.add_argument("--no-stratify", action="store_true",
+                    help="disable stratified sampling (empty stratify_by -> seeded uniform shuffle)")
     ap.add_argument("--data-dir", default="data", help="data directory (default: data)")
     ap.add_argument("--out-dir", default=None, help="output dir (default: <data-dir>/evaluations/<dataset-name>)")
     ap.add_argument("--cache-dir", default=None, help="judge content cache dir (default: <data-dir>/cache/judge)")
@@ -73,6 +92,8 @@ def main(argv: list[str] | None = None) -> int:
     dataset_dir = _resolve_dataset(args.dataset, data_dir)
     if not dataset_dir.exists() or not (dataset_dir / "triplets.jsonl").exists() or not is_triplet_dataset(dataset_dir):
         ap.error(f"not a triplet dataset folder (needs manifest.dataset_type=='triplets' or triplets.jsonl): {dataset_dir}")
+    if args.config is not None and not Path(args.config).exists():
+        ap.error(f"--config file not found: {args.config}")
     out_dir = Path(args.out_dir) if args.out_dir else data_dir / "evaluations" / dataset_dir.name
     cache_dir = Path(args.cache_dir) if args.cache_dir else data_dir / "cache" / "judge"
     model = args.model or ("replay" if args.backend == "replay" else "gpt-6-luna")
@@ -95,6 +116,9 @@ def main(argv: list[str] | None = None) -> int:
         max_attempts=args.max_attempts, max_cost_usd=max_cost,
         max_consecutive_failures=args.max_consecutive_failures if args.max_consecutive_failures > 0 else None,
         cache_dir=cache_dir, progress=lambda m: print(m, flush=True),
+        config_path=args.config, sample_triplets=args.sample_triplets,
+        sample_direct_pairs=args.sample_direct_pairs, sample_seed=args.sample_seed,
+        no_stratify=args.no_stratify,
     )
     if args.render_markdown:
         rp = Path(args.render_markdown)

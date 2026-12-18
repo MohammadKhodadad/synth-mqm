@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -55,6 +56,247 @@ from .llm import LLMAuthError, LLMConfigError
 SCORING_WEIGHTS = {
     "critical": 25.0, "major": 5.0, "minor": 1.0, "minor_fluency_punctuation": 0.1, "neutral": 0.0,
 }
+
+DEFAULT_EVALUATION_CONFIG: dict[str, Any] = {
+    "sample_triplets": None,
+    "sample_direct_pairs": None,
+    "sample_seed": 13,
+    "stratify_by": ["source_role", "positive_tier", "negative_complexity", "target_lang"],
+}
+ALLOWED_EVALUATION_STRATA = (
+    "source_role", "positive_tier", "negative_complexity", "source_lang", "target_lang", "negative_op",
+    "anchor_id", "direction",
+)
+
+
+def _norm_sample_value(val: Any, key: str) -> int | None:
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"evaluation.{key} must be null or an integer (null/<=0 means all)")
+    return int(val) if int(val) > 0 else None
+
+
+def _validate_eval_fields(raw: Any, defaults: dict[str, Any]) -> dict[str, Any]:
+    if raw is None:
+        return dict(defaults)
+    if not isinstance(raw, dict):
+        raise ValueError("evaluation config must be a JSON object")
+    unknown = sorted(set(raw) - set(DEFAULT_EVALUATION_CONFIG))
+    if unknown:
+        raise ValueError(f"unknown evaluation config key(s): {unknown}; allowed: {sorted(DEFAULT_EVALUATION_CONFIG)}")
+    out = dict(defaults)
+    if "sample_triplets" in raw:
+        out["sample_triplets"] = _norm_sample_value(raw["sample_triplets"], "sample_triplets")
+    if "sample_direct_pairs" in raw:
+        out["sample_direct_pairs"] = _norm_sample_value(raw["sample_direct_pairs"], "sample_direct_pairs")
+    if "sample_seed" in raw:
+        seed = raw["sample_seed"]
+        if seed is None:
+            seed = 13
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ValueError("evaluation.sample_seed must be an integer")
+        out["sample_seed"] = int(seed)
+    if "stratify_by" in raw:
+        strata_raw = raw["stratify_by"]
+        if not isinstance(strata_raw, list):
+            raise ValueError("evaluation.stratify_by must be a list of stratum keys")
+        strata = [str(x).strip() for x in strata_raw]
+        if len(set(strata)) != len(strata):
+            raise ValueError("evaluation.stratify_by contains duplicates")
+        bad = [x for x in strata if x not in ALLOWED_EVALUATION_STRATA]
+        if bad:
+            raise ValueError(f"evaluation.stratify_by unknown key(s) {bad}; allowed: {list(ALLOWED_EVALUATION_STRATA)}")
+        out["stratify_by"] = strata
+    return out
+
+
+def normalize_evaluation_config(raw: Any = None, *, defaults: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Validate/normalize an evaluation sampling config (null/<=0 sample sizes become None = all)."""
+    base = dict(DEFAULT_EVALUATION_CONFIG if defaults is None else defaults)
+    out = _validate_eval_fields(raw, base)
+    out["stratify_by"] = list(out["stratify_by"])
+    return out
+
+
+def resolve_evaluation_config(
+    manifest: dict[str, Any] | None,
+    *,
+    config_path: str | Path | None = None,
+    sample_triplets: int | None = None,
+    sample_direct_pairs: int | None = None,
+    sample_seed: int | None = None,
+    no_stratify: bool = False,
+) -> dict[str, Any]:
+    """Resolve evaluation sampling config with precedence:
+    defaults < dataset manifest.config.evaluation < --config file's evaluation block < explicit CLI overrides.
+    Null/<=0 sample sizes mean "evaluate all"; --no-stratify sets stratify_by=[].
+    """
+    cfg = dict(DEFAULT_EVALUATION_CONFIG)
+    cfg["stratify_by"] = list(cfg["stratify_by"])
+    manifest_eval = ((manifest or {}).get("config") or {}).get("evaluation")
+    if manifest_eval is not None:
+        cfg = _validate_eval_fields(manifest_eval, cfg)
+    if config_path is not None:
+        p = Path(config_path)
+        if not p.exists():
+            raise ValueError(f"evaluation config file not found: {p}")
+        try:
+            raw_cfg = json.loads(p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"cannot read evaluation config {p}: {exc}") from exc
+        if not isinstance(raw_cfg, dict):
+            raise ValueError(f"evaluation config {p} must contain a JSON object")
+        if raw_cfg.get("evaluation") is not None:
+            cfg = _validate_eval_fields(raw_cfg["evaluation"], cfg)
+    overrides: dict[str, Any] = {}
+    if sample_triplets is not None:
+        overrides["sample_triplets"] = sample_triplets
+    if sample_direct_pairs is not None:
+        overrides["sample_direct_pairs"] = sample_direct_pairs
+    if sample_seed is not None:
+        overrides["sample_seed"] = sample_seed
+    if overrides:
+        cfg = _validate_eval_fields(overrides, cfg)
+    if no_stratify:
+        cfg["stratify_by"] = []
+    cfg["stratify_by"] = list(cfg["stratify_by"])
+    return cfg
+
+
+def _triplet_negative_complexity(t: dict[str, Any]) -> str:
+    cx = t.get("negative_complexity")
+    if cx in ("single", "multi"):
+        return str(cx)
+    ops = t.get("negative_ops")
+    if isinstance(ops, list):
+        return "multi" if len(ops) > 1 else "single"
+    return "multi" if "+" in str(t.get("negative_op") or "") else "single"
+
+
+def _triplet_stratum_value(t: dict[str, Any], key: str) -> str:
+    if key == "direction":
+        return direction_of(str(t.get("source_lang")), str(t.get("target_lang")))
+    if key == "negative_complexity":
+        return _triplet_negative_complexity(t)
+    val = t.get(key)
+    return "n/a" if val is None else str(val)
+
+
+def _direct_stratum_value(spec: dict[str, Any], key: str) -> str:
+    # direct human-vs-BETTER docs are (English anchor source -> non-English target docs)
+    if key == "target_lang":
+        return str(spec.get("lang"))
+    if key == "anchor_id":
+        return str(spec.get("anchor_id"))
+    if key == "source_lang":
+        return "en"
+    if key == "direction":
+        return "en->non_en"
+    if key == "source_role":
+        return "direct"
+    if key == "positive_tier":
+        return "human_vs_better"
+    return "n/a"
+
+
+def select_stratified(
+    items: list[Any],
+    *,
+    sample_n: int | None,
+    seed: int,
+    strata_keys: list[str],
+    getter: Callable[[Any, str], str],
+    id_fn: Callable[[Any], str],
+    collection: str,
+) -> tuple[list[int], dict[str, Any]]:
+    """Deterministic stratified subset selection.
+
+    Each item is assigned a stratum label from `strata_keys` (+ `getter`). Strata are visited
+    round-robin in an order shuffled with random.Random(f"{seed}:{collection}:strata"); items inside
+    each stratum are shuffled with random.Random(f"{seed}:{collection}:stratum:{label}") (sorted by
+    id first so selection does not depend on input order). One item is taken from each stratum queue
+    per round until `sample_n` items are selected or all queues are exhausted. With no strata keys
+    there is one stratum ("all"), i.e. a seeded uniform shuffle. `sample_n` None means select all.
+    Returns (sorted dataset indices, metadata with total/selected/excluded/strata/selected_ids).
+    """
+    items = list(items)
+    total = len(items)
+    keys = list(strata_keys or [])
+    labels: list[str] = []
+    by_label: dict[str, list[int]] = defaultdict(list)
+    for i, item in enumerate(items):
+        vals = [str(getter(item, k)) for k in keys]
+        label = " | ".join(f"{k}={v}" for k, v in zip(keys, vals, strict=True)) if keys else "all"
+        labels.append(label)
+        by_label[label].append(i)
+    k_want = total if sample_n is None else max(0, min(int(sample_n), total))
+    selected_set: set[int] = set()
+    if k_want == total:
+        selected_set = set(range(total))
+    else:
+        labels_sorted = sorted(by_label)
+        rng_strata = random.Random(f"{seed}:{collection}:strata")
+        rng_strata.shuffle(labels_sorted)
+        queues: dict[str, list[int]] = {}
+        for label in labels_sorted:
+            idxs = sorted(by_label[label], key=lambda i: str(id_fn(items[i])))
+            rng_s = random.Random(f"{seed}:{collection}:stratum:{label}")
+            rng_s.shuffle(idxs)
+            queues[label] = idxs
+        pos = {label: 0 for label in labels_sorted}
+        while len(selected_set) < k_want:
+            progressed = False
+            for label in labels_sorted:
+                if len(selected_set) >= k_want:
+                    break
+                p = pos[label]
+                if p < len(queues[label]):
+                    selected_set.add(queues[label][p])
+                    pos[label] = p + 1
+                    progressed = True
+            if not progressed:
+                break
+    selected = sorted(selected_set)
+    strata_counts = {
+        label: {
+            "total": len(by_label[label]),
+            "selected": sum(1 for i in by_label[label] if i in selected_set),
+        }
+        for label in sorted(by_label)
+    }
+    meta: dict[str, Any] = {
+        "collection": collection,
+        "configured_sample": sample_n,
+        "requested": total if sample_n is None else int(sample_n),
+        "requested_more_than_total": bool(sample_n is not None and int(sample_n) > total),
+        "total": total,
+        "selected": len(selected),
+        "excluded": total - len(selected),
+        "all_selected": len(selected) == total,
+        "subset": len(selected) < total,
+        "seed": int(seed),
+        "stratify_by": keys,
+        "stratum_count": len(strata_counts),
+        "strata": strata_counts,
+        "selected_ids": [str(id_fn(items[i])) for i in selected],
+        "algorithm": "seeded within-stratum shuffle + round-robin over seeded-shuffled strata; one stratum "
+                     "('all') when stratify_by is empty; selected rows are returned in dataset order",
+    }
+    return selected, meta
+
+
+def _result_sampling_block(meta: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "collection": meta["collection"],
+        "configured_sample": meta["configured_sample"],
+        "sample_seed": cfg["sample_seed"],
+        "stratify_by": list(cfg["stratify_by"]),
+        "total": meta["total"],
+        "selected": meta["selected"],
+        "excluded": meta["excluded"],
+        "subset": meta["subset"],
+    }
 
 
 # -------------------------------------------------------------------------------------------------
@@ -128,12 +370,18 @@ def build_blind_judge_input(
     }
 
 
-def prepare_triplet_evaluation(data: dict[str, Any]) -> dict[str, Any]:
-    """Build all blind judge inputs (triplets + direct human-vs-better), dedupe them, return metadata."""
+def prepare_triplet_evaluation(data: dict[str, Any], evaluation_config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build blind judge inputs for the (optionally stratified-sampled) triplets + direct pairs, dedupe them, return metadata."""
     manifest = data["manifest"]
     triplets = data["triplets"]
     rows_by_id = data["candidates"]
     docs = data["docs"]
+    if evaluation_config is None:
+        raw_eval = ((manifest.get("config") or {}).get("evaluation"))
+        cfg = normalize_evaluation_config(raw_eval)
+    else:
+        cfg = normalize_evaluation_config(evaluation_config)
+
     unique: dict[str, dict[str, Any]] = {}
 
     def register(sub: dict[str, Any]) -> dict[str, Any]:
@@ -152,8 +400,14 @@ def prepare_triplet_evaluation(data: dict[str, Any]) -> dict[str, Any]:
         entry["occurrence_ids"].append(sub["occurrence_id"])
         return {kk: sub[kk] for kk in ("kind", "occurrence_id", "judge_key", "request_id", "source_lang", "target_lang")}
 
+    # ---- seeded stratified sampling: triplets ------------------------------------------------
+    selected_trip_idx, trip_meta = select_stratified(
+        triplets, sample_n=cfg["sample_triplets"], seed=cfg["sample_seed"], strata_keys=cfg["stratify_by"],
+        getter=_triplet_stratum_value, id_fn=lambda t: str(t["triplet_id"]), collection="triplets",
+    )
     triplet_entries: list[dict[str, Any]] = []
-    for t in triplets:
+    for idx in selected_trip_idx:
+        t = triplets[idx]
         tid = str(t["triplet_id"])
         s, g = str(t["source_lang"]), str(t["target_lang"])
         pos_sub = register(build_blind_judge_input(
@@ -166,13 +420,14 @@ def prepare_triplet_evaluation(data: dict[str, Any]) -> dict[str, Any]:
         ))
         triplet_entries.append({"triplet": t, "positive_sub": pos_sub, "negative_sub": neg_sub, "direction": direction_of(s, g)})
 
+    # ---- seeded stratified sampling: direct human-vs-BETTER docs ----------------------------
     langs = list(manifest.get("languages") or sorted({d.get("lang") for d in docs.values()}))
     non_en_langs = [lg for lg in langs if lg != "en"]
     if data.get("anchors"):
         anchor_ids = [str(a["anchor_id"]) for a in data["anchors"]]
     else:
         anchor_ids = list(dict.fromkeys(str(t["anchor_id"]) for t in triplets))
-    direct_entries: list[dict[str, Any]] = []
+    direct_specs: list[dict[str, Any]] = []
     for aid in anchor_ids:
         en_doc = docs.get(f"{aid}:en")
         if en_doc is None:
@@ -183,18 +438,32 @@ def prepare_triplet_evaluation(data: dict[str, Any]) -> dict[str, Any]:
             b = rows_by_id.get(f"{aid}:{lang}:better")
             if h is None or b is None:
                 continue
-            human_text, better_text = str(h["candidate_text"]), str(b["candidate_text"])
-            hs = register(build_blind_judge_input(
-                "en", lang, en_text, human_text, kind="direct_human", occurrence_id=f"{aid}:{lang}|human",
-            ))
-            bs = register(build_blind_judge_input(
-                "en", lang, en_text, better_text, kind="direct_better", occurrence_id=f"{aid}:{lang}|better",
-            ))
-            direct_entries.append({
+            direct_specs.append({
                 "anchor_id": aid, "lang": lang, "topic": h.get("topic") or en_doc.get("topic"),
-                "human_record_id": str(h["record_id"]), "better_record_id": str(b["record_id"]),
-                "same_text": human_text == better_text, "human_sub": hs, "better_sub": bs,
+                "en_text": en_text, "human_record_id": str(h["record_id"]), "better_record_id": str(b["record_id"]),
+                "human_text": str(h["candidate_text"]), "better_text": str(b["candidate_text"]),
+                "same_text": str(h["candidate_text"]) == str(b["candidate_text"]),
             })
+    selected_direct_idx, direct_meta = select_stratified(
+        direct_specs, sample_n=cfg["sample_direct_pairs"], seed=cfg["sample_seed"], strata_keys=cfg["stratify_by"],
+        getter=_direct_stratum_value, id_fn=lambda spec: f"{spec['anchor_id']}:{spec['lang']}",
+        collection="direct_pairs",
+    )
+    direct_entries: list[dict[str, Any]] = []
+    for idx in selected_direct_idx:
+        spec = direct_specs[idx]
+        aid, lang = spec["anchor_id"], spec["lang"]
+        hs = register(build_blind_judge_input(
+            "en", lang, spec["en_text"], spec["human_text"], kind="direct_human", occurrence_id=f"{aid}:{lang}|human",
+        ))
+        bs = register(build_blind_judge_input(
+            "en", lang, spec["en_text"], spec["better_text"], kind="direct_better", occurrence_id=f"{aid}:{lang}|better",
+        ))
+        direct_entries.append({
+            "anchor_id": aid, "lang": lang, "topic": spec["topic"],
+            "human_record_id": spec["human_record_id"], "better_record_id": spec["better_record_id"],
+            "same_text": spec["same_text"], "human_sub": hs, "better_sub": bs,
+        })
 
     triplet_keys = {sub["judge_key"] for e in triplet_entries for sub in (e["positive_sub"], e["negative_sub"])}
     direct_keys = {sub["judge_key"] for e in direct_entries for sub in (e["human_sub"], e["better_sub"])}
@@ -203,6 +472,18 @@ def prepare_triplet_evaluation(data: dict[str, Any]) -> dict[str, Any]:
     total_occ = sum(u["occurrences"] for u in unique.values())
     triplet_pos_keys = {e["positive_sub"]["judge_key"] for e in triplet_entries}
     triplet_neg_keys = {e["negative_sub"]["judge_key"] for e in triplet_entries}
+    evaluation_sampling = {
+        "config": cfg,
+        "triplets": trip_meta,
+        "direct_pairs": direct_meta,
+        "total_triplets_available": trip_meta["total"],
+        "selected_triplets": trip_meta["selected"],
+        "excluded_triplets": trip_meta["excluded"],
+        "total_direct_docs_available": direct_meta["total"],
+        "selected_direct_docs": direct_meta["selected"],
+        "excluded_direct_docs": direct_meta["excluded"],
+        "subset": bool(trip_meta["subset"] or direct_meta["subset"]),
+    }
     inputs_meta = {
         "triplets": len(triplet_entries),
         "triplet_positive_occurrences": len(triplet_entries),
@@ -224,12 +505,18 @@ def prepare_triplet_evaluation(data: dict[str, Any]) -> dict[str, Any]:
         "direct_identical_text_collapsed_inputs": sum(1 for e in direct_entries if e["human_sub"]["judge_key"] == e["better_sub"]["judge_key"]),
         "prompt_char_total_unique": sum(len(u["user_prompt"]) for u in unique.values()),
         "prompt_char_max_unique": max((len(u["user_prompt"]) for u in unique.values()), default=0),
+        "total_triplets_available": trip_meta["total"],
+        "excluded_triplets": trip_meta["excluded"],
+        "total_direct_docs_available": direct_meta["total"],
+        "excluded_direct_docs": direct_meta["excluded"],
+        "evaluation_sampling": evaluation_sampling,
         "blind": True,
         "blind_note": "judge prompts use build_judge_user_prompt (language names + SOURCE/TARGET text only); "
                       "no triplet id, role, tier, op, gold label or record metadata is passed to the judge.",
     }
     return {"triplet_entries": triplet_entries, "direct_entries": direct_entries,
-            "unique_inputs": unique, "inputs_meta": inputs_meta}
+            "unique_inputs": unique, "inputs_meta": inputs_meta,
+            "evaluation_sampling": evaluation_sampling}
 
 
 # -------------------------------------------------------------------------------------------------
@@ -609,7 +896,12 @@ def triplet_gold_agreement(trip_rows: list[dict[str, Any]]) -> dict[str, Any]:
         by_lang.append({"target_lang": lg, **gold_agreement([
             n for n, r in zip(negs, trip_rows, strict=True) if r.get("target_lang") == lg
         ])})
-    return {"overall": overall, "by_negative_op": by_op, "by_target_lang": by_lang,
+    by_cx = []
+    for cx in sorted({str(r.get("negative_complexity") or "single") for r in trip_rows}):
+        by_cx.append({"negative_complexity": cx, **gold_agreement([
+            n for n, r in zip(negs, trip_rows, strict=True) if str(r.get("negative_complexity") or "single") == cx
+        ])})
+    return {"overall": overall, "by_negative_op": by_op, "by_negative_complexity": by_cx, "by_target_lang": by_lang,
             "n_occurrences": len(negs), "n_judged": sum(1 for n in negs if n["judged"])}
 
 
@@ -632,8 +924,14 @@ def evaluate_triplet_dataset(
     max_consecutive_failures: int | None = 5,
     cache_dir: Path | None = None,
     progress: Callable[[str], None] | None = None,
+    evaluation_config: dict[str, Any] | None = None,
+    config_path: str | Path | None = None,
+    sample_triplets: int | None = None,
+    sample_direct_pairs: int | None = None,
+    sample_seed: int | None = None,
+    no_stratify: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate all triplets + direct human-vs-BETTER pairs of a triplet dataset; write artifacts."""
+    """Evaluate triplets + direct human-vs-BETTER pairs (or a seeded stratified subset); write artifacts."""
     dataset_dir = Path(dataset_dir)
     generated_utc = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     system_prompt = build_judge_system_prompt()
@@ -646,9 +944,20 @@ def evaluate_triplet_dataset(
             progress(msg)
 
     data = load_triplet_dataset(dataset_dir)
-    prepared = prepare_triplet_evaluation(data)
+    if evaluation_config is not None:
+        ecfg = normalize_evaluation_config(evaluation_config)
+    else:
+        ecfg = resolve_evaluation_config(
+            data["manifest"], config_path=config_path, sample_triplets=sample_triplets,
+            sample_direct_pairs=sample_direct_pairs, sample_seed=sample_seed, no_stratify=no_stratify,
+        )
+    prepared = prepare_triplet_evaluation(data, evaluation_config=ecfg)
     unique_inputs = prepared["unique_inputs"]
     inputs_meta = prepared["inputs_meta"]
+    evaluation_sampling = prepared["evaluation_sampling"]
+    log(f"[sampling] config={json.dumps(evaluation_sampling['config'], ensure_ascii=False)} "
+        f"triplets={evaluation_sampling['triplets']['selected']}/{evaluation_sampling['triplets']['total']} "
+        f"direct_docs={evaluation_sampling['direct_pairs']['selected']}/{evaluation_sampling['direct_pairs']['total']}")
     log(f"[load] dataset={dataset_dir.name} triplets={len(prepared['triplet_entries'])} direct_docs={len(prepared['direct_entries'])} "
         f"judge_occurrences={inputs_meta['total_occurrences']} unique_inputs={len(unique_inputs)} "
         f"duplicates_collapsed={inputs_meta['duplicates_collapsed']}")
@@ -693,6 +1002,8 @@ def evaluate_triplet_dataset(
             "source_lang": t.get("source_lang"), "target_lang": t.get("target_lang"),
             "source_role": t.get("source_role"), "positive_tier": t.get("positive_tier"),
             "negative_op": t.get("negative_op"), "negative_record_id": t.get("negative_record_id"),
+            "negative_complexity": _triplet_negative_complexity(t),
+            "negative_ops": list(t.get("negative_ops") or ([t["negative_op"]] if t.get("negative_op") else [])),
             "direction": entry["direction"],
             "source_record_id": t.get("source_record_id"), "positive_record_id": t.get("positive_record_id"),
             "source_doc_id": t.get("source_doc_id"), "target_doc_id": t.get("target_doc_id"),
@@ -714,6 +1025,7 @@ def evaluate_triplet_dataset(
             "gold_scores": gscores or None, "gold_penalty_total": float(gscores["penalty_total"]) if "penalty_total" in gscores else None,
             "gold_error_count": int(gscores["error_count"]) if "error_count" in gscores else (len(gerrs) if gerrs else None),
             "gold_max_severity": gmax, "gold_errors": gerrs, "label_status": "gold_by_construction",
+            "evaluation_sampling": _result_sampling_block(evaluation_sampling["triplets"], ecfg),
         })
 
     # ---- assemble direct human-vs-better results ----------------------------------------------
@@ -747,6 +1059,7 @@ def evaluate_triplet_dataset(
             "human_judge_score": hs, "better_judge_score": bs,
             "human_judge_errors": h["judge_errors"], "better_judge_errors": b["judge_errors"],
             "human_provenance": h["provenance"], "better_provenance": b["provenance"],
+            "evaluation_sampling": _result_sampling_block(evaluation_sampling["direct_pairs"], ecfg),
         })
 
     # ---- usage / failures / ledger ------------------------------------------------------------
@@ -819,6 +1132,7 @@ def evaluate_triplet_dataset(
     by_pair = group_triplet_table(trip_rows, ["source_lang", "target_lang"])
     by_anchor = group_triplet_table(trip_rows, ["anchor_id"])
     by_tier_dir = group_triplet_table(trip_rows, ["positive_tier", "direction"])
+    by_neg_complexity = group_triplet_table(trip_rows, ["negative_complexity"])
     role_cmp = source_role_comparison(trip_rows)
 
     langs_order = list(dict.fromkeys(str(r["lang"]) for r in direct_rows))
@@ -866,6 +1180,7 @@ def evaluate_triplet_dataset(
             "score_source": "derived from judge errors by evaluate.score_judge_errors/scoring.score_errors; model scores are never trusted",
         },
         "inputs": inputs_meta,
+        "evaluation_sampling": evaluation_sampling,
         "usage": usage_summary, "cumulative_usage": cumulative, "budget": budget, "failures": failures,
         "triplets": {
             "rows": len(trip_rows), "judged": len(judged_rows), "failed": len(trip_rows) - len(judged_rows),
@@ -874,6 +1189,7 @@ def evaluate_triplet_dataset(
             "by_source_role": by_role,
             "by_positive_tier": by_tier,
             "by_negative_op": by_op,
+            "by_negative_complexity": by_neg_complexity,
             "by_source_lang": by_src,
             "by_target_lang": by_tgt,
             "by_direction": by_dir,
@@ -900,7 +1216,8 @@ def evaluate_triplet_dataset(
             "The judge model (gpt-6-luna) is the same model family that generated the BETTER translations: self-preference and self-consistency bias are possible.",
             "Whole-document judging on very long articles (up to ~184k chars per prompt): localized errors in long texts can be under-detected; no segment alignment or sentence-level FSP loop.",
             "Human translations are current Wikipedia article revisions (plain-text extracts), not CX raw-MT pairs, and are assumed clean seeds ('clean_seed_assumed'); the MQM judge nevertheless finds real errors in them.",
-            "No human audit of judge errors or of BETTER rows; construction-gold negatives are single deterministic perturbations, not independent human MQM labels.",
+            "No human audit of judge errors or of BETTER rows; construction-gold negatives are deterministic single- or random multi-error perturbations, not independent human MQM labels.",
+            "Evaluation may use a seeded stratified subset (evaluation.sample_triplets / sample_direct_pairs) instead of all triplets/direct docs; metrics cover only sampled rows and are not a full-dataset census (total/selected/excluded counts and selected ids are recorded in evaluation_sampling).",
             "CJK length normalisation counts CJK characters individually via perturb.word_count; penalties are raw additive weighted counts, so length affects per-1k metrics more than raw penalty totals.",
             "5 accepted BETTER docs claimed 0 edits (identical text to the human translation): their direct human-vs-BETTER judge inputs collapse to one deduplicated call and are ties by construction.",
             "Triplet rows are treated as independent samples in aggregate metrics even when they share sources/targets; the paired source_role comparison controls for anchor, language pair, positive tier and negative record.",
@@ -925,6 +1242,7 @@ def evaluate_triplet_dataset(
             "judge_prompt_version": JUDGE_PROMPT_VERSION, "judge_system_prompt_sha256": system_prompt_sha256,
             "backend": backend_name, "model": model_label, "reasoning_effort": reasoning_effort,
             "usage": usage_summary, "cumulative_usage": cumulative, "budget": budget,
+            "evaluation_sampling": evaluation_sampling,
             "inputs": inputs_meta, "failures": failures,
         }
         (out_dir / "usage.json").write_text(json.dumps(usage_doc, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -982,10 +1300,69 @@ def build_judged_pairs(dataset_dir: Path, evaluation_dir: Path) -> tuple[list[di
     if len(trip_by_id) != len(trip_results):
         raise ValueError("duplicate triplet_id in evaluation results")
     dataset_trip_ids = {str(t["triplet_id"]) for t in triplets}
-    if set(trip_by_id) != dataset_trip_ids:
+    expected_direct_ids = {
+        f"{d.get('anchor_id')}:{d.get('lang')}" for d in docs.values()
+        if d.get("lang") != "en"
+        and f"{d.get('anchor_id')}:{d.get('lang')}:human" in cand_by_id
+        and f"{d.get('anchor_id')}:{d.get('lang')}:better" in cand_by_id
+        and f"{d.get('anchor_id')}:en" in docs
+    }
+    top_sampling = eval_summary.get("evaluation_sampling")
+    inputs_sampling = (eval_summary.get("inputs") or {}).get("evaluation_sampling")
+    if isinstance(top_sampling, dict) and isinstance(inputs_sampling, dict) and top_sampling != inputs_sampling:
+        raise ValueError(
+            "evaluation_sampling metadata mismatch between summary.json top-level and inputs; evaluation summary is inconsistent/stale"
+        )
+    sampling_meta = top_sampling or inputs_sampling
+    trip_selected: set[str] | None = None
+    direct_selected: set[str] | None = None
+    if isinstance(sampling_meta, dict):
+        tm = sampling_meta.get("triplets") or {}
+        if isinstance(tm.get("selected_ids"), list):
+            trip_selected = {str(x) for x in tm["selected_ids"]}
+        dm = sampling_meta.get("direct_pairs") or {}
+        if isinstance(dm.get("selected_ids"), list):
+            direct_selected = {str(x) for x in dm["selected_ids"]}
+    unknown_trip_results = sorted(set(trip_by_id) - dataset_trip_ids)
+    if unknown_trip_results:
+        raise ValueError(
+            f"evaluation results contain unknown triplet_id rows not in dataset (stale results?): {unknown_trip_results[:3]}"
+        )
+    if trip_selected is not None:
+        if set(trip_by_id) != trip_selected:
+            missing = sorted(trip_selected - set(trip_by_id))[:3]
+            extra = sorted(set(trip_by_id) - trip_selected)[:3]
+            raise ValueError(
+                f"evaluation triplet results do not match evaluation_sampling selected triplet ids "
+                f"(missing={missing}, extra={extra}); evaluation appears stale/incomplete"
+            )
+    elif set(trip_by_id) != dataset_trip_ids:
         missing = sorted(dataset_trip_ids - set(trip_by_id))[:3]
         extra = sorted(set(trip_by_id) - dataset_trip_ids)[:3]
         raise ValueError(f"evaluation results do not match dataset triplets (missing={missing}, extra={extra})")
+    result_direct_ids: set[str] = set()
+    for r in direct_results:
+        did_pair = f"{r.get('anchor_id')}:{r.get('lang')}"
+        if did_pair in result_direct_ids:
+            raise ValueError(f"duplicate direct result for {did_pair}")
+        result_direct_ids.add(did_pair)
+    unknown_direct_results = sorted(result_direct_ids - expected_direct_ids)
+    if unknown_direct_results:
+        raise ValueError(
+            f"evaluation results contain unknown direct docs not in dataset (stale results?): {unknown_direct_results[:3]}"
+        )
+    if direct_selected is not None:
+        if result_direct_ids != direct_selected:
+            missing = sorted(direct_selected - result_direct_ids)[:3]
+            extra = sorted(result_direct_ids - direct_selected)[:3]
+            raise ValueError(
+                f"evaluation direct results do not match evaluation_sampling selected direct docs "
+                f"(missing={missing}, extra={extra}); evaluation appears stale/incomplete"
+            )
+    elif result_direct_ids != expected_direct_ids:
+        missing = sorted(expected_direct_ids - result_direct_ids)[:3]
+        extra = sorted(result_direct_ids - expected_direct_ids)[:3]
+        raise ValueError(f"evaluation direct results do not match dataset direct docs (missing={missing}, extra={extra})")
 
     pairs: dict[str, dict[str, Any]] = {}
 
@@ -1058,6 +1435,8 @@ def build_judged_pairs(dataset_dir: Path, evaluation_dir: Path) -> tuple[list[di
 
     for t in triplets:
         tid = str(t["triplet_id"])
+        if tid not in trip_by_id:
+            continue  # sampled-out triplet (not part of the evaluated subset)
         r = trip_by_id[tid]
         s, g = str(t["source_lang"]), str(t["target_lang"])
         src = str(t["source_text"])
@@ -1122,17 +1501,35 @@ def build_judged_pairs(dataset_dir: Path, evaluation_dir: Path) -> tuple[list[di
             "usages": usages,
         })
 
-    total_occurrences = 2 * len(triplets) + 2 * len(direct_results)
+    evaluated_triplets = len(trip_by_id)
+    total_occurrences = 2 * evaluated_triplets + 2 * len(direct_results)
     counted = sum(len(r["usages"]) for r in rows)
     if counted != total_occurrences:
         raise ValueError(f"usage accounting mismatch: {counted} != {total_occurrences}")
+    partial = evaluated_triplets < len(triplets) or len(direct_results) < len(expected_direct_ids)
+    sampling_summary = None
+    if isinstance(sampling_meta, dict):
+        sampling_summary = {
+            "config": sampling_meta.get("config"),
+            "triplets_total": sampling_meta.get("total_triplets_available"),
+            "triplets_selected": sampling_meta.get("selected_triplets"),
+            "triplets_excluded": sampling_meta.get("excluded_triplets"),
+            "direct_docs_total": sampling_meta.get("total_direct_docs_available"),
+            "direct_docs_selected": sampling_meta.get("selected_direct_docs"),
+            "direct_docs_excluded": sampling_meta.get("excluded_direct_docs"),
+            "subset": bool(sampling_meta.get("subset")),
+        }
     stats = {
         "dataset": dataset_dir.name, "dataset_dir": str(dataset_dir), "evaluation_dir": str(evaluation_dir),
         "judge_prompt_version": prompt_version,
         "judge_system_prompt_sha256": eval_summary.get("judge_system_prompt_sha256"),
-        "triplets": len(triplets), "direct_docs": len(direct_results),
+        "triplets": evaluated_triplets, "direct_docs": len(direct_results),
+        "dataset_triplets_total": len(triplets), "dataset_direct_docs_total": len(expected_direct_ids),
+        "excluded_dataset_triplets": len(triplets) - evaluated_triplets,
+        "excluded_dataset_direct_docs": len(expected_direct_ids) - len(direct_results),
+        "partial": partial,
         "total_occurrences": total_occurrences,
-        "triplet_positive_occurrences": len(triplets), "triplet_negative_occurrences": len(triplets),
+        "triplet_positive_occurrences": evaluated_triplets, "triplet_negative_occurrences": evaluated_triplets,
         "direct_human_occurrences": len(direct_results), "direct_better_occurrences": len(direct_results),
         "unique_judged_pairs": len(rows),
         "duplicates_collapsed": total_occurrences - len(rows),
@@ -1140,6 +1537,7 @@ def build_judged_pairs(dataset_dir: Path, evaluation_dir: Path) -> tuple[list[di
         "direct_usages": sum(1 for r in rows for u in r["usages"] if "direct_anchor_id" in u),
         "multi_usage_pairs": sum(1 for r in rows if len(r["usages"]) > 1),
         "max_usages_per_pair": max((len(r["usages"]) for r in rows), default=0),
+        "evaluation_sampling": sampling_summary,
     }
     meta = eval_summary.get("inputs") or {}
     for stat_key, meta_key in (("unique_judged_pairs", "unique_judge_inputs"),
@@ -1259,6 +1657,27 @@ def triplet_summary_to_markdown(summary: dict[str, Any]) -> str:
     lines.append("- Scoring: `score_judge_errors`/`score_errors` weights critical 25 / major 5 / minor 1 / minor fluency-punctuation 0.1; "
                  "words = CJK-aware `word_count`.")
     lines.append("")
+    es = summary.get("evaluation_sampling") or {}
+    if es:
+        escfg = es.get("config") or {}
+        et, ed = es.get("triplets") or {}, es.get("direct_pairs") or {}
+        lines.append("## Evaluation sampling (seeded stratified subset)")
+        lines.append("")
+        lines.append(f"- Config: `sample_triplets={escfg.get('sample_triplets')}` · `sample_direct_pairs={escfg.get('sample_direct_pairs')}` · "
+                     f"`sample_seed={escfg.get('sample_seed')}` · `stratify_by={escfg.get('stratify_by')}` "
+                     "(null/<=0 = all; empty `stratify_by` = seeded uniform shuffle)")
+        lines.append(f"- Subset evaluated: **{str(bool(es.get('subset'))).lower()}** · totals/excluded: triplets "
+                     f"{et.get('selected')}/{et.get('total')} selected ({et.get('excluded')} excluded), direct docs "
+                     f"{ed.get('selected')}/{ed.get('total')} selected ({ed.get('excluded')} excluded).")
+        lines.append("")
+        lines.append(_md_table(["collection", "total", "selected", "excluded", "strata", "configured_sample"], [
+            ["triplets", et.get("total"), et.get("selected"), et.get("excluded"), et.get("stratum_count"), et.get("configured_sample")],
+            ["direct human-vs-BETTER docs", ed.get("total"), ed.get("selected"), ed.get("excluded"), ed.get("stratum_count"), ed.get("configured_sample")],
+        ]))
+        lines.append("")
+        lines.append(f"- Selection: {et.get('algorithm', '')}. Full strata counts and selected ids are in `summary.json` → "
+                     "`evaluation_sampling` and in `usage.json`; each result row embeds its collection's total/selected/excluded counts.")
+        lines.append("")
     lines.append("## Inputs, dedupe, usage and cost")
     lines.append("")
     lines.append(_md_table(["metric", "value"], [
@@ -1343,6 +1762,10 @@ def triplet_summary_to_markdown(summary: dict[str, Any]) -> str:
     lines.append("")
     lines.append(_triplet_table(tr["by_negative_op"], ["negative_op"], ["negative_op"]))
     lines.append("")
+    lines.append("### By negative complexity (single vs random multi)")
+    lines.append("")
+    lines.append(_triplet_table(tr.get("by_negative_complexity") or [], ["negative_complexity"], ["negative_complexity"]))
+    lines.append("")
     lines.append("### By source language")
     lines.append("")
     lines.append(_triplet_table(tr["by_source_lang"], ["source_lang"], ["source_lang"]))
@@ -1393,6 +1816,10 @@ def triplet_summary_to_markdown(summary: dict[str, Any]) -> str:
     lines.append("### By negative op")
     lines.append("")
     lines.append(_gold_table(g["by_negative_op"], ["negative_op"], ["negative_op"]))
+    lines.append("")
+    lines.append("### By negative complexity")
+    lines.append("")
+    lines.append(_gold_table(g.get("by_negative_complexity") or [], ["negative_complexity"], ["negative_complexity"]))
     lines.append("")
     lines.append("### By target language")
     lines.append("")

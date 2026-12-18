@@ -12,12 +12,18 @@ import pytest
 
 from synth_mqm import evaluate
 from synth_mqm.evaluate_triplets import (
+    DEFAULT_EVALUATION_CONFIG,
+    _direct_stratum_value,
+    _triplet_stratum_value,
     build_blind_judge_input,
     build_judged_pairs,
     evaluate_triplet_dataset,
     is_triplet_dataset,
     load_triplet_dataset,
+    normalize_evaluation_config,
     prepare_triplet_evaluation,
+    resolve_evaluation_config,
+    select_stratified,
     source_role_comparison,
     summarize_direct_rows,
     summarize_triplet_rows,
@@ -753,3 +759,401 @@ def test_evaluate_triplets_cli_replay_end_to_end(tmp_path, capsys):
     summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
     assert summary["dataset"] == "tiny-triplets" and summary["usage"]["cost_usd"] == 0.0
     assert summary["usage"]["cost_complete"] is True
+
+
+# ------------------------------------------------------------------------------------------------
+# Evaluation subset sampling (config resolution, stratified selection, sampled replay, partial pairs)
+# ------------------------------------------------------------------------------------------------
+
+
+def test_resolve_evaluation_config_precedence_and_validation(tmp_path):
+    # defaults (evaluate all)
+    d = resolve_evaluation_config(None)
+    assert d == {**DEFAULT_EVALUATION_CONFIG, "stratify_by": list(DEFAULT_EVALUATION_CONFIG["stratify_by"])}
+    assert d["sample_triplets"] is None and d["sample_direct_pairs"] is None and d["sample_seed"] == 13
+
+    # manifest config.evaluation supplies defaults
+    manifest = {"config": {"evaluation": {
+        "sample_triplets": 5, "sample_direct_pairs": 3, "sample_seed": 7,
+        "stratify_by": ["source_role", "negative_complexity"],
+    }}}
+    cfg_m = resolve_evaluation_config(manifest)
+    assert cfg_m == {"sample_triplets": 5, "sample_direct_pairs": 3, "sample_seed": 7,
+                     "stratify_by": ["source_role", "negative_complexity"]}
+
+    # config file evaluation block overrides manifest; partial file block keeps manifest values for missing keys
+    cfg_file = tmp_path / "cfg.json"
+    cfg_file.write_text(json.dumps({"name": "x", "evaluation": {
+        "sample_triplets": 2, "sample_seed": 9, "stratify_by": [],
+    }}), encoding="utf-8")
+    cfg_f = resolve_evaluation_config(manifest, config_path=cfg_file)
+    assert cfg_f["sample_triplets"] == 2 and cfg_f["sample_direct_pairs"] == 3
+    assert cfg_f["sample_seed"] == 9 and cfg_f["stratify_by"] == []
+    no_eval_file = tmp_path / "no_eval.json"
+    no_eval_file.write_text(json.dumps({"name": "x", "evaluation": None}), encoding="utf-8")
+    assert resolve_evaluation_config(manifest, config_path=no_eval_file)["sample_triplets"] == 5
+
+    # CLI overrides config file (0 / negative sample sizes mean all; --no-stratify disables strata)
+    cfg_o = resolve_evaluation_config(
+        manifest, config_path=cfg_file, sample_triplets=0, sample_direct_pairs=-1, sample_seed=11, no_stratify=True,
+    )
+    assert cfg_o == {"sample_triplets": None, "sample_direct_pairs": None, "sample_seed": 11, "stratify_by": []}
+    assert resolve_evaluation_config(manifest, sample_triplets=4)["sample_triplets"] == 4
+
+    # normalize + error cases
+    assert normalize_evaluation_config({"sample_triplets": -5, "sample_direct_pairs": 0})["sample_triplets"] is None
+    assert normalize_evaluation_config({"sample_triplets": 3})["sample_triplets"] == 3
+    with pytest.raises(ValueError, match="config file not found"):
+        resolve_evaluation_config(None, config_path=tmp_path / "missing.json")
+    for raw, pat in (
+        ({"evaluation": []}, "evaluation config must be a JSON object"),
+        ({"evaluation": {"bogus": 1}}, "unknown evaluation config key"),
+        ({"evaluation": {"sample_triplets": "3"}}, "sample_triplets must be null or an integer"),
+        ({"evaluation": {"sample_triplets": True}}, "sample_triplets must be null or an integer"),
+        ({"evaluation": {"sample_direct_pairs": 1.5}}, "sample_direct_pairs must be null or an integer"),
+        ({"evaluation": {"sample_seed": "x"}}, "sample_seed must be an integer"),
+        ({"evaluation": {"stratify_by": "source_role"}}, "stratify_by must be a list"),
+        ({"evaluation": {"stratify_by": ["source_role", "source_role"]}}, "stratify_by contains duplicates"),
+        ({"evaluation": {"stratify_by": ["nope"]}}, "stratify_by unknown key"),
+    ):
+        bad = tmp_path / f"bad-{len(list(tmp_path.glob('bad-*.json')))}.json"
+        bad.write_text(json.dumps(raw), encoding="utf-8")
+        with pytest.raises(ValueError, match=pat):
+            resolve_evaluation_config(None, config_path=bad)
+    with pytest.raises(ValueError, match="unknown evaluation config key"):
+        resolve_evaluation_config({"config": {"evaluation": {"nope": 1}}})
+    with pytest.raises(ValueError, match="sample_triplets must be null or an integer"):
+        resolve_evaluation_config(None, sample_triplets="x")  # type: ignore[arg-type]
+
+
+def test_select_stratified_determinism_coverage_and_no_strata():
+    items = []
+    for role in ("human", "better", "anchor"):
+        for cx in ("single", "multi"):
+            for i in range(20):
+                items.append({"id": f"{role}:{cx}:{i:02d}", "source_role": role, "negative_complexity": cx})
+    def getter(it, k):
+        return _triplet_stratum_value(it, k)
+
+    def id_fn(it):
+        return it["id"]
+    idx1, meta1 = select_stratified(items, sample_n=18, seed=13, strata_keys=["source_role", "negative_complexity"],
+                                    getter=getter, id_fn=id_fn, collection="triplets")
+    idx2, meta2 = select_stratified(items, sample_n=18, seed=13, strata_keys=["source_role", "negative_complexity"],
+                                    getter=getter, id_fn=id_fn, collection="triplets")
+    assert idx1 == idx2 and meta1 == meta2
+    assert idx1 == sorted(idx1) and len(idx1) == 18 and len(set(idx1)) == 18
+    assert meta1["total"] == 120 and meta1["selected"] == 18 and meta1["excluded"] == 102
+    assert meta1["subset"] is True and meta1["all_selected"] is False and meta1["seed"] == 13
+    assert meta1["stratum_count"] == 6 and meta1["stratify_by"] == ["source_role", "negative_complexity"]
+    assert sum(v["total"] for v in meta1["strata"].values()) == 120
+    assert sum(v["selected"] for v in meta1["strata"].values()) == 18
+    sel_counts = [v["selected"] for v in meta1["strata"].values()]
+    assert max(sel_counts) - min(sel_counts) <= 1  # round-robin across strata
+    assert meta1["selected_ids"] == [items[i]["id"] for i in idx1]
+    # different seed -> different subset (deterministic per seed)
+    idx3, meta3 = select_stratified(items, sample_n=18, seed=14, strata_keys=["source_role", "negative_complexity"],
+                                    getter=getter, id_fn=id_fn, collection="triplets")
+    assert meta3["seed"] == 14 and set(meta3["selected_ids"]) != set(meta1["selected_ids"])
+    # selection depends on ids, not on input order: reversing input picks the same ids
+    rev = list(reversed(items))
+    idx_rev, meta_rev = select_stratified(rev, sample_n=18, seed=13, strata_keys=["source_role", "negative_complexity"],
+                                          getter=getter, id_fn=id_fn, collection="triplets")
+    assert set(meta_rev["selected_ids"]) == set(meta1["selected_ids"])
+    assert [rev[i]["id"] for i in idx_rev] == meta_rev["selected_ids"]
+    # empty stratify_by -> single "all" stratum, seeded shuffle
+    idx_ns, meta_ns = select_stratified(items, sample_n=10, seed=13, strata_keys=[],
+                                        getter=getter, id_fn=id_fn, collection="triplets")
+    assert meta_ns["stratify_by"] == [] and meta_ns["stratum_count"] == 1 and list(meta_ns["strata"]) == ["all"]
+    assert meta_ns["strata"]["all"] == {"total": 120, "selected": 10}
+    assert len(idx_ns) == 10
+    # None / larger than total -> all selected
+    idx_all, meta_all = select_stratified(items, sample_n=None, seed=13, strata_keys=["source_role"],
+                                          getter=getter, id_fn=id_fn, collection="triplets")
+    assert idx_all == list(range(120)) and meta_all["selected"] == 120 and meta_all["excluded"] == 0
+    assert meta_all["subset"] is False and meta_all["all_selected"] is True
+    assert len(meta_all["selected_ids"]) == 120
+    idx_big, meta_big = select_stratified(items, sample_n=999, seed=13, strata_keys=[],
+                                          getter=getter, id_fn=id_fn, collection="triplets")
+    assert idx_big == list(range(120)) and meta_big["excluded"] == 0
+    assert meta_big["configured_sample"] == 999 and meta_big["requested_more_than_total"] is True
+    # direct doc strata key mapping: target_lang -> lang, anchor_id -> anchor_id
+    spec = {"anchor_id": "en:a1", "lang": "fr"}
+    assert _direct_stratum_value(spec, "target_lang") == "fr"
+    assert _direct_stratum_value(spec, "anchor_id") == "en:a1"
+    assert _direct_stratum_value(spec, "source_lang") == "en" and _direct_stratum_value(spec, "direction") == "en->non_en"
+    assert _direct_stratum_value(spec, "negative_complexity") == "n/a"
+
+
+def _sampled_replay_eval(d: Path, out: Path, backend: ReplayBackend, **kwargs) -> dict:
+    params = dict(model="replay-test", reasoning_effort="low", concurrency=2, out_dir=out)
+    params.update(kwargs)
+    return evaluate_triplet_dataset(d, backend, **params)
+
+
+def test_sampled_triplet_eval_replay_metadata_and_partial_judged_pairs(tmp_path, capsys):
+    d = _make_tiny_dataset(tmp_path)
+    out = tmp_path / "eval_sampled"
+    backend = _replay_backend(tmp_path)
+    summary = _sampled_replay_eval(d, out, backend, sample_triplets=4, sample_direct_pairs=2, sample_seed=13)
+
+    es = summary["evaluation_sampling"]
+    assert es["config"] == {"sample_triplets": 4, "sample_direct_pairs": 2, "sample_seed": 13,
+                            "stratify_by": ["source_role", "positive_tier", "negative_complexity", "target_lang"]}
+    et, ed = es["triplets"], es["direct_pairs"]
+    assert et["total"] == 8 and et["selected"] == 4 and et["excluded"] == 4 and et["subset"] is True
+    assert ed["total"] == 4 and ed["selected"] == 2 and ed["excluded"] == 2 and ed["subset"] is True
+    assert es["subset"] is True and es["total_triplets_available"] == 8 and es["excluded_triplets"] == 4
+    assert es["total_direct_docs_available"] == 4 and es["excluded_direct_docs"] == 2
+    assert len(et["selected_ids"]) == 4 and len(set(et["selected_ids"])) == 4
+    assert len(ed["selected_ids"]) == 2 and len(set(ed["selected_ids"])) == 2
+    assert all("=" in label and "negative_complexity=" in label for label in et["strata"])
+    # total/excluded reflected in inputs metadata
+    inp = summary["inputs"]
+    assert inp["triplets"] == 4 and inp["direct_docs"] == 2
+    assert inp["total_occurrences"] == 2 * 4 + 2 * 2 == 12
+    assert inp["unique_judge_inputs"] <= 12
+    assert inp["excluded_triplets"] == 4 and inp["excluded_direct_docs"] == 2
+    assert inp["total_triplets_available"] == 8 and inp["total_direct_docs_available"] == 4
+    assert inp["evaluation_sampling"] == es
+    # only sampled inputs were judged (far fewer than the full 18 unique judge inputs)
+    assert summary["failures"] == []
+    assert summary["usage"]["requests"] == inp["unique_judge_inputs"] < 18
+    assert summary["usage"]["accepted"] == inp["unique_judge_inputs"]
+    assert summary["triplets"]["rows"] == 4 and summary["triplets"]["judged"] == 4
+    assert summary["triplets"]["by_negative_complexity"] and summary["triplets"]["by_negative_complexity"][0]["negative_complexity"] == "single"
+    assert summary["human_vs_better"]["rows"] == 2 and summary["human_vs_better"]["judged"] == 2
+    # result rows only cover sampled ids and embed sampling total/selected/excluded metadata
+    trip_results = [json.loads(line) for line in (out / "results" / "triplets.jsonl").open(encoding="utf-8")]
+    direct_results = [json.loads(line) for line in (out / "results" / "direct_human_vs_better.jsonl").open(encoding="utf-8")]
+    assert {r["triplet_id"] for r in trip_results} == set(et["selected_ids"])
+    assert {f"{r['anchor_id']}:{r['lang']}" for r in direct_results} == set(ed["selected_ids"])
+    for r in trip_results:
+        assert r["evaluation_sampling"]["collection"] == "triplets"
+        assert (r["evaluation_sampling"]["total"], r["evaluation_sampling"]["selected"], r["evaluation_sampling"]["excluded"]) == (8, 4, 4)
+        assert r["evaluation_sampling"]["subset"] is True
+    for r in direct_results:
+        assert r["evaluation_sampling"]["collection"] == "direct_pairs"
+        assert (r["evaluation_sampling"]["total"], r["evaluation_sampling"]["selected"], r["evaluation_sampling"]["excluded"]) == (4, 2, 2)
+    # summary/usage/tables all record sampling metadata + total/excluded counts
+    summary_disk = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    usage_disk = json.loads((out / "usage.json").read_text(encoding="utf-8"))
+    assert summary_disk["evaluation_sampling"] == es and usage_disk["evaluation_sampling"] == es
+    assert usage_disk["inputs"]["evaluation_sampling"] == es
+    md = (out / "summary_tables.md").read_text(encoding="utf-8")
+    assert "## Evaluation sampling (seeded stratified subset)" in md
+    assert "4/8 selected (4 excluded)" in md and "2/4 selected (2 excluded)" in md
+    assert "### By negative complexity" in md
+    assert triplet_summary_to_markdown(summary_disk) == md
+
+    # deterministic selection across identical reruns
+    out_b = tmp_path / "eval_sampled_b"
+    summary_b = _sampled_replay_eval(d, out_b, _replay_backend(tmp_path), sample_triplets=4,
+                                     sample_direct_pairs=2, sample_seed=13)
+    assert summary_b["evaluation_sampling"]["triplets"]["selected_ids"] == et["selected_ids"]
+    assert summary_b["evaluation_sampling"]["direct_pairs"]["selected_ids"] == ed["selected_ids"]
+
+    # partial judged pairs export: only sampled occurrences, stats include totals/excluded/partial
+    rows, stats = build_judged_pairs(d, out)
+    assert stats["partial"] is True
+    assert stats["dataset_triplets_total"] == 8 and stats["triplets"] == 4 and stats["excluded_dataset_triplets"] == 4
+    assert stats["dataset_direct_docs_total"] == 4 and stats["direct_docs"] == 2 and stats["excluded_dataset_direct_docs"] == 2
+    assert stats["total_occurrences"] == 12
+    assert stats["unique_judged_pairs"] == summary["inputs"]["unique_judge_inputs"]
+    assert stats["duplicates_collapsed"] == 12 - stats["unique_judged_pairs"]
+    assert stats["evaluation_sampling"]["subset"] is True
+    assert stats["evaluation_sampling"]["triplets_total"] == 8 and stats["evaluation_sampling"]["direct_docs_total"] == 4
+    used_trip_ids = {u["triplet_id"] for r in rows for u in r["usages"] if "triplet_id" in u}
+    used_direct = {f"{u['direct_anchor_id']}:{u['target_lang']}" for r in rows for u in r["usages"] if "direct_anchor_id" in u}
+    assert used_trip_ids == set(et["selected_ids"]) and used_direct == set(ed["selected_ids"])
+    assert sum(len(r["usages"]) for r in rows) == 12
+    trip_keys = {k for r in trip_results for k in (r["positive_judge_key"], r["negative_judge_key"])}
+    direct_keys = {k for r in direct_results for k in (r["human_judge_key"], r["better_judge_key"])}
+    assert {r["judge_key"] for r in rows} == trip_keys | direct_keys
+    # CLI succeeds on partial results and reports partial counts
+    sys.path.insert(0, str(REPO / "scripts"))
+    import export_judged_pairs as ejp
+    cli_out = tmp_path / "partial_cli.jsonl"
+    rc = ejp.main(["--dataset", str(d), "--evaluation", str(out), "--out", str(cli_out)])
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert f"{stats['unique_judged_pairs']} unique judged pairs from 12 occurrences" in stdout
+    assert "partial sampled evaluation: 4/8 triplets, 2/4 direct docs" in stdout
+    assert cli_out.exists()
+
+
+def test_sampled_eval_cli_config_overrides_and_no_stratify(tmp_path, capsys):
+    d = _make_tiny_dataset(tmp_path)
+    fixture = _write_replay(tmp_path)
+    cfg_path = tmp_path / "eval-config.json"
+    cfg_path.write_text(json.dumps({
+        "name": "cfg", "evaluation": {
+            "sample_triplets": 3, "sample_direct_pairs": 2, "sample_seed": 13,
+            "stratify_by": ["source_role", "target_lang"],
+        },
+    }), encoding="utf-8")
+    sys.path.insert(0, str(REPO / "scripts"))
+    import evaluate_triplets as cli_mod
+
+    out = tmp_path / "cli_sampled"
+    rc = cli_mod.main([
+        "--dataset", str(d), "--config", str(cfg_path), "--backend", "replay", "--replay-file", str(fixture),
+        "--model", "replay-test", "--concurrency", "2", "--out-dir", str(out), "--data-dir", str(tmp_path / "data"),
+    ])
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "[sampling]" in stdout
+    s = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    es = s["evaluation_sampling"]
+    assert es["config"]["sample_triplets"] == 3 and es["config"]["sample_direct_pairs"] == 2
+    assert es["config"]["stratify_by"] == ["source_role", "target_lang"]
+    assert es["triplets"]["total"] == 8 and es["triplets"]["selected"] == 3 and es["triplets"]["excluded"] == 5
+    assert es["direct_pairs"]["total"] == 4 and es["direct_pairs"]["selected"] == 2
+    assert s["inputs"]["total_occurrences"] == 2 * 3 + 2 * 2 == 10
+    # target_lang strata for direct docs: 2 selected across fr/de -> one per language
+    assert {x.rsplit(":", 1)[-1] for x in es["direct_pairs"]["selected_ids"]} == {"fr", "de"}
+
+    # CLI overrides: --sample-triplets 0 => all (None); seed/stratify overridden; no-stratify -> []
+    out2 = tmp_path / "cli_overrides"
+    rc2 = cli_mod.main([
+        "--dataset", str(d), "--config", str(cfg_path), "--backend", "replay", "--replay-file", str(fixture),
+        "--model", "replay-test", "--concurrency", "2", "--out-dir", str(out2), "--data-dir", str(tmp_path / "data"),
+        "--sample-triplets", "0", "--sample-direct-pairs", "1", "--sample-seed", "14", "--no-stratify",
+    ])
+    assert rc2 == 0
+    stdout2 = capsys.readouterr().out
+    assert "triplets=8/8 direct_docs=1/4" in stdout2
+    es2 = json.loads((out2 / "summary.json").read_text(encoding="utf-8"))["evaluation_sampling"]
+    assert es2["config"] == {"sample_triplets": None, "sample_direct_pairs": 1, "sample_seed": 14, "stratify_by": []}
+    assert es2["triplets"]["total"] == 8 and es2["triplets"]["selected"] == 8 and es2["triplets"]["excluded"] == 0
+    assert es2["triplets"]["subset"] is False and es2["direct_pairs"]["subset"] is True
+    assert es2["direct_pairs"]["total"] == 4 and es2["direct_pairs"]["selected"] == 1
+    # one stratum ("all") with no stratification
+    assert es2["direct_pairs"]["stratum_count"] == 1 and list(es2["direct_pairs"]["strata"]) == ["all"]
+    assert es2["triplets"]["stratum_count"] == 1 and list(es2["triplets"]["strata"]) == ["all"]
+
+
+def test_sampled_eval_negative_complexity_stratification_and_direct_mapping(tmp_path):
+    d = _make_tiny_dataset(tmp_path)
+    # mark two triplets as multi-error negatives so the negative_complexity stratum is non-trivial
+    trips = [json.loads(line) for line in (d / "triplets.jsonl").open(encoding="utf-8")]
+    for t in trips:
+        if t["triplet_id"] in ("t1", "t1b"):
+            t["negative_complexity"] = "multi"
+            t["negative_ops"] = ["char_typo", "word_drop"]
+    with (d / "triplets.jsonl").open("w", encoding="utf-8") as fh:
+        for t in trips:
+            fh.write(json.dumps(t, ensure_ascii=False) + "\n")
+    data = load_triplet_dataset(d)
+    prep = prepare_triplet_evaluation(data, evaluation_config={
+        "sample_triplets": 2, "sample_direct_pairs": None, "sample_seed": 13,
+        "stratify_by": ["negative_complexity"],
+    })
+    es = prep["evaluation_sampling"]
+    et = es["triplets"]
+    assert et["total"] == 8 and et["selected"] == 2 and et["excluded"] == 6
+    assert et["strata"]["negative_complexity=multi"] == {"total": 2, "selected": 1}
+    assert et["strata"]["negative_complexity=single"] == {"total": 6, "selected": 1}
+    sel_ids = {e["triplet"]["triplet_id"] for e in prep["triplet_entries"]}
+    assert sel_ids == set(et["selected_ids"]) and len(sel_ids) == 2
+    assert sel_ids & {"t1", "t1b"} and sel_ids - {"t1", "t1b"}
+    # direct docs: target_lang -> lang, anchor_id -> anchor_id stratum mapping
+    prep2 = prepare_triplet_evaluation(data, evaluation_config={
+        "sample_triplets": 8, "sample_direct_pairs": 3, "sample_seed": 13,
+        "stratify_by": ["target_lang", "anchor_id"],
+    })
+    ed = prep2["evaluation_sampling"]["direct_pairs"]
+    assert ed["total"] == 4 and ed["selected"] == 3 and ed["excluded"] == 1
+    assert set(ed["strata"]) == {
+        "target_lang=de | anchor_id=en:a1", "target_lang=fr | anchor_id=en:a1",
+        "target_lang=de | anchor_id=en:a2", "target_lang=fr | anchor_id=en:a2",
+    }
+    assert all(v["total"] == 1 for v in ed["strata"].values())
+    assert sorted(v["selected"] for v in ed["strata"].values()) == [0, 1, 1, 1]
+    assert {f"{e['anchor_id']}:{e['lang']}" for e in prep2["direct_entries"]} == set(ed["selected_ids"])
+
+
+def test_judged_pairs_partial_rejects_stale_unknown_and_missing(tmp_path):
+    d = _make_tiny_dataset(tmp_path)
+    out = tmp_path / "eval_sampled"
+    summary = _sampled_replay_eval(d, out, _replay_backend(tmp_path), sample_triplets=4, sample_direct_pairs=2, sample_seed=13)
+    sel_trip = set(summary["evaluation_sampling"]["triplets"]["selected_ids"])
+    assert len(sel_trip) == 4
+
+    def _copy(name: str) -> Path:
+        dst = tmp_path / name
+        shutil.copytree(out, dst)
+        return dst
+
+    def _rewrite_jsonl(path: Path, rows: list[dict]) -> None:
+        with path.open("w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    # (a) unknown triplet result row (stale/foreign triplet id)
+    e = _copy("bad_unknown_trip")
+    trs = [json.loads(line) for line in (e / "results" / "triplets.jsonl").open(encoding="utf-8")]
+    extra = dict(trs[0])
+    extra["triplet_id"] = "unknown_triplet_id"
+    trs.append(extra)
+    _rewrite_jsonl(e / "results" / "triplets.jsonl", trs)
+    with pytest.raises(ValueError, match="unknown triplet_id rows not in dataset"):
+        build_judged_pairs(d, e)
+
+    # (b) sampled summary selected_ids tampered (includes an unselected/unknown triplet)
+    e = _copy("bad_selected_ids")
+    summ = json.loads((e / "summary.json").read_text(encoding="utf-8"))
+    summ["evaluation_sampling"]["triplets"]["selected_ids"].append("unknown_triplet_id")
+    summ["inputs"]["evaluation_sampling"]["triplets"]["selected_ids"].append("unknown_triplet_id")
+    (e / "summary.json").write_text(json.dumps(summ, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="evaluation_sampling selected triplet ids"):
+        build_judged_pairs(d, e)
+    # top-level vs inputs sampling metadata inconsistency is rejected too
+    e_mm = _copy("bad_sampling_meta_mismatch")
+    summ = json.loads((e_mm / "summary.json").read_text(encoding="utf-8"))
+    summ["evaluation_sampling"]["triplets"]["selected_ids"].append("unknown_triplet_id")
+    (e_mm / "summary.json").write_text(json.dumps(summ, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="evaluation_sampling metadata mismatch"):
+        build_judged_pairs(d, e_mm)
+
+    # (c) missing sampled triplet result row
+    e = _copy("bad_missing_trip")
+    trs = [json.loads(line) for line in (e / "results" / "triplets.jsonl").open(encoding="utf-8")]
+    _rewrite_jsonl(e / "results" / "triplets.jsonl", trs[:-1])
+    with pytest.raises(ValueError, match="evaluation_sampling selected triplet ids"):
+        build_judged_pairs(d, e)
+
+    # (d) stale judge key on a sampled result row
+    e = _copy("bad_stale_key")
+    trs = [json.loads(line) for line in (e / "results" / "triplets.jsonl").open(encoding="utf-8")]
+    trs[0]["negative_judge_key"] = "0" * 64
+    _rewrite_jsonl(e / "results" / "triplets.jsonl", trs)
+    with pytest.raises(ValueError, match="does not match dataset texts|was not judged successfully"):
+        build_judged_pairs(d, e)
+
+    # (e) missing sampled direct result row
+    e = _copy("bad_missing_direct")
+    drs = [json.loads(line) for line in (e / "results" / "direct_human_vs_better.jsonl").open(encoding="utf-8")]
+    _rewrite_jsonl(e / "results" / "direct_human_vs_better.jsonl", drs[:-1])
+    with pytest.raises(ValueError, match="evaluation_sampling selected direct docs"):
+        build_judged_pairs(d, e)
+
+    # (f) unknown direct result row (stale/foreign anchor x lang)
+    e = _copy("bad_unknown_direct")
+    drs = [json.loads(line) for line in (e / "results" / "direct_human_vs_better.jsonl").open(encoding="utf-8")]
+    extra = dict(drs[0])
+    extra["anchor_id"] = "en:zzz"
+    extra["lang"] = "es"
+    drs.append(extra)
+    _rewrite_jsonl(e / "results" / "direct_human_vs_better.jsonl", drs)
+    with pytest.raises(ValueError, match="unknown direct docs not in dataset"):
+        build_judged_pairs(d, e)
+
+    # (g) summary selected direct ids tampered
+    e = _copy("bad_direct_selected")
+    summ = json.loads((e / "summary.json").read_text(encoding="utf-8"))
+    summ["evaluation_sampling"]["direct_pairs"]["selected_ids"].append("en:a1:es")
+    summ["inputs"]["evaluation_sampling"]["direct_pairs"]["selected_ids"].append("en:a1:es")
+    (e / "summary.json").write_text(json.dumps(summ, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="evaluation_sampling selected direct docs"):
+        build_judged_pairs(d, e)

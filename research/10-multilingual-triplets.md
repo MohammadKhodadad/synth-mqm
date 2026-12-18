@@ -1,6 +1,6 @@
 # 10 — Multilingual all-to-all triplets (8 languages) + MQM judge evaluation
 
-**Status:** **Phase 1 and Phase 2 complete.** Phase 1: triplet pipeline, offline tests, live 5-document × 8-language dataset, validation, export (§1–§6). Phase 2: blind MQM-judge evaluation of all 140 triplets, paired source-role comparison (human vs BETTER as non-English source), direct human-vs-BETTER quality comparison against the English anchor (35 docs), judge-vs-gold analysis, usage/cost (§7). Headline: the judge flags errors in **100% of positives and negatives**, so binary detection/FPR are saturated; on raw penalty the positive beats its perturbed negative in **75/140 (53.57%)** of triplets (ties 13, positive worse 52; mean margin +3.64); **BETTER is judged better than the human translation on average** (35 docs: mean penalty 27.89 vs 31.80, paired mean delta −3.91, 18 wins / 6 ties / 11 losses; excluding 5 zero-edit ties: 18 wins / 1 tie / 11 losses), but as the **positive tier** BETTER underperforms human (43.75% vs 61.84% triplet win rate) while as the **non-English source role** it gives a small margin edge (mean +4.82 vs +2.44; paired n=10: +5.8 mean margin difference, same 40% win rate). See §7.7 for the explicit answers.
+**Status:** **Phase 1 and Phase 2 complete (random multi-error negatives + configurable sampled MQM evaluation).** Phase 1: triplet pipeline, offline tests, live 5-document x 8-language dataset, validation, export (§1–§6); the current dataset adds **80 random deterministic multi-error negatives** (961 perturbed rows = 881 single + 80 multi; 1036 candidates) and triplets include multi negatives by configured quota (**140 triplets = 70 multi + 70 single**). Phase 2: configurable sampled blind MQM-judge evaluation (§7) ran on a deterministic stratified subset of **60/140 triplets and 20/35 direct human-vs-BETTER docs** (`sample_seed=13`, `stratify_by=source_role,positive_tier,negative_complexity,target_lang`; 160 occurrences -> 135 unique judge inputs, 31 live calls, 0 failures, cost **$0.09535969**). Headline (sampled): the judge flags errors in **100% of positives and negatives**, so binary detection/FPR are saturated; on raw penalty the positive beats its negative in **30/60 (50.0%)** triplets (ties 7, positive worse 23 = 38.33%; mean margin +2.835); **multi-error negatives** (n=31: 48.39% wins, mean margin +3.6484) and **single-error negatives** (n=29: 51.72%, +1.9655) separate similarly. On the 20 sampled direct human-vs-BETTER docs, **BETTER is judged better on average** (mean penalty 30.405 vs 33.6, paired mean delta -3.195, 9 wins / 3 ties / 8 losses; 3 ties are zero-edit identical docs), but as the **positive tier** BETTER underperforms human (35.71% vs 62.5% win rate) while as the **non-English source role** the paired comparison is mixed/small-n (n=8: 62.5% vs 50.0% win rate; mean margin diff -5.8875). Judge-vs-gold: Spearman -0.0052, severity exact 51.67% / within one level 95.0%. See §7.6 for the explicit answers and §7.4 for all generated tables.
 
 Task record: `research/reviews/tasks/multilingual-triplets-8lang.md`. Dataset: `data/datasets/triplets-8lang-5docs-v1/`; export: `data/exports/triplets-8lang-5docs-v1.zip`.
 
@@ -16,15 +16,18 @@ where **every language can be a triplet source or target** (ordered pairs `s→t
 |---|---|
 | candidate `human` | one row per anchor × language. English: the anchor article (`role="anchor"`, `label_status="anchor_reference"`). Non-English: the human Wikipedia translation (`role="human"`, `label_status="clean_seed_assumed"`). **No gold MQM annotation/score:** `annotations.errors = []`, `annotations.scores = null` (assumed-clean reference/positive; residual errors may exist). |
 | candidate `better` | non-English languages **only**: LLM minimal-edit improvement of the human Wikipedia translation, generated **against the English anchor article** (`improve-v2` edit-only contract; `role="better"`, `label_status="agent_claimed_improvement"`, `annotations.errors=[]`, `annotations.scores=null`, edits + validation + provenance). **Never created for `en`** (enforced in code and in the validator; there is no English better row or English better base). Not gold-scored. |
-| candidate `perturbed` | deterministic perturbation of a base row (`base_tier="human"` for all 8 languages, or `base_tier="better"` for non-English languages when a better row exists); `role="perturbed"`, `label_status="gold_by_construction"`, one exact gold MQM error + recomputed `score_errors` (the **only** rows with constructed gold MQM annotations/scores); `record_id="<anchor_id>:<lang>:<base_tier>:neg_<op>"`. |
-| triplet | one `(source, positive, negative)` record: source role is `anchor` if `s=="en"` else one of the configured `source_roles` (`human`, `better`) filtered by availability; positive tier is `human` if `t=="en"` else one of `positive_tiers` (`human`, `better`) filtered by availability; negative is one of `negatives_per_positive` distinct valid negatives of the **same base tier as the positive** (`negative.base_tier == positive_tier`), chosen deterministically with a triplet-context seed. |
-| `triplet_id` | `"<anchor_id>:<s>><t>:<source_role>><positive_tier>:neg_<op>"` — a deterministic function of anchor, `s`, `t`, source role, positive tier and the negative record id (`<anchor>:<t>:<tier>:neg_<op>`). |
+| candidate `perturbed` (single) | deterministic single-error perturbation of a base row (`base_tier="human"` for all 8 languages, or `base_tier="better"` for non-English languages when a better row exists); `role="perturbed"`, `label_status="gold_by_construction"`, `complexity="single"`, `perturbation_ops=[op]`, `n_injected_errors=1`, one exact gold MQM error + recomputed `score_errors` (constructed gold only on perturbed rows); `record_id="<anchor_id>:<lang>:<base_tier>:neg_<op>"`. |
+| candidate `perturbed` (multi) | **random deterministic multi-error negative** (`multi_perturbation` block: `enabled`, `count`, `min_errors`/`max_errors` 2–3, `ops` 14 incl. `punct_add`, `seed`): `k` distinct ops applied sequentially on the same base row, with earlier gold spans mapped through the unchanged prefix/suffix around each edit and conflicting/overlapping attempts rejected. Schema: `complexity="multi"`, `perturbation_ops=[op1..opk]`, `n_injected_errors=k`, `perturbation="op1+...+opk"`, `record_id="<anchor_id>:<lang>:<base_tier>:multi_<seq>_<op1+...+opk>"`; gold `errors` has one entry per op in application order with valid non-overlapping final spans, `scores.error_count==k` and `scores.penalty_total==sum(weights)`. `count` rows are spread deterministically across the base rows (seeded shuffled list, round-robin visits) and all attempts/skips/base/k/op stats are recorded in `manifest.negatives.multi_perturbation`. Single-error rows are retained as controls. |
+| triplet | one `(source, positive, negative)` record: source role is `anchor` if `s=="en"` else one of the configured `source_roles` (`human`, `better`) filtered by availability; positive tier is `human` if `t=="en"` else one of `positive_tiers` (`human`, `better`) filtered by availability; negative is one of `negatives_per_positive` distinct valid negatives of the **same base tier as the positive** (`negative.base_tier == positive_tier`), chosen deterministically with a triplet-context seed. Per `(source_role, positive_tier)` combo the negative quota is up to `multi_negatives_per_positive` (`1`) multi negatives plus the remainder single negatives, filled from the other pool when one pool is short (fallback counts recorded; combo skipped only if the combined pool is too small). Triplets carry `negative_ops` / `negative_complexity` consistent with `negative_op` / the referenced negative row. |
+| `triplet_id` | `"<anchor_id>:<s>><t>:<source_role>><positive_tier>:<negative_suffix>"` where `negative_suffix` is the last `:`-component of the negative record id (`neg_<op>` for single, `multi_<seq>_<op+op>` for multi) — a deterministic function of anchor, `s`, `t`, source role, positive tier and the negative record. |
 
 This lets Phase 2 compare `human` vs `better` both as translation quality against the English anchor and as triplet source roles.
 
 **Why `human` translations are current Wikipedia article revisions (not CX):** CX published-translation dumps only cover a handful of language pairs and lag current Wikipedia; for 8 languages (including zh/ja/ru) the only uniform, attributable human translation of the same source article is the current article revision in each language wiki. The pipeline therefore acquires plain-text Wikipedia extracts via the MediaWiki API and records per-language URL, revision id, revision timestamp and retrieval time for every document and every triplet.
 
-**`untranslated_insert` is excluded** from the triplet negative pool: it inserts a fragment of the *source* language into the target, which is ill-defined for arbitrary `s→t` pairs (e.g. `zh→ja` or `fr→de`) and would require a source-aware implementation. Config validation rejects it explicitly. The other 13 deterministic ops are configured.
+**`untranslated_insert` is excluded** from both single and multi negative pools: it inserts a fragment of the *source* language into the target, which is ill-defined for arbitrary `s→t` pairs (e.g. `zh→ja` or `fr→de`) and would require a source-aware implementation. Config validation rejects it explicitly. The 13 single ops and 14 multi ops (adding `punct_add`) are configured.
+
+**Configurable sampled MQM evaluation:** the `evaluation` config block (`sample_triplets`, `sample_direct_pairs`, `sample_seed`, `stratify_by`) lets the blind judge run on a deterministic stratified subset of triplets and direct human-vs-BETTER docs instead of the full set. `scripts/evaluate_triplets.py` accepts `--config PATH` to read the config file's `evaluation` block (otherwise the dataset `manifest.config.evaluation` is used), with CLI overrides `--sample-triplets`, `--sample-direct-pairs` (null/<=0 = all), `--sample-seed` and `--no-stratify`. Selection is stratified round-robin over seeded-shuffled strata (default `source_role`, `positive_tier`, `negative_complexity`, `target_lang`; `target_lang` maps to doc `lang` and `anchor_id` stays `anchor_id` for direct docs), with seeded within-stratum shuffles; only sampled inputs are judged, and summary/usage/tables/results record the sampling metadata plus total/selected/excluded counts and selected IDs. `build_judged_pairs` supports these partial results (verifying result rows against the evaluation sampling selected IDs and dataset keys) and rejects stale/unknown rows or keys.
 
 ## 2. Wikimedia acquisition
 
@@ -70,14 +73,16 @@ Probe fetch history (all cached under `data/raw/wikipedia_pages/`; the live buil
 
 New/changed files:
 - `synth_mqm/wikipages.py` — MediaWiki API acquisition, rate limiter/backoff, raw cache, validation/substitution.
-- `synth_mqm/triplets.py` — config loading/validation, reference rows (`human`/`better`), deterministic negative pool, balanced pair sampling, triplet emission, staged atomic outputs, `manifest.json`/`usage.json`/`failures.jsonl`/`REPORT.md`/`LICENSE-DATA.md`/`reader.html`.
+- `synth_mqm/triplets.py` — config loading/validation (incl. `multi_perturbation`, `triplets.multi_negatives_per_positive`, `evaluation`), reference rows (`human`/`better`), deterministic single-error negative pool, random deterministic multi-error composition (unchanged-prefix/suffix span mapping, conflict/overlap rejection), balanced pair sampling, quota/fallback triplet negative selection, staged atomic outputs, `manifest.json`/`usage.json`/`failures.jsonl`/`REPORT.md`/`LICENSE-DATA.md`/`reader.html`.
 - `synth_mqm/improve.py` — `_lang_name` extended with French, Portuguese, Spanish, Chinese, Japanese, Russian (prompts/schema/validator unchanged; still `improve-v2`).
 - `synth_mqm/perturb.py` — CJK-aware support without changing behaviour on Latin/Cyrillic texts: sentence splitting also splits on `。！？` (no following space required), `word_count()` counts CJK characters individually, `sentence_start_ok()` accepts uppercase/digit/quotes/CJK, `punct_delete` also removes sentence-final `。`, `ne_swap` entity regex covers Cyrillic uppercase, `_CLAUSE_STARTERS` extended with Russian and more Spanish/Portuguese starters, CJK/Cyrillic junk markers added. Existing 60 tests still pass unchanged.
 - `synth_mqm/anchored.py` — `_is_prose_like` uses `sentence_start_ok` (accepts CJK/digit starts; no change for existing datasets).
 - `synth_mqm/cli.py` — new `build-triplets` command (sync `openai`/`replay` only; `--no-llm`, `--fetch-missing`, `--refresh-pages`, `--titles`, `--seed`, `--concurrency`, …).
-- `scripts/validate_triplets.py` — dedicated triplet validator; `scripts/validate_dataset.py` auto-delegates when `manifest.dataset_type == "triplets"`.
-- `configs/triplets-8lang.json` — the 8-language 5-anchor config (seed 13, pairs_per_anchor 4, negatives_per_positive 2, 13 negative ops, LLM `gpt-6-luna` reasoning `low`, sync `openai`, concurrency 4, improve max output 8000, semantic retries 2).
-- `tests/test_triplets.py` — 11 offline tests (config validation, sampling determinism/balance, CJK/Russian perturbations, mocked acquisition + cache reuse + substitution + 429 backoff, replay end-to-end with one rejected language, `--no-llm`, validator positive + 14 negative tamper cases, deterministic export).
+- `scripts/validate_triplets.py` — dedicated triplet validator (single+multi negative schema, per-error semantics, non-overlapping spans, triplet negative fields/gold, sampling quota/fallback/counts, multi perturbation manifest stats); `scripts/validate_dataset.py` auto-delegates when `manifest.dataset_type == "triplets"`.
+- `configs/triplets-8lang.json` — the 8-language 5-anchor config (seed 13, pairs_per_anchor 4, negatives_per_positive 2, 13 single negative ops, `multi_perturbation`: enabled/count 80/min_errors 2/max_errors 3/14 ops incl. `punct_add`/seed 13, `multi_negatives_per_positive` 1, `evaluation`: sample_triplets 60/sample_direct_pairs 20/sample_seed 13/4 strata keys, LLM `gpt-6-luna` reasoning `low`, sync `openai`, concurrency 4, improve max output 8000, semantic retries 2).
+- `tests/test_triplets.py` — 16 offline tests (config validation incl. new blocks/defaults, sampling determinism/balance, CJK/Russian perturbations, mocked acquisition + cache reuse + substitution + 429 backoff, replay end-to-end with one rejected language, `--no-llm`, multi-perturbation determinism/schema/stats, negative quota/fallback selection, multi-enabled e2e + validator, validator positive + multi tamper cases, deterministic export).
+- `synth_mqm/evaluate_triplets.py` + `scripts/evaluate_triplets.py` — evaluation config resolution (`resolve_evaluation_config`/`normalize_evaluation_config`: defaults < manifest < `--config` < CLI overrides), deterministic stratified subset selector (`select_stratified`: seeded within-stratum shuffle + round-robin over seeded-shuffled strata), sampling metadata in summary/usage/tables/results, `by_negative_complexity` breakdowns, partial `build_judged_pairs` consistency checks; `scripts/export_judged_pairs.py` reports partial counts.
+- `tests/test_triplet_eval.py` — 18 offline tests (blindness/dedupe, config resolution/overrides, stratified selection determinism/coverage, sampled replay metadata/only-sampled judging, full replay metrics, failure/budget guards, source-role comparison, partial judged-pairs export, stale/unknown/missing rejection, CLI sampling flags/config, judged-pairs export full).
 
 Reference rows and BETTER:
 - human row per anchor×language: `record_id="<anchor_id>:<lang>:human"`, `candidate_kind="human"`, `base_tier="human"`; en `role="anchor"` / `anchor_reference`; non-en `role="human"` / `clean_seed_assumed`; `annotations={"label_status", "errors": [], "scores": null, "note": ...}` — **no constructed gold MQM score** (positives are assumed-clean references; the blind judge found residual background errors in every language, so a constructed gold score was dropped: zeros would misrepresent them). The note says this explicitly.
@@ -91,10 +96,10 @@ Deterministic negative pool:
 
 Pair sampling and triplets:
 - All ordered pairs `(s,t)`, `s≠t` (8×7 = 56) are enumerated. For each anchor, `pairs_per_anchor` (4) pairs are chosen greedily: prefer source/target not yet used in that anchor, then minimal global source+target usage counts (balanced), ties broken by a shuffled priority from `random.Random(f"{seed}:triplet_pair_sampling")` and language order. With 5 anchors → 20 pairs; each language appears 2–3 times as source and 2–3 times as target across the 5 anchors (5×4 = 20 of 8 languages ⇒ floor 2, ceil 3).
-- For each pair: roles/tiers are availability-filtered; for each `(role, tier)` combo a fresh `random.Random(f"{seed}:triplet:{anchor}:{s}:{t}:{role}:{tier}")` shuffles the valid negative rows of the target base tier and picks the first `negatives_per_positive` (2); triplets requiring a missing better row (rejected doc) are skipped and recorded.
-- `triplets.jsonl` rows are self-contained: `triplet_id`, `anchor_id`, `topic`, `source_lang`, `target_lang`, `source_role`, `positive_tier`, `positive_record_id`, `negative_record_id`, `negative_op`, `source_record_id`, `source_text`, `positive_text`, `negative_text`, `gold_negative` (penalty_total, error_count, errors, scores), `source_doc_id`/`target_doc_id`, `source_title`/`target_title`, `source_url`/`target_url`, `source_revision_id`/`target_revision_id`.
+- For each pair: roles/tiers are availability-filtered; for each `(role, tier)` combo a fresh `random.Random(f"{seed}:triplet:{anchor}:{s}:{t}:{role}:{tier}")` shuffles the valid multi-error and single-error pools of the target base tier separately (empty shuffles consume no RNG, so the all-single path is unchanged when multi is disabled), takes up to `multi_negatives_per_positive` multi negatives first and the remainder from single negatives, fills any deficit from the other pool (recorded as `quota_fallbacks`), and skips the combo only if the combined pool has fewer than `negatives_per_positive` rows; triplets requiring a missing better row (rejected doc) are skipped and recorded.
+- `triplets.jsonl` rows are self-contained: `triplet_id`, `anchor_id`, `topic`, `source_lang`, `target_lang`, `source_role`, `positive_tier`, `positive_record_id`, `negative_record_id`, `negative_op`, `negative_ops`, `negative_complexity`, `source_record_id`, `source_text`, `positive_text`, `negative_text`, `gold_negative` (penalty_total, error_count, errors, scores), `source_doc_id`/`target_doc_id`, `source_title`/`target_title`, `source_url`/`target_url`, `source_revision_id`/`target_revision_id`.
 
-Validation (`scripts/validate_triplets.py`) checks: required files; manifest hashes/rows/bytes for all 4 jsonl files; unique ids; languages; anchors↔documents↔human rows; en anchor/reference rules and no better for en; **positives (`human`/`better`) must have `annotations.errors == []` and `annotations.scores is None`** (no gold MQM score); **`gold_positive` is forbidden anywhere** (recursive check over manifest/documents/anchors/candidates/triplets); better edit replay/no-op/paragraph/validation/provenance/prompt-version; perturbed base-row match, exact spans, op-specific structural replay, non-empty gold errors, gold weight and recomputed scores; triplet refs/texts/role+tier rules/negative base tier/op/`gold_negative` present and matching/attribution; sampling pairs/combos/counts vs actual; manifest counts/negatives/better/llm blocks vs usage calls/failures; batch=false; secret scan with `OPENAI_API_KEY` (never printed). Offline negative tests cover bad refs, en better, `s==t`, wrong `base_tier`, tampered hash, tampered gold, tampered span, missing human row, secret leak, sampling mismatch, human/better row carrying scores/errors, `gold_positive` (top-level and nested) and missing `gold_negative`.
+Validation (`scripts/validate_triplets.py`) checks: required files; manifest hashes/rows/bytes for all 4 jsonl files; unique ids; languages; anchors↔documents↔human rows; en anchor/reference rules and no better for en; **positives (`human`/`better`) must have `annotations.errors == []` and `annotations.scores is None`** (no gold MQM score); **`gold_positive` is forbidden anywhere** (recursive check over manifest/documents/anchors/candidates/triplets); better edit replay/no-op/paragraph/validation/provenance/prompt-version; perturbed **single and multi** schema consistency (`complexity`, `perturbation_ops`, `n_injected_errors`, `perturbation`, record_id pattern), per-error span/type/severity/weight/removed/original semantics, single-op structural replay, non-overlapping gold spans (adjacent non-empty spans allowed; zero-length points may not touch), error count/penalty sum and recomputed scores; triplet refs/texts/role+tier rules/negative base tier/op/`negative_ops`/`negative_complexity`/`gold_negative` present and matching/attribution; sampling pairs/combos (quota/selected/available/fallbacks/complexities/counts) vs actual; manifest counts/negatives incl. `multi_perturbation` stats/better/llm blocks vs usage calls/failures; batch=false; secret scan with `OPENAI_API_KEY` (never printed). Offline negative tests cover bad refs, en better, `s==t`, wrong `base_tier`, tampered hash, tampered gold, tampered span, missing human row, secret leak, sampling mismatch, human/better row carrying scores/errors, `gold_positive` (top-level and nested), missing `gold_negative`, overlapping multi spans, multi field/error-semantics tampering, triplet negative/gold mismatch, and tampered multi manifest stats.
 
 ## 4. Live build facts
 
@@ -104,36 +109,37 @@ Command (live, synchronous, no Batch API):
 uv run synth-mqm build-triplets --config configs\triplets-8lang.json --backend openai --model gpt-6-luna --reasoning-effort low
 ```
 
-- **Artifact:** `data/datasets/triplets-8lang-5docs-v1/` — current artifact rebuilt `2026-12-18T07:39:43Z` (elapsed `539.26 s` ≈ 9 min client-side difflib, **0 API calls**, cost **$0.00000000**), pipeline v0.2.0, schema 1.0, seed 13. The original live build was `2026-12-17T21:08:26Z` (elapsed `1081.7 s`; API latencies 1.4–84 s normal docs, 259–514 s for four Mount Everest calls; cost $0.10111464). **2026-12-18 rebuild delta (drop constructed gold scores for positives):** same config/seed and cached BETTER; `documents.jsonl`, `anchors.jsonl`, `triplets.jsonl`, `failures.jsonl`, `LICENSE-DATA.md` are **byte-identical** to the 2026-12-17 artifact; `candidates.jsonl` changed only in 40 `human` rows (`annotations.scores`: zero-score dict → `null`; longer no-gold note) and 35 `better` rows (`annotations.note`; `provenance.cached`: `false` → `true`), with all 881 `perturbed` rows and all BETTER texts/edits/validation unchanged; `manifest.json`, `usage.json`, `REPORT.md`, `reader.html` regenerated.
-- **Config:** `languages=["en","fr","de","pt","es","zh","ja","ru"]`, `source_roles=["human","better"]`, `positive_tiers=["human","better"]`, `pairs_per_anchor=4`, `negatives_per_positive=2`, 13 negative ops (no `untranslated_insert`), `llm.backend=openai`, `model=gpt-6-luna`, `reasoning_effort=low`, `concurrency=4`, `improve_max_output_tokens=8000`, `max_semantic_retries=2`, acquisition `min_words=100`, `max_words=26000`, `min_interval_sec=2.0`.
-- **Anchors / documents:** 5 anchors × 8 languages = **40 documents**; requested = selected = `Marginal cost` (Business & economics), `Timothy Snyder` (History), `Mount Everest` (Geography & environment), `Poetry` (Literature & writing), `Vaccine` (Medicine & Health); **no substitutions, no rejected titles**. Snapshot `2026-12-17`; retrieved `2026-12-17T20:29:51Z … 2026-12-17T20:49:13Z`; revision timestamps `2023-11-10T03:34:50Z … 2026-12-17T17:31:35Z`. The live build reused the raw cache (`fetch_stats`: 0 HTTP requests, 5 langlink cache hits, 40 page cache hits).
+- **Artifact:** `data/datasets/triplets-8lang-5docs-v1/` — current artifact rebuilt `2026-12-18T17:39:55Z` (elapsed `865.09 s` / log `866.3 s`, **0 new API calls**, cost **$0.00000000**, 35/35 BETTER responses from the LLM content cache), pipeline v0.2.0, schema 1.0, seed 13. The dataset history: original live build `2026-12-17T21:08:26Z` (elapsed 1081.7 s, cost $0.10111464); `2026-12-18T07:39:43Z` cached rebuild dropped the zero-score baseline on `human` positives; this build adds the **80 random multi-error negatives** and the multi-negative triplet quota. `documents.jsonl` (1,383,431 B, sha256 `1b02db77…33b1`), `anchors.jsonl` (11,235 B, `b4bd1d5a…40a5`), `usage.json` (17,967 B, `4ac72aeb…07ff`) and `LICENSE-DATA.md` (1,041 B) are byte-identical to the previous artifact; `candidates.jsonl`, `triplets.jsonl`, `manifest.json`, `REPORT.md` and `reader.html` changed (multi rows/fields, quota split, report/reader). Cost history: only the original live BETTER run cost money ($0.10111464); both cached rebuilds cost $0.
+- **Config:** `languages=["en","fr","de","pt","es","zh","ja","ru"]`, `source_roles=["human","better"]`, `positive_tiers=["human","better"]`, `pairs_per_anchor=4`, `negatives_per_positive=2`, 13 single negative ops (no `untranslated_insert`); **`multi_perturbation`**: `enabled=true`, `count=80`, `min_errors=2`, `max_errors=3`, 14 ops (the 13 single ops plus `punct_add`, still no `untranslated_insert`), `seed=13`; **`triplets.multi_negatives_per_positive=1`**; **`evaluation`**: `sample_triplets=60`, `sample_direct_pairs=20`, `sample_seed=13`, `stratify_by=["source_role","positive_tier","negative_complexity","target_lang"]`; `llm.backend=openai`, `model=gpt-6-luna`, `reasoning_effort=low`, `concurrency=4`, `improve_max_output_tokens=8000`, `max_semantic_retries=2`, acquisition `min_words=100`, `max_words=26000`, `min_interval_sec=2.0`.
+- **Anchors / documents:** 5 anchors × 8 languages = **40 documents**; requested = selected = `Marginal cost` (Business & economics), `Timothy Snyder` (History), `Mount Everest` (Geography & environment), `Poetry` (Literature & writing), `Vaccine` (Medicine & Health); **no substitutions, no rejected titles**. Snapshot `2026-12-17`; retrieved `2026-12-17T20:29:51Z … 2026-12-17T20:49:13Z`; revision timestamps `2023-11-10T03:34:50Z … 2026-12-17T17:31:35Z`. The build reused the raw cache (`fetch_stats`: 0 HTTP requests, 5 langlink cache hits, 40 page cache hits).
 - **Revision ids** (`en / fr / de / pt / es / zh / ja / ru`; full titles/URLs/timestamps in `manifest.acquisition.pages` and `documents.jsonl`):
   - Marginal cost: 1386401928 / 229968075 / 260965239 / 73414740 / 175174498 / 95632096 / 97825701 / 144274755
   - Timothy Snyder: 1391417987 / 241439743 / 272603513 / 73287514 / 172553163 / 96045686 / 110402460 / 155954590
   - Mount Everest: 1392090992 / 242135611 / 272969920 / 73530637 / 176792404 / 95833096 / 111780784 / 155262492
   - Poetry: 1389802214 / 241802771 / 264215596 / 73115193 / 176394064 / 94836826 / 110886924 / 156706766
   - Vaccine: 1391276427 / 241929186 / 271846371 / 73332956 / 174693757 / 93513589 / 112115227 / 156218020
-- **LLM backend / usage (`usage.json`, `manifest.llm`):** backend `openai`, provider `openai`, model `gpt-6-luna` (all rows), `improve-v2`, judge `null`, **sync only** (`batch: false`, `batch_ids: []`, `batch_requests: 0`). **Current (2026-12-18 cached rebuild):** 35 requests = 35 accepted, 0 skipped, 0 rejected, **35 cached hits** (all BETTER responses reused from `data/cache/llm`), input 0 / output 0 / total 0 tokens, **cost USD 0.00000000** (`cost_complete: true`, `unpriced_calls: 0`); `failures.jsonl` is empty (0 bytes). For history, the original live build (2026-12-17) had 35 requests = 35 accepted, 0 cached hits, input 700,079 (cache-write 699,968), output 27,215 (reasoning 16,334), total 727,294 tokens, cost **$0.10111464** (price table 2026-12-16).
-- **BETTER:** accepted **35/35** non-English docs (fr 5, de 5, pt 5, es 5, zh 5, ja 5, ru 5; **0 rejected**); **no better row for English**. **99 claimed edits** in total (1 harmless no-op edit ignored on `en:mount-everest:pt`); **5 accepted docs had 0 edits** (text unchanged: `en:marginal-cost:de`, `en:timothy-snyder:fr`, `en:poetry:de`, `en:poetry:es`, `en:vaccine:de`). Char similarity 0.7518–1.0; the lowest (`en:timothy-snyder:pt`, 107-word stub → 5 edits, 63 changed words) passed the 0.75 rewrite guard narrowly. All rows have `reconstructs_improved_text: true`, `same_paragraph_breaks: true`, empty `problems`.
-- **Candidates:** **956 rows** = 40 `human` (5 `anchor_reference` English anchors + 35 `clean_seed_assumed` human translations; `annotations.errors: []`, `annotations.scores: null`, no constructed gold MQM score) + 35 `better` (`agent_claimed_improvement`; `errors: []`, `scores: null`, `provenance.cached: true` in the cached rebuild) + **881 `perturbed`** (`gold_by_construction`: 473 human-base + 408 better-base; the **only** rows with gold MQM errors/scores). By language: en 70, fr 138, de 140, pt 134, es 138, zh 98, ja 104, ru 134. Per anchor: marginal-cost 177, timothy-snyder 187, mount-everest 194, poetry 202, vaccine 196.
-- **Negative pool:** every base row (40 human + 35 better) has **≥6** valid distinct negatives; human-tier pool sizes per language (min/median/max): en 13/13/13, fr 12/13/13, de 13/13/13, pt 11/13/13, es 12/13/13, zh 6/8/11, ja 8/9/12, ru 10/13/13. Total valid negatives per language and skip counts by language/op are identical between the human-base and better-base pools (fr 64/64, de 65/65, pt 62/62, es 64/64, zh 44/44, ja 47/47, ru 62/62; en has human only, 65), but the per-doc distribution for pt differs slightly between tiers: `pt.human` = 11/13/13 (marginal-cost 11, mount-everest 13, poetry 12, timothy-snyder 13, vaccine 13) vs `pt.better` = 12/12/13 (marginal-cost 12, mount-everest 13, poetry 12, timothy-snyder 12, vaccine 13), i.e. median 13 vs 12; all other languages have identical per-doc pools across tiers. 94 op applications were `skipped_unavailable` (all recorded; 0 non-prose/duplicate skips). Applied counts by op across the 75 base rows: `punct_delete` 75, `sentence_delete` 75, `sentence_duplicate` 75, `unrelated_insert` 75, `char_typo` 73, `ne_swap` 73, `word_drop` 69, `num_swap` 69, `span_repeat` 67, `case_error` 63, `word_swap` 61, `parenthetical_delete` 59, `sentence_truncate` 47. Skips per language/base tier (identical for human and better): fr `sentence_truncate` 1; pt `sentence_truncate` 1, `num_swap` 2; es `sentence_truncate` 1; ru `sentence_truncate` 1, `num_swap` 1, `ne_swap` 1; zh `char_typo` 1, `word_drop` 2, `word_swap` 3, `sentence_truncate` 5, `span_repeat` 2, `case_error` 3, `parenthetical_delete` 5; ja `word_drop` 1, `word_swap` 4, `sentence_truncate` 5, `span_repeat` 2, `case_error` 3, `parenthetical_delete` 3; en/de none. (In zh/ja the ops that did apply mostly acted on Latin-script names embedded in the articles; `sentence_truncate` and mostly `parenthetical_delete` were unavailable because of full-width punctuation.)
-- **Sampling:** total possible ordered pairs 56; sampled **20 pairs** (4 per anchor), `skipped_combos=[]`; source pair counts en 2, fr 3, de 2, pt 3, es 2, zh 3, ja 2, ru 3; target pair counts en 3, fr 3, de 2, pt 2, es 3, zh 3, ja 2, ru 2. Pairs (in manifest order; roles and tiers shown only where restricted by English rules — every other pair uses roles/tiers `human,better` × `human,better`):
+- **LLM backend / usage (`usage.json`, `manifest.llm`):** backend `openai`, provider `openai`, model `gpt-6-luna` (all rows), `improve-v2`, judge `null`, **sync only** (`batch: false`, `batch_ids: []`, `batch_requests: 0`). **Current (2026-12-18 build):** 35 requests = 35 accepted, 0 skipped, 0 rejected, **35 cached hits**, input 0 / output 0 / total 0 tokens, **cost USD 0.00000000** (`cost_complete: true`, `unpriced_calls: 0`); `failures.jsonl` is empty (0 bytes). The original live build (2026-12-17) had 35 requests = 35 accepted, 0 cached, input 700,079 (cache-write 699,968), output 27,215 (reasoning 16,334), total 727,294 tokens, cost **$0.10111464** (price table 2026-12-16).
+- **BETTER:** accepted **35/35** non-English docs (fr 5, de 5, pt 5, es 5, zh 5, ja 5, ru 5; **0 rejected**); **no better row for English**. **99 claimed edits** (1 harmless no-op edit ignored on `en:mount-everest:pt`); **5 accepted docs had 0 edits** (`en:marginal-cost:de`, `en:timothy-snyder:fr`, `en:poetry:de`, `en:poetry:es`, `en:vaccine:de`). All rows have `reconstructs_improved_text: true`, `same_paragraph_breaks: true`, empty `problems`; texts/edits unchanged from the original live build.
+- **Candidates:** **1036 rows** = 40 `human` (5 `anchor_reference` English anchors + 35 `clean_seed_assumed` human translations; `annotations.errors: []`, `annotations.scores: null`, no constructed gold MQM score) + 35 `better` (`agent_claimed_improvement`; `errors: []`, `scores: null`, `provenance.cached: true`) + **961 `perturbed`** (`gold_by_construction`; 517 human-base + 444 better-base; the **only** rows with gold MQM annotations/scores). Perturbed breakdown: **881 single-error** (473 human-base + 408 better-base; each carries `complexity="single"`, `perturbation_ops=[op]`, `n_injected_errors=1`, 1 gold error) + **80 random multi-error** (44 human-base + 36 better-base; `complexity="multi"`, `k` distinct ops, `n_injected_errors=k`, `k` gold errors). Multi rows by language: en 5, fr 10, de 12, pt 11, es 11, zh 9, ja 11, ru 11; by anchor: marginal-cost 16, timothy-snyder 15, mount-everest 16, poetry 17, vaccine 16. Candidate totals by language: en 75, fr 148, de 152, pt 145, es 149, zh 107, ja 115, ru 145; by anchor: marginal-cost 193, timothy-snyder 202, mount-everest 210, poetry 219, vaccine 212.
+- **Single-error negative pool:** every base row (40 human + 35 better) has **≥6** valid distinct single negatives; human-tier pool sizes per language (min/median/max): en 13/13/13, fr 12/13/13, de 13/13/13, pt 11/13/13, es 12/13/13, zh 6/8/11, ja 8/9/12, ru 10/13/13. 94 single-op applications were `skipped_unavailable` (all recorded; 0 non-prose/duplicate skips); applied single ops: `punct_delete` 75, `sentence_delete` 75, `sentence_duplicate` 75, `unrelated_insert` 75, `char_typo` 73, `ne_swap` 73, `word_drop` 69, `num_swap` 69, `span_repeat` 67, `case_error` 63, `word_swap` 61, `parenthetical_delete` 59, `sentence_truncate` 47. (Per-language/op skip details are in `manifest.negatives.by_lang` and `REPORT.md`.)
+- **Multi-error negative generation (`manifest.negatives.multi_perturbation`):** requested **80** across the **75** base rows (40 human + 35 non-English better), generated **80**, **shortfall 0**; deterministic seeded round-robin over the shuffled base list stopped after 2 passes (`bases_covered=73`; 66 bases got 1 multi row, 7 got 2, 2 bases got 0). **124 total attempts** = 80 generated + **44 `skipped_unavailable`** (no conflict/overlap/duplicate skips); per-base attempts sum 124 (range 1–8). `k` distribution: **44 two-error** + **36 three-error** rows; each row's ops are distinct, applied sequentially on the same base with old→new unchanged-prefix/suffix span mapping and conflict/overlap rejection, and gold errors are in application order with valid non-overlapping final spans. Op participation across the 80 multi rows (sum 200 injected errors, all 14 ops used): `case_error` 20, `sentence_delete` 20, `ne_swap` 18, `punct_add` 18, `unrelated_insert` 17, `span_repeat` 16, `word_swap` 13, `char_typo` 12, `punct_delete` 12, `sentence_duplicate` 12, `num_swap` 11, `parenthetical_delete` 11, `sentence_truncate` 10, `word_drop` 6. Multi gold penalty mean 12.4125 vs single 5.3910; `counts.by_error_count` = `{"1": 881, "2": 44, "3": 36}`. `multi_pool_sizes` mirrors the per-base multi-row distribution in the manifest.
+- **Sampling:** total possible ordered pairs 56; sampled **20 pairs** (4 per anchor), `skipped_combos=[]`, quota fallbacks both 0 (`single_filling_multi_quota=0`, `multi_filling_single_quota=0`). Source pair counts en 2, fr 3, de 2, pt 3, es 2, zh 3, ja 2, ru 3; target pair counts en 3, fr 3, de 2, pt 2, es 3, zh 3, ja 2, ru 2. Pairs (in manifest order):
   - `en:marginal-cost`: `zh→fr` (8), `de→zh` (8), `ja→en` (4; tiers human), `ru→es` (8)
   - `en:timothy-snyder`: `es→de` (8), `pt→ja` (8), `en→ru` (4; role anchor), `fr→pt` (8)
   - `en:mount-everest`: `de→pt` (8), `pt→fr` (8), `fr→es` (8), `ru→en` (4; tiers human)
   - `en:poetry`: `ja→ru` (8), `en→zh` (4; role anchor), `zh→ja` (8), `fr→de` (8)
   - `en:vaccine`: `es→fr` (8), `zh→en` (4; tiers human), `ru→zh` (8), `pt→es` (8)
   - (parenthesised numbers are triplets per pair; 20 pairs → **140 triplets**.)
-- **Triplet counts:** total **140**, 28 per anchor. Source role: `anchor` 8, `human` 66, `better` 66. Positive tier: `human` 76, `better` 64. Role×tier: `anchor|human` 4, `anchor|better` 4, `human|human` 36, `human|better` 30, `better|human` 36, `better|better` 30. Direction: `en→non_en` 8, `non_en→en` 12, `non_en→non_en` 120. By source language: fr 24, pt 24, zh 20, ru 20, de 16, es 16, ja 12, en 8. By target language: fr 24, es 24, zh 20, de 16, pt 16, ja 16, en 12, ru 12. By negative op: `ne_swap` 17, `sentence_delete` 15, `word_drop` 14, `sentence_duplicate` 13, `word_swap` 11, `span_repeat` 11, `num_swap` 11, `unrelated_insert` 10, `parenthetical_delete` 10, `case_error` 9, `sentence_truncate` 7, `punct_delete` 6, `char_typo` 6. By pair: each of the 15 non-English→non-English pairs has 8 triplets (120 total); each of the 2 `en→non-English` pairs (`en→ru`, `en→zh`) and each of the 3 `non-English→en` pairs (`ja→en`, `ru→en`, `zh→en`) has 4 triplets (8 + 12).
+- **Triplet counts:** total **140**, 28 per anchor. Negatives per `(source_role, positive_tier)` combo = up to 1 multi + remainder single, no fallbacks needed; **`negative_complexity`: multi 70 / single 70**; `negative_error_count` (len `negative_ops`): 1→70, 2→30, 3→40; **52 distinct multi op combinations** appear across the triplets. The multi/single split is perfectly balanced across source roles (anchor 4/4, human 33/33, better 33/33), positive tiers (human 38/38, better 32/32), directions (en→non_en 4/4, non_en→en 6/6, non_en→non_en 60/60), and target languages (per language identical single/multi counts: fr 12/12, es 12/12, zh 10/10, de 8/8, pt 8/8, ja 8/8, en 6/6, ru 6/6). Overall source role: `anchor` 8, `human` 66, `better` 66. Positive tier: `human` 76, `better` 64. Role×tier: `anchor|human` 4, `anchor|better` 4, `human|human` 36, `human|better` 30, `better|human` 36, `better|better` 30. Direction: `en→non_en` 8, `non_en→en` 12, `non_en→non_en` 120. By source language: fr 24, pt 24, zh 20, ru 20, de 16, es 16, ja 12, en 8. By target language: fr 24, es 24, zh 20, de 16, pt 16, ja 16, en 12, ru 12. Every triplet carries `negative_ops`/`negative_complexity` matching its negative row; `triplet_id` suffix is `neg_<op>` (single) or `multi_<seq>_<ops>` (multi), e.g. `en:marginal-cost:zh>fr:human>human:multi_1_sentence_delete+punct_add+ne_swap`.
 - **Files (`manifest.files`, sha256):**
-  - `documents.jsonl`: 40 rows, 1,383,431 B, `1b02db776988e58b6f0f213874db7e05cb0976c26e21082bf3c92ce834e333b1`
-  - `anchors.jsonl`: 5 rows, 11,235 B, `b4bd1d5abc59a01392371c1eab9359632388f1de2f07027ddfeb9002848940a5`
-  - `candidates.jsonl`: 956 rows, 67,394,175 B, `2107039598e07e3feb2911cf35c518a6666cf4e49368867c02526db6fbaf7c0a` (v1 was 67,394,029 B, `fd8c0033dbb6dda805c8d3809bba3d52f615a23d5afef3441de3d15c6aeb526a`)
-  - `triplets.jsonl`: 140 rows, 15,438,150 B, `d3b3cc4e19a82913eaa1670c0c2a6a4304baabbf425d5522a90f7d077f1be884` (byte-identical to v1)
-  - Other files: `manifest.json` 168,103 B (sha256 `851ae9a7ea7399a63341beb355dcce5fd4edefe18a20a047f2e99c182d79c2f6`), `usage.json` 17,967 B (`4ac72aebd24388d8e599a4af4110614fd9306d668e34c27eeb1b832ba8a607ff`), `failures.jsonl` 0 B, `REPORT.md` 17,557 B (`4538dec95057eac11865645e4d14d6a73db6b0bcf847a7058f2b9cb5db096dbf`), `LICENSE-DATA.md` 1,041 B (unchanged), `reader.html` 840,229 B (`420eefc0f6aa802e812167de83c3bda711d6c0e07d6dc891c3c202ca8083c303`).
-- **Validation:** `scripts/validate_triplets.py` OK (plain and `uv run --env-file .env` secret scan) and `scripts/validate_dataset.py` OK (delegates to the triplet validator): 40 documents, 956 candidates, 140 triplets, all integrity checks passed.
-- **Export:** `data/exports/triplets-8lang-5docs-v1.zip` — **23,280,351 B**, sha256 `135420f0c83b1cbf4219eec81b46e53877f6773d2acf2005ea62b7373fbc3359` (v1 export was 23,280,316 B, `d86d9d7bbb7f3a21b5a82a0bad4cb7612e8e059142eb61693e168289de54fd89`); sidecar `triplets-8lang-5docs-v1.zip.sha256` matches; all 10 zip entries verified byte-identical to the dataset folder. Existing datasets/exports (`anchored-en-cs-de-v1`, `wiki-5docs-en2is-v1`, `wiki-5docs-en2is-v1-replay` and their zips/sidecars) are unchanged (hashes identical).
-- **Tests / lint:** current suite **83 passed** = 60 pre-existing + 11 in `tests/test_triplets.py` + 12 in `tests/test_triplet_eval.py` (Phase 2 evaluation + judged-pairs export); ruff clean on all touched files (`synth_mqm/triplets.py`, `synth_mqm/wikipages.py`, `synth_mqm/cli.py`, `synth_mqm/improve.py`, `synth_mqm/perturb.py`, `synth_mqm/anchored.py`, `synth_mqm/evaluate.py`, `synth_mqm/evaluate_triplets.py`, `scripts/validate_triplets.py`, `scripts/validate_dataset.py`, `scripts/export_dataset.py`, `scripts/evaluate_triplets.py`, `scripts/evaluate_datasets.py`, `scripts/export_judged_pairs.py`, `tests/test_triplets.py`, `tests/test_triplet_eval.py`).
+  - `documents.jsonl`: 40 rows, 1,383,431 B, `1b02db776988e58b6f0f213874db7e05cb0976c26e21082bf3c92ce834e333b1` (byte-identical)
+  - `anchors.jsonl`: 5 rows, 11,235 B, `b4bd1d5abc59a01392371c1eab9359632388f1de2f07027ddfeb9002848940a5` (byte-identical)
+  - `candidates.jsonl`: 1036 rows, 73,120,752 B, `a01f1f9731db1b70fb61f9a02fd9772988f60f1fcc3fce73226b0f159c0735ab`
+  - `triplets.jsonl`: 140 rows, 15,502,601 B, `7c5a1bc547fb70360d74d165d893ae3fa7cac99c8a3fa388167da1f8ab68b8d3`
+  - Other files: `manifest.json` 236,289 B (sha256 `084bdaeb9d6d809a06c4321747796225ec6d791d515ff6c6845b0ad0f379490d`), `usage.json` 17,967 B (`4ac72aebd24388d8e599a4af4110614fd9306d668e34c27eeb1b832ba8a607ff`), `failures.jsonl` 0 B (sha256 `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`), `REPORT.md` 21,277 B (`9e41377ed09a09da4aa4c8e9a47b30a155658d8db2065bfc699166e7f8ab0a7e`), `LICENSE-DATA.md` 1,041 B (`4a0bd70cea594077976bc3a746b1d1baad0225143bbdad49fe009b4338311537`), `reader.html` 880,523 B (`22aa761967242119f939c2ff250fd025dd3fd11c1d49654e1522f36bb6852662`).
+- **Validation:** `scripts/validate_triplets.py` OK **plain**, OK with `uv run --env-file .env` (secret scan) and OK via `scripts/validate_dataset.py` (delegates to triplet validator): 40 documents, 1036 candidates, 140 triplets, all integrity checks passed (single+multi schema, per-error semantics, non-overlapping spans, quota/fallback metadata, multi manifest stats). The validator now checks single and multi rows, per-error span/type/severity/weight/removed/original semantics, no overlapping gold spans, triplet `negative_ops`/`negative_complexity`/`gold_negative`, sampling quota/selected/available/fallback/counts, and manifest `multi_perturbation` stats.
+- **Export:** `data/exports/triplets-8lang-5docs-v1.zip` — **24,849,435 B**, sha256 `0bc77007ce1756e1e795282496de36d2f5e3b209480e7eceb5f6f9cadab517bf`; sidecar `triplets-8lang-5docs-v1.zip.sha256` matches; all 10 zip entries verified byte-identical to the dataset folder. Existing datasets/exports (`anchored-en-cs-de-v1`, `wiki-5docs-en2is-v1`, `wiki-5docs-en2is-v1-replay` and their zips/sidecars) are unchanged (hashes identical: anchored `21bfcfaad54db9bdd6cb8a99b3689dcd706e01ad9df9ff087e1aaf159d034972`, live wiki `d8ea33809d50294e29449a8d88a5c03742a8cd85242bfcf65b85ed97d994e883`, replay `1b2f61c1519927426aa03b26714e2d4861a33c5d1ba701308acd35b31cea00ab`).
+- **Tests / lint:** current suite **94 passed** = 60 pre-existing + 16 in `tests/test_triplets.py` + 18 in `tests/test_triplet_eval.py`; ruff clean on all touched files (`synth_mqm/triplets.py`, `synth_mqm/evaluate_triplets.py`, `scripts/validate_triplets.py`, `scripts/evaluate_triplets.py`, `scripts/export_judged_pairs.py`, `tests/test_triplets.py`, `tests/test_triplet_eval.py`).
 
 ## 5. Label trust and scoring conventions
 
@@ -142,9 +148,9 @@ uv run synth-mqm build-triplets --config configs\triplets-8lang.json --backend o
 | `anchor_reference` | English `human` rows | assumed-clean English anchor article; used only as the source for BETTER improvements of other languages; never improved; **no constructed gold MQM score** (`errors: []`, `scores: null`) |
 | `clean_seed_assumed` | non-English `human` rows | human Wikipedia article revision: assumed-clean seed/positive for the `human` tier; **no constructed gold MQM score** (`errors: []`, `scores: null`; residual errors may exist — evaluation found background errors in every language) |
 | `agent_claimed_improvement` | non-English `better` rows | LLM minimal-edit improvement against the English anchor; claimed, not audited; **no constructed gold MQM score** (`errors: []`, `scores: null`) |
-| `gold_by_construction` | `perturbed` rows only | deterministic perturbation (negatives only); MQM type/severity/span/weight/scores fixed by construction |
+| `gold_by_construction` | `perturbed` rows only | deterministic single- or random multi-error perturbation (negatives only); MQM type/severity/span/weight/scores fixed by construction, one gold error per injected op (non-overlapping final spans) |
 
-Gold MQM annotations/scores exist **only on perturbed negatives** (`candidates.jsonl` `perturbed` rows and `triplets.jsonl` `gold_negative`). Positives (`human`/`better`, including the English anchor reference) carry `annotations.errors: []` and `annotations.scores: null`; there is **no `gold_positive` field** anywhere (validator-enforced). Gold scores use WMT-style weights from `scoring.py` (critical 25, major 5, minor 1, minor fluency/punctuation 0.1); `words` for length normalisation is `word_count` (CJK characters counted individually). Perturbed negative rows store `scores = score_errors([err], words)`; positive rows store `scores = null` and are evaluated blind in §7, never treated as gold.
+Gold MQM annotations/scores exist **only on perturbed negatives** (`candidates.jsonl` `perturbed` rows and `triplets.jsonl` `gold_negative`). Positives (`human`/`better`, including the English anchor reference) carry `annotations.errors: []` and `annotations.scores: null`; there is **no `gold_positive` field** anywhere (validator-enforced). Gold scores use WMT-style weights from `scoring.py` (critical 25, major 5, minor 1, minor fluency/punctuation 0.1); `words` for length normalisation is `word_count` (CJK characters counted individually). Perturbed negative rows store `scores = score_errors(errors, words)`: single-error rows have one gold error, random multi-error rows have `k` gold errors (one per op, non-overlapping final spans) with `error_count == k` and `penalty_total == sum(weights)`; positive rows store `scores = null` and are evaluated blind in §7, never treated as gold.
 
 ## 6. Limitations and caveats (Phase 1)
 
@@ -152,305 +158,480 @@ Gold MQM annotations/scores exist **only on perturbed negatives** (`candidates.j
 - The chosen 5 articles include two short stub cells (Timothy Snyder/pt 107 words; Marginal cost/ru 159 words) and several long articles (up to Poetry/ja 25,239 CJK units; Everest/pt 95,105 chars). See §2.1.
 - `clean_seed_assumed` human translations are not guaranteed error-free; Phase 2 measures their quality with the blind MQM judge (and compares them with BETTER). Positives are therefore **not assigned constructed gold MQM scores** (`annotations.scores: null`, `errors: []`); only perturbed negatives carry gold MQM annotations/scores.
 - BETTER rows are single-model claimed improvements (same-model judge in Phase 2 ⇒ self-preference risk); no human audit. 5 of the 35 accepted BETTER rows claimed 0 edits (candidate text identical to the human translation: `en:marginal-cost:de`, `en:timothy-snyder:fr`, `en:poetry:de`, `en:poetry:es`, `en:vaccine:de`), so human-vs-BETTER comparison is a tie by construction for those docs; `en:timothy-snyder:pt` was accepted at char similarity 0.7518 (just above the 0.75 rewrite guard) on a 107-word stub.
-- Negative pool has 1 deterministic error per row (by construction); `untranslated_insert` is excluded; CJK/Russian op availability differs (see §3 and manifest negatives).
+- Negative pool has deterministic errors by construction: single-error rows inject 1 error; random multi-error rows inject `k` distinct ops (2–3 in the live config) with non-overlapping mapped spans. Multi-op composition can fail/skip attempts (recorded in `manifest.negatives.multi_perturbation.skip_counts`), and `untranslated_insert` is excluded from both pools; CJK/Russian op availability differs (see §3 and manifest negatives).
 - Plain-text extracts include section headings, formulas flattened to text, and occasional list remnants; perturbation prose filters skip citation/template/non-prose sentences.
 - Dataset is large on disk (candidate and triplet rows embed full document texts: `candidates.jsonl` 67.4 MB, `triplets.jsonl` 15.4 MB, export 23.3 MB); `reader.html` shows excerpts and full data lives in the JSONL files. The live build took ≈18 min wall time mostly because edit validation/difflib runs on the very long articles (twice per accepted response: backend validator + post-processing); API latency itself was seconds to a few minutes per request.
 
-## 7. Phase 2 — blind MQM-judge evaluation (complete)
+## 7. Phase 2 — blind MQM-judge evaluation (configurable stratified sampling; live sampled run)
 
-### 7.1 Setup, blindness, scoring, dedupe and cache
+### 7.1 Setup, blindness, scoring, sampling config and dedupe
 
-Implementation: `synth_mqm/evaluate_triplets.py` (metrics, paired comparisons, dedupe, guarded concurrent judge runner, markdown renderer) + CLI `scripts/evaluate_triplets.py`; `synth_mqm/evaluate.py` was extended with the six new language names in `LANG_NAMES` and CJK-aware word counts in `score_judge_errors` (`perturb.word_count`; identical to `len(split())` for non-CJK text). Existing evaluator (`scripts/evaluate_datasets.py`) auto-detects triplet datasets and refuses them with a pointer to `scripts/evaluate_triplets.py` (its outputs under `data/evaluations/` are unchanged).
+Implementation: `synth_mqm/evaluate_triplets.py` (metrics, paired comparisons, dedupe, guarded concurrent judge runner, config resolution, stratified subset selector, partial judged-pairs consistency checks, markdown renderer) + CLI `scripts/evaluate_triplets.py`; `synth_mqm/evaluate.py` supplies the judge prompt/scoring with the eight `LANG_NAMES` and CJK-aware word counts (`perturb.word_count`). The existing evaluator (`scripts/evaluate_datasets.py`) auto-detects and refuses triplet datasets with a pointer to `scripts/evaluate_triplets.py`; its artifacts are unchanged.
 
 - **Judge prompt:** unchanged `judge-v1` system prompt (`build_judge_system_prompt`, sha256 `76acf480fb3bdb90831591679dc26adb61e844cb0d7044e71d765f9e7759851a`, recorded in `summary.json`), error-first JSON schema `mqm_judge` (`errors[{type, severity, span_text, note}]`), validator `validate_judge_payload`.
-- **Blindness:** every prompt is `build_judge_user_prompt(source_text, target_text, source_lang, target_lang)` — only language names (English/French/German/Portuguese/Spanish/Chinese/Japanese/Russian) and the SOURCE/TARGET texts. No triplet id, anchor id, source role, positive tier, negative op, gold error/score, record id or candidate kind is passed. (The words `gold`/`triplet` can occur inside article prose — e.g. gold on Mount Everest — but no metadata fields are in the prompts; unit tests assert blindness on metadata distinct from text.)
+- **Blindness:** every prompt is `build_judge_user_prompt(source_text, target_text, source_lang, target_lang)` — only language names (English/French/German/Portuguese/Spanish/Chinese/Japanese/Russian) and the SOURCE/TARGET texts. No triplet id, anchor id, source role, positive tier, negative op, negative complexity, gold error/score, record id or candidate kind is passed.
 - **Scoring:** scores are derived algorithmically from returned judge errors with `score_judge_errors` / `score_errors` (critical 25, major 5, minor 1, minor fluency/punctuation 0.1; model-supplied scores are never trusted). `words` = CJK-aware `word_count`.
-- **Inputs judged:** for each of the 140 triplets, SOURCE=`source_text` vs TARGET=`positive_text` and vs TARGET=`negative_text` (280 occurrences); plus direct human-vs-BETTER: for each of the 35 non-English docs with a `better` row, SOURCE=English anchor text vs TARGET=human text and vs TARGET=better text (70 occurrences). Total **350 occurrences**.
-- **Dedupe / cache:** keyed by `judge_input_key(source_lang, target_lang, source_text, target_text)` across triplets and direct inputs → **263 unique judge inputs**, **87 duplicates collapsed** (78 within triplets: positive targets reused across the 2 negatives/roles per combo; 5 within direct: the 5 zero-edit identical human/better pairs; 4 unique inputs shared between triplet and direct: the English-anchor→target positives of the `en→ru` and `en→zh` pairs, which equal the direct human/better inputs). Unique triplet inputs 202 (64 positives, 138 negatives); unique direct inputs 65. Persistent content cache `data/cache/judge/` via `OpenAIJSONBackend`; csv/http calls run with sync `--backend openai --model gpt-6-luna --reasoning-effort low --concurrency 6 --max-output-tokens 4096 --max-attempts 2` (no Batch API).
-- **Guards:** `--max-cost-usd 2.0` (stop submitting if live spend exceeds cap) and `--max-consecutive-failures 5`; unexecuted inputs would be recorded as failures (never silently dropped). Neither triggered (live cost $0.7227, 0 failures, 0 context-length/validation errors).
-- **Command:**
+- **Sampling config resolution:** defaults (`sample_triplets=null`, `sample_direct_pairs=null`, `sample_seed=13`, default strata) < dataset `manifest.config.evaluation` < `--config PATH` file's `evaluation` block < explicit CLI overrides `--sample-triplets`, `--sample-direct-pairs`, `--sample-seed`, `--no-stratify`. Null or `<=0` sample sizes mean **evaluate all**; an empty `stratify_by` (or `--no-stratify`) is a single `"all"` stratum (seeded uniform shuffle). The live run used `--config configs\triplets-8lang.json`, resolving **`sample_triplets=60`, `sample_direct_pairs=20`, `sample_seed=13`, `stratify_by=["source_role","positive_tier","negative_complexity","target_lang"]`**.
+- **Selection algorithm (`select_stratified`):** each item gets a stratum label from the configured keys (`source_role`, `positive_tier`, `negative_complexity` derived from `negative_complexity`/`negative_ops`/`negative_op`, `source_lang`, `target_lang`, `negative_op`, `anchor_id`, `direction`); direct human-vs-BETTER docs map `target_lang` to the doc `lang`, keep `anchor_id`, and use constants for non-applicable keys (`source_lang=en`, `source_role=direct`, `positive_tier=human_vs_better`, `negative_complexity=n/a`, `negative_op=n/a`, `direction=en->non_en`). Strata order is shuffled with `random.Random(f"{seed}:{collection}:strata")`; within each stratum, items are sorted by id and shuffled with `random.Random(f"{seed}:{collection}:stratum:{label}")`; the selector takes one item per stratum queue per round until the requested count is reached or all queues are exhausted, and emits selected rows in dataset order. This is deterministic for a given dataset/seed/config and spreads selection across strata (round-robin) rather than sampling proportionally.
+- **Selected subset (live run):** **triplets 60/140 selected, 80 excluded** — 140 available triplets form **68 strata** (source_role × positive_tier × negative_complexity × target_lang); selected triplets include **31 multi-error negatives and 29 single-error negatives** (`negative_complexity`), by source_role anchor 8 / human 26 / better 26, by positive_tier human 32 / better 28, by target_lang ru 11, zh 10, de 8, pt 8, fr 7, es 7, ja 5, en 4; 35 distinct negative op labels (single ops + multi-op combinations) and negative error counts 1->29, 2->17, 3->14. **Direct human-vs-BETTER docs 20/35 selected, 15 excluded** — 7 target-language strata (5 docs each; selected fr 3, de 3, pt 3, es 3, zh 3, ru 3, ja 2; by anchor vaccine 6, poetry 5, marginal-cost 4, mount-everest 4, timothy-snyder 1); selected identical-text zero-edit docs: `en:marginal-cost:de`, `en:poetry:es`, `en:vaccine:de`.
+- **Inputs judged (sampled only; excluded triplets/direct docs are never sent to the judge):** for each of the 60 selected triplets, SOURCE=`source_text` vs TARGET=`positive_text` and vs TARGET=`negative_text` (120 occurrences); direct: for each of the 20 selected docs, SOURCE=English anchor text vs TARGET=human and vs TARGET=better (40 occurrences). Total **160 occurrences** -> **135 unique judge inputs** (25 duplicates collapsed: 20 within triplets, 3 within direct, 2 shared between triplet and direct; unique triplet inputs 100 = 42 positive + 58 negative; unique direct inputs 37; direct identical-text pairs 3; prompt chars total 9,153,169 / max 168,620). Excluded counts (`excluded_triplets=80`, `excluded_direct_docs=15`) and selected IDs are recorded in `evaluation_sampling` in `summary.json`, `usage.json`, `summary_tables.md` and every result row.
+- **Dedupe / cache:** keyed by `judge_input_key(source_lang, target_lang, source_text, target_text)` across triplets and direct inputs; persistent content cache `data/cache/judge/` via `OpenAIJSONBackend`. The live run reused **104 cached judge responses** from the content cache (earlier full-run and shared direct/positive inputs) and made **31 new live calls**; `judge_calls.jsonl` contains the 31 billed non-cached calls for this run.
+- **Guards:** `--max-cost-usd 2.0` (stop submitting if live spend exceeds cap) and `--max-consecutive-failures 5`; unexecuted inputs are recorded honestly as failures. Neither triggered (live cost $0.09535969, 0 failures, 135/135 executed).
+- **Command (live sampled run):**
 
 ```powershell
 uv run python scripts\evaluate_triplets.py --dataset data\datasets\triplets-8lang-5docs-v1 `
+  --config configs\triplets-8lang.json `
   --backend openai --model gpt-6-luna --reasoning-effort low --concurrency 6 `
   --out-dir data\evaluations\triplets-8lang-5docs-v1 --max-cost-usd 2.0
 ```
 
-### 7.2 Usage, dedupe and cost (live run `2026-12-17T21:28:59Z`, ~5.8 min; 0 failures)
+### 7.2 Usage, dedupe and cost (live run `2026-12-18T17:40:42Z`; 0 failures)
 
 | metric | value |
 |---|---:|
-| judge occurrences (triplet pos 140 + triplet neg 140 + direct human 35 + direct better 35) | 350 |
-| unique judge inputs | 263 |
-| duplicates collapsed | 87 |
-| unique triplet inputs / positive / negative | 202 / 64 / 138 |
-| unique direct inputs | 65 |
-| shared between triplet and direct | 4 |
-| direct identical-text pairs (0-edit BETTER) | 5 |
-| live judge calls: accepted / failed / cached hits | 263 / 0 / 0 |
-| input tokens (cache-write tokens) | 4,863,782 (4,862,993) |
-| output tokens (reasoning tokens) | 229,572 (133,496) |
-| total tokens | 5,093,354 |
-| **cost USD** (`cost_complete: true`) | **0.72273914** |
-| ledger (`judge_calls.jsonl`) | 263 billed calls, same tokens/cost |
+| judge occurrences (triplet pos 60 + triplet neg 60 + direct human 20 + direct better 20) | 160 |
+| unique judge inputs | 135 |
+| duplicates collapsed | 25 |
+| unique triplet inputs / positive / negative | 100 / 42 / 58 |
+| unique direct inputs | 37 |
+| shared between triplet and direct | 2 |
+| direct identical-text pairs (0-edit BETTER) | 3 |
+| live judge calls: accepted / failed / cached hits | 135 accepted / 0 failed / 104 cached hits (31 live calls) |
+| input tokens (cached input / cache-write tokens) | 652,436 (0 / 652,343) |
+| output tokens (reasoning tokens) | 27,615 (15,757) |
+| total tokens | 680,051 |
+| **cost USD** (`cost_complete: true`) | **0.09535969** |
+| ledger (`judge_calls.jsonl`) | 31 billed calls, same tokens/cost |
 | failures (context-length / validation / transport) | 0 |
 
-Budget guard: live cost $0.72273914 of $2.00 cap; stopped=false; 263/263 executed keys. **Cached rerun** (`--out-dir data\evaluations\triplets-8lang-5docs-v1-cached-rerun`, same cache): **263/263 cached hits, 0 tokens, cost $0.00000000, 4.17 s**; all metrics/scores identical (raw result files differ only in the per-call `cached` provenance flag and the rerun `usage.json` reflecting the cached run). Live run artifacts are in `data/evaluations/triplets-8lang-5docs-v1/`; the cumulative ledger of that output dir is the 263 billed calls above. The previous evaluation's global `data/evaluations/judge_calls.jsonl` / summary files are untouched.
+Budget guard: live cost $0.09535969 of $2.00 cap; `stopped=false`; 135/135 executed keys, 0 unexecuted. `usage.json` records `requests=135`, `accepted=135`, `cached_hits=104`, `live_requests=31`, providers `openai`, models `gpt-6-luna`, and the resolved `evaluation_sampling` metadata. Sampling in the summary/usage/tables/results: `evaluation_sampling.config`, per-collection `total/selected/excluded/subset/configured_sample/seed/stratify_by/stratum_count/strata/selected_ids`, top-level available/selected/excluded totals, and a per-row `evaluation_sampling` block in both raw results files.
 
-### 7.3 Triplet evaluation (SOURCE vs positive / SOURCE vs negative; 140 triplets, all judged)
+### 7.3 Triplet evaluation (SOURCE vs positive / SOURCE vs negative; 60 sampled triplets, all judged)
 
 Definitions: positive wins if `positive_penalty < negative_penalty`; tie if equal; positive worse if `positive_penalty > negative_penalty`. `margin = negative_penalty − positive_penalty` (higher = positive better). Positive/negative penalties are document-level weighted error sums from the blind judge.
 
-**Overall**
-
 | metric | value |
 |---|---:|
-| triplets / judged / failed | 140 / 140 / 0 |
-| positive wins / ties / positive worse | 75 / 13 / 52 |
-| positive win rate % / tie % / positive worse % | 53.57 / 9.29 / 37.14 |
-| mean positive penalty / median | 29.6286 / 25.0 |
-| mean negative penalty / median | 33.2729 / 27.0 |
-| mean margin / median margin | 3.6443 / 2.0 |
-| mean positive errors / mean negative errors | 5.7429 / 6.4286 |
+| triplets / judged / failed | 60 / 60 / 0 |
+| positive wins / ties / positive worse | 30 / 7 / 23 |
+| positive win rate % / tie % / positive worse % | 50.0 / 11.67 / 38.33 |
+| mean positive penalty / median | 32.1 / 25.0 |
+| mean negative penalty / median | 34.935 / 27.5 |
+| mean margin / median margin | 2.835 / 0.5 |
+| mean positive errors / mean negative errors | 5.7667 / 6.4167 |
 | positive flagged % (clean FPR) | 100.0 |
 | negative gold detection rate % (flagged ≥1 error) | 100.0 |
 
-Penalty ranges (linear-interpolated percentiles, `(n−1)·q`): positives 6.0–125.0 (p25 18.0, median 25.0, p75 36.0); negatives 5.0–156.0 (p25 20.75, median 27.0, p75 41.0). Judge errors across triplet pairs: `accuracy/addition` 808, `accuracy/omission` 455, `accuracy/mistranslation` 415, `fluency/grammar` 12, `fluency/inconsistency` 5, `fluency/spelling` 5, `terminology/inappropriate for context` 2, `fluency/punctuation` 2; severities: positives major 716 / critical 20 / minor 68, negatives major 808 / critical 22 / minor 70. Output is varied (not constant), but the judge always reports at least one error in both positives and negatives, so flag-level detection/FPR are saturated at 100%.
+**By negative complexity (single vs random multi):**
 
-**By source role**
-
-| source_role | n | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin | mean_pos_err | mean_neg_err | pos_flagged% | neg_detect% |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| anchor | 8 | 4 | 50.00 | 2 | 2 | 31.25 | 35.12 | 3.88 | 1.00 | 7.25 | 7.62 | 100.00 | 100.00 |
-| human | 66 | 34 | 51.52 | 6 | 26 | 30.39 | 32.83 | 2.44 | 1.00 | 5.91 | 6.23 | 100.00 | 100.00 |
-| better | 66 | 37 | 56.06 | 5 | 24 | 28.67 | 33.49 | 4.82 | 2.00 | 5.39 | 6.48 | 100.00 | 100.00 |
-
-**By positive tier**
-
-| positive_tier | n | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin | mean_pos_err | mean_neg_err | pos_flagged% | neg_detect% |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| human | 76 | 47 | 61.84 | 6 | 23 | 27.08 | 33.25 | 6.17 | 5.00 | 5.08 | 6.42 | 100.00 | 100.00 |
-| better | 64 | 28 | 43.75 | 7 | 29 | 32.66 | 33.30 | 0.64 | 0.00 | 6.53 | 6.44 | 100.00 | 100.00 |
-
-**By source role × positive tier**
-
-| source_role | positive_tier | n | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| anchor | human | 4 | 2 | 50.00 | 1 | 1 | 33.00 | 39.25 | 6.25 | 5.50 |
-| anchor | better | 4 | 2 | 50.00 | 1 | 1 | 29.50 | 31.00 | 1.50 | 1.00 |
-| human | human | 36 | 23 | 63.89 | 2 | 11 | 24.33 | 31.08 | 6.75 | 5.00 |
-| human | better | 30 | 11 | 36.67 | 4 | 15 | 37.67 | 34.93 | −2.73 | −0.50 |
-| better | human | 36 | 22 | 61.11 | 3 | 11 | 29.17 | 34.75 | 5.59 | 4.50 |
-| better | better | 30 | 15 | 50.00 | 2 | 13 | 28.07 | 31.97 | 3.90 | 1.00 |
-
-**By direction** (`en->non_en` 8; `non_en->en` 12; `non_en->non_en` 120)
-
-| direction | n | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin | mean_pos_err | mean_neg_err |
+| negative_complexity | n | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin | mean_pos_err | mean_neg_err |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| en->non_en | 8 | 4 | 50.00 | 2 | 2 | 31.25 | 35.12 | 3.88 | 1.00 | 7.25 | 7.62 |
-| non_en->en | 12 | 10 | 83.33 | 0 | 2 | 24.33 | 45.33 | 21.00 | 12.00 | 5.00 | 9.00 |
-| non_en->non_en | 120 | 61 | 50.83 | 11 | 48 | 30.05 | 31.94 | 1.89 | 1.00 | 5.72 | 6.09 |
+| single | 29 | 15 | 51.72 | 4 | 10 | 32.1379 | 34.1034 | 1.9655 | 2.00 | 5.6552 | 5.9655 |
+| multi | 31 | 15 | 48.39 | 3 | 13 | 32.0645 | 35.7129 | 3.6484 | 0.00 | 5.8710 | 6.8387 |
 
-By positive tier × direction: `human` en->non_en 4 rows 2 wins (50%), non_en->en 12 rows 10 wins (83.33%, margin 21.00), non_en->non_en 60 rows 35 wins (58.33%, margin 3.20); `better` en->non_en 4 rows 2 wins (50%, margin 1.50), non_en->non_en 60 rows 26 wins (43.33%, margin 0.59).
+**By source role:** `anchor` n=8, 3 wins / 1 tie / 4 worse (37.5% wins, mean margin +2.00); `human` n=26, 14/3/9 (53.85%, +5.1577); `better` n=26, 13/3/10 (50.0%, +0.7692).
+**By positive tier:** `human` n=32, 20 wins / 2 ties / 10 worse (62.5% wins, mean margin +7.875, mean penalties 31.625 vs 39.5); `better` n=28, 10/5/13 (35.71%, mean margin −2.925, mean penalties 32.6429 vs 29.7179).
+**By direction:** `en→non_en` n=8, 3/1/4 (37.5%, margin +2.0); `non_en→en` n=4, 4/0/0 (100%, margin +41.0); `non_en→non_en` n=48, 23/6/19 (47.92%, margin −0.2062).
+**By source role × positive tier:** `human→human` n=15, 73.33% wins, margin +16.0; `human→better` n=11, 27.27%, margin −9.6273; `better→human` n=13, 61.54%, margin −0.0769; `better→better` n=13, 38.46%, margin +1.6154; `anchor→human` n=4, 25.0%, margin +3.25; `anchor→better` n=4, 50.0%, margin +0.75.
+**By language pair (selected pairs with largest evidence):** strongest `fr→pt` 3/3 wins (100%, margin +4.67), `ja→ru` 4/7 (57.14%, +11.43), `de→pt` 3/5 (60%, +0.22), `zh→en` 3/3 (100%, +36.67); weakest `fr→de` 1/6 (16.67%, −10.83), `zh→ja` 0/3 (0%, −8.33), `es→fr` 0/2 (0%, −20.5), `pt→es` 1/3 (33.33%, −20.0). Full per-op / per-pair / per-anchor tables are in §7.4.
 
-**By negative op**
+**Source-role paired comparison (`human` vs `better` as non-English source):** matched combos share anchor, `s→t`, positive tier and negative record, so only SOURCE differs: **n=8** matched groups; human-source win rate 50.0% (mean margin +9.3875, median +0.5) vs better-source 62.5% (mean margin +3.5, median +5.5); mean margin diff (better − human) **−5.8875** (median 0.0; better margin higher 3, human higher 3, equal 2); mean positive penalty 29.75 vs 29.875, mean negative penalty 39.1375 vs 33.375. With n=8 this is weak/mixed evidence only. Full unpaired source-role aggregates are above and in §7.4.
 
-| negative_op | n | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| case_error | 9 | 3 | 33.33 | 1 | 5 | 33.33 | 24.68 | −8.66 | −15.00 |
-| char_typo | 6 | 3 | 50.00 | 0 | 3 | 20.83 | 24.83 | 4.00 | −1.00 |
-| ne_swap | 17 | 10 | 58.82 | 1 | 6 | 30.00 | 36.36 | 6.36 | 5.00 |
-| num_swap | 11 | 8 | 72.73 | 0 | 3 | 28.18 | 29.64 | 1.45 | 4.00 |
-| parenthetical_delete | 10 | 5 | 50.00 | 2 | 3 | 26.40 | 37.20 | 10.80 | 10.00 |
-| punct_delete | 6 | 1 | 16.67 | 1 | 4 | 48.33 | 32.00 | −16.33 | −17.00 |
-| sentence_delete | 15 | 8 | 53.33 | 2 | 5 | 27.53 | 30.87 | 3.33 | 3.00 |
-| sentence_duplicate | 13 | 9 | 69.23 | 0 | 4 | 29.77 | 31.54 | 1.77 | 5.00 |
-| sentence_truncate | 7 | 4 | 57.14 | 0 | 3 | 21.14 | 42.43 | 21.29 | 2.00 |
-| span_repeat | 11 | 5 | 45.45 | 2 | 4 | 23.09 | 25.91 | 2.82 | 0.00 |
-| unrelated_insert | 10 | 4 | 40.00 | 0 | 6 | 42.50 | 38.20 | −4.30 | −4.50 |
-| word_drop | 14 | 9 | 64.29 | 3 | 2 | 26.00 | 33.21 | 7.21 | 4.50 |
-| word_swap | 11 | 6 | 54.55 | 1 | 4 | 32.55 | 43.36 | 10.82 | 5.00 |
+**Direct human-vs-BETTER quality (SOURCE = English anchor; 20 sampled docs, all judged):** mean human penalty **33.6** (median 30.5) vs BETTER **30.405** (median 28.0); paired mean delta **−3.195** (median 0.0); **9 wins / 3 ties / 8 losses** (45% wins, 15% ties, 40% losses; human wins 8). The 3 ties are all zero-edit identical-text docs (`en:marginal-cost:de`, `en:poetry:es`, `en:vaccine:de`); among the 17 non-identical pairs there are no ties (9 wins / 8 losses). Mean judged errors human 6.8 vs BETTER 6.05; both flagged 100%. By language (n=3 each except ja n=2): pt delta −26.3 (2W/0T/1L), zh −9.0 (2/0/1), ru −5.0 (2/0/1), fr +0.333 (1/0/2), de +8.333 (0/2/1), es +6.667 (1/1/1), ja +5.5 (1/0/1). By anchor: vaccine −22.333 (5W/1T/0L, n=6), timothy-snyder −14.0 (1W/0T/0L, n=1), marginal-cost +2.275 (1/1/2, n=4), poetry +5.0 (1/1/3, n=5), mount-everest +12.5 (1/0/3, n=4).
 
-**By source language**
+### 7.4 Generated evaluation tables (`summary_tables.md`, verbatim with headings demoted)
 
-| source_lang | n | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| de | 16 | 6 | 37.50 | 0 | 10 | 32.13 | 28.38 | −3.75 | −8.00 |
-| en | 8 | 4 | 50.00 | 2 | 2 | 31.25 | 35.12 | 3.88 | 1.00 |
-| es | 16 | 4 | 25.00 | 3 | 9 | 40.13 | 33.56 | −6.56 | −6.00 |
-| fr | 24 | 12 | 50.00 | 1 | 11 | 24.75 | 31.55 | 6.80 | 0.50 |
-| ja | 12 | 9 | 75.00 | 1 | 2 | 21.00 | 40.42 | 19.42 | 14.50 |
-| pt | 24 | 15 | 62.50 | 1 | 8 | 36.25 | 36.88 | 0.62 | 4.00 |
-| ru | 20 | 14 | 70.00 | 1 | 5 | 22.80 | 29.91 | 7.11 | 5.00 |
-| zh | 20 | 11 | 55.00 | 4 | 5 | 28.50 | 33.05 | 4.55 | 5.00 |
+The following tables are generated directly from `data/evaluations/triplets-8lang-5docs-v1/summary.json` for this sampled run; they cover inputs/sampling, usage/cost, all triplet breakdowns (source role, positive tier, role×tier, direction, tier×direction, negative op, **negative complexity**, source/target language, pair, anchor), paired source-role comparison, direct human-vs-BETTER by language/anchor, judge-vs-gold by negative op/complexity/target language, and positive clean FPR.
 
-**By target language**
+### Triplet MQM-judge evaluation — triplets-8lang-5docs-v1
 
-| target_lang | n | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| de | 16 | 4 | 25.00 | 3 | 9 | 36.75 | 29.56 | −7.19 | −8.50 |
-| en | 12 | 10 | 83.33 | 0 | 2 | 24.33 | 45.33 | 21.00 | 12.00 |
-| es | 24 | 17 | 70.83 | 2 | 5 | 37.00 | 50.63 | 13.63 | 7.50 |
-| fr | 24 | 11 | 45.83 | 1 | 12 | 29.33 | 24.92 | −4.42 | −1.50 |
-| ja | 16 | 9 | 56.25 | 4 | 3 | 21.00 | 26.50 | 5.50 | 3.50 |
-| pt | 16 | 9 | 56.25 | 0 | 7 | 20.63 | 23.69 | 3.06 | 1.50 |
-| ru | 12 | 8 | 66.67 | 2 | 2 | 24.00 | 31.25 | 7.25 | 5.00 |
-| zh | 20 | 7 | 35.00 | 1 | 12 | 36.10 | 32.50 | −3.60 | −4.50 |
+- Generated: 2026-12-18T17:40:42Z · judge prompt `judge-v1` (system sha256 `76acf480fb3bdb90831591679dc26adb61e844cb0d7044e71d765f9e7759851a`) · **blind** (language names + SOURCE/TARGET only)
+- Backend: **openai** · model: **gpt-6-luna** · reasoning effort: `low` · max_output_tokens 4096 · concurrency 6 · max_attempts 2
+- Scoring: `score_judge_errors`/`score_errors` weights critical 25 / major 5 / minor 1 / minor fluency-punctuation 0.1; words = CJK-aware `word_count`.
 
-**By anchor** (28 triplets each): `en:marginal-cost` 16 wins (57.14%), mean margin 4.93; `en:timothy-snyder` 15 (53.57%), 1.46; `en:mount-everest` 18 (64.29%), 10.75; `en:poetry` 11 (39.29%, 7 ties), 0.89; `en:vaccine` 15 (53.57%), 0.18. The full 20-pair table is in `summary.json` (`triplets.by_pair`) and `summary_tables.md`.
+#### Evaluation sampling (seeded stratified subset)
 
-### 7.4 Source-role comparison: human translation vs BETTER as non-English source
+- Config: `sample_triplets=60` · `sample_direct_pairs=20` · `sample_seed=13` · `stratify_by=['source_role', 'positive_tier', 'negative_complexity', 'target_lang']` (null/<=0 = all; empty `stratify_by` = seeded uniform shuffle)
+- Subset evaluated: **true** · totals/excluded: triplets 60/140 selected (80 excluded), direct docs 20/35 selected (15 excluded).
 
-Matched triplet combos share anchor, ordered pair `s→t`, positive tier and **negative record id** (same positive and negative target texts); only the SOURCE text differs (human translation vs BETTER translation of the same source article). `margin = negative penalty − positive penalty`; `diff = better-source margin − human-source margin` (positive → BETTER source gives a larger margin). Anchor-source rows are excluded (8).
+| collection | total | selected | excluded | strata | configured_sample |
+|---|---|---|---|---|---|
+| triplets | 140 | 60 | 80 | 68 | 60 |
+| direct human-vs-BETTER docs | 35 | 20 | 15 | 7 | 20 |
 
-Coverage caveat: because negative selection is seeded per source role (`…:{role}:{tier}`), the two roles usually pick different negative ops; only **10 matched pair-groups** exist (56 human-only rows and 56 better-only rows remain unmatched, plus 8 anchor rows). Paired results are therefore low-powered; the unpaired aggregates over all 66 vs 66 rows are shown in §7.3.
+- Selection: seeded within-stratum shuffle + round-robin over seeded-shuffled strata; one stratum ('all') when stratify_by is empty; selected rows are returned in dataset order. Full strata counts and selected ids are in `summary.json` → `evaluation_sampling` and in `usage.json`; each result row embeds its collection's total/selected/excluded counts.
 
-| scope | n_pairs | human_src_win% | better_src_win% | both_win | human_only_win | better_only_win | neither_win | mean_margin_human_src | mean_margin_better_src | mean_diff_better−human | median_diff | better_margin_higher | human_margin_higher | equal_margin |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| overall | 10 | 40.00 | 40.00 | 3 | 1 | 1 | 5 | −6.90 | −1.10 | 5.80 | 0.00 | 3 | 4 | 3 |
-| src=de | 3 | 0.00 | 33.33 | 0 | 0 | 1 | 2 | −19.67 | −5.00 | 14.67 | 0.00 | 1 | 0 | 2 |
-| src=es | 2 | 0.00 | 0.00 | 0 | 0 | 0 | 2 | −15.00 | −5.50 | 9.50 | 9.50 | 1 | 1 | 0 |
-| src=pt | 1 | 100.00 | 100.00 | 1 | 0 | 0 | 0 | 20.00 | 3.00 | −17.00 | −17.00 | 0 | 1 | 0 |
-| src=ru | 3 | 100.00 | 66.67 | 2 | 1 | 0 | 0 | 6.67 | 10.67 | 4.00 | −5.00 | 1 | 2 | 0 |
-| src=zh | 1 | 0.00 | 0.00 | 0 | 0 | 0 | 1 | −20.00 | −20.00 | 0.00 | 0.00 | 0 | 0 | 1 |
-
-Mean positive penalty with human source 38.30 vs better source 24.10; negative penalty 31.40 vs 23.00. Overall on the 10 matched pairs: better-source margin is higher on average (+5.8) but win rate is identical (40% each), and the direction is mixed (3 better / 4 human / 3 equal). **No source language shows a significantly better win rate with BETTER source in this small paired sample.** Combined with the unpaired aggregates (human-source 51.52% wins / margin 2.44; better-source 56.06% wins / margin 4.82), BETTER as source gives at most a **small, mixed edge in margin**, not a clear improvement in positive-vs-negative separation.
-
-### 7.5 Direct human-vs-BETTER quality comparison (SOURCE = English anchor; 35 docs, all judged)
-
-For every anchor × non-English language with a `better` row (5 × 7 = 35), the judge compares the English anchor article against the human translation and against the BETTER translation, blind. `delta = better penalty − human penalty` (negative = BETTER judged better; 0 = tie; positive = human judged better).
-
-**Overall**
+#### Inputs, dedupe, usage and cost
 
 | metric | value |
-|---|---:|
-| docs / judged / failed | 35 / 35 / 0 |
-| mean human penalty / median | 31.8029 / 28.0 |
-| mean BETTER penalty / median | 27.8886 / 25.0 |
-| mean delta (better − human) / median delta | −3.9143 / −5.0 |
-| BETTER wins / ties / losses | 18 / 6 / 11 |
-| BETTER win rate % / tie % / loss % | 51.43 / 17.14 / 31.43 |
-| mean human errors / mean BETTER errors | 6.4571 / 5.7429 |
-| human flagged % / BETTER flagged % | 100.0 / 100.0 |
-| identical-text pairs (0-edit BETTER) | 5 (all 5 ties) |
-| non-identical pairs: wins / ties / losses | 30: 18 / 1 / 11 (mean delta −4.5667, median −8.5) |
+|---|---|
+| triplet positive occurrences | 60 |
+| triplet negative occurrences | 60 |
+| direct human-vs-BETTER occurrences | 40 |
+| total judge occurrences | 160 |
+| unique judge inputs | 135 |
+| duplicates collapsed | 25 |
+| unique triplet inputs | 100 |
+| unique direct inputs | 37 |
+| shared between triplet and direct | 2 |
+| direct identical-text pairs (0-edit BETTER) | 3 |
 
-**By language** (all 5 docs per language; `identical` = zero-edit identical-text docs, always ties)
+| usage | value |
+|---|---|
+| requests (unique inputs) | 135 |
+| accepted | 135 |
+| failed | 0 |
+| cached hits | 104 |
+| live requests | 31 |
+| input tokens | 652436 |
+| cached input tokens | 0 |
+| cache write tokens | 652343 |
+| output tokens | 27615 |
+| reasoning tokens | 15757 |
+| total tokens | 680051 |
+| cost USD | 0.09535969 |
+| cost_complete | True |
+| providers | openai |
+| models | gpt-6-luna |
 
-| lang | n | mean human pen | median human | mean better pen | median better | mean delta | median delta | better wins | ties | losses | better win% | identical |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| fr | 5 | 23.00 | 16.0 | 25.00 | 25.0 | +2.00 | +1.0 | 1 | 1 | 3 | 20.00 | 1 |
-| de | 5 | 28.20 | 25.0 | 30.20 | 26.0 | +2.00 | 0.0 | 1 | 3 | 1 | 20.00 | 3 |
-| pt | 5 | 42.42 | 25.1 | 23.22 | 16.0 | −19.20 | −9.1 | 4 | 0 | 1 | 80.00 | 0 |
-| es | 5 | 26.60 | 24.0 | 31.00 | 32.0 | +4.40 | 0.0 | 2 | 1 | 2 | 40.00 | 1 |
-| zh | 5 | 35.60 | 36.0 | 34.20 | 20.0 | −1.40 | −5.0 | 3 | 0 | 2 | 60.00 | 0 |
-| ja | 5 | 32.60 | 31.0 | 23.60 | 17.0 | −9.00 | −12.0 | 4 | 0 | 1 | 80.00 | 0 |
-| ru | 5 | 34.20 | 30.0 | 28.00 | 30.0 | −6.20 | −5.0 | 3 | 1 | 1 | 60.00 | 0 |
+- Cumulative ledger (`judge_calls.jsonl`): 31 billed calls, 680051 tokens, cost USD 0.09535969 (cost_complete=True).
+- Budget guard: live cost USD 0.09535969 of cap 2.0; stopped=False; executed 135 keys, unexecuted 0.
 
-Non-identical docs only (`n` = 30): fr n=4 (1 win / 0 tie / 3 losses, mean delta +2.5), de n=2 (1/0/1, +5.0), pt n=5 (4/0/1, −19.2), es n=4 (2/0/2, +5.5), zh n=5 (3/0/2, −1.4), ja n=5 (4/0/1, −9.0), ru n=5 (3/1/1, −6.2).
+**Failures:** 0.
 
-**By anchor** (7 non-English docs each)
-
-| anchor_id | n | mean human pen | mean better pen | mean delta | median delta | better wins | ties | losses |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| en:marginal-cost | 7 | 26.00 | 24.87 | −1.13 | 0.00 | 2 | 2 | 3 |
-| en:timothy-snyder | 7 | 26.71 | 16.00 | −10.71 | −14.00 | 6 | 1 | 0 |
-| en:mount-everest | 7 | 20.00 | 25.57 | +5.57 | +9.00 | 3 | 0 | 4 |
-| en:poetry | 7 | 33.44 | 35.71 | +2.27 | 0.00 | 2 | 2 | 3 |
-| en:vaccine | 7 | 52.86 | 37.29 | −15.57 | −15.00 | 5 | 1 | 1 |
-
-Ties (6): the five zero-edit identical docs (`en:marginal-cost:de`, `en:timothy-snyder:fr`, `en:poetry:de`, `en:poetry:es`, `en:vaccine:de`) plus one non-identical tie (`en:marginal-cost:ru`, 16.0 vs 16.0). This confirms the dedupe/identical-text sanity check.
-
-### 7.6 Judge vs construction gold on perturbed negatives, and positive clean FPR
-
-Negatives are gold-by-construction with one deterministic error each (gold weights: 0.1 `punct_delete`; 1.0 `char_typo`/`case_error`/`word_swap`; 5.0 other major ops; 25.0 `unrelated_insert`). Judge scores are compared on the 140 negative judgments (occurrences; unique negative inputs 138).
-
-**Overall**
+#### Triplet evaluation (SOURCE vs positive / SOURCE vs negative)
 
 | metric | value |
-|---|---:|
-| n gold-error negatives / judge flagged | 140 / 140 |
-| detection rate % (flagged ≥1 error) / penalty > 0 | 100.0 / 100.0 |
-| Spearman(gold penalty, judge penalty) | 0.0909 |
-| mean gold penalty / median | 5.4757 / 5.0 |
-| mean judge penalty / median | 33.2729 / 27.0 |
-| mean delta judge − gold / ratio | 27.7972 / 6.0765× |
-| mean judge errors / mean gold errors | 6.4286 / 1.0 |
-| severity exact agreement % / within one level % | 65.71 / 96.43 |
+|---|---|
+| triplets | 60 |
+| judged | 60 |
+| failed | 0 |
+| positive wins | 30 |
+| ties | 7 |
+| positive worse (negative wins) | 23 |
+| positive win rate % | 50.0 |
+| tie % | 11.67 |
+| positive worse % | 38.33 |
+| mean positive penalty | 32.1 |
+| median positive penalty | 25.0 |
+| mean negative penalty | 34.935 |
+| median negative penalty | 27.5 |
+| mean margin (negative − positive) | 2.835 |
+| median margin | 0.5 |
+| mean positive errors | 5.7667 |
+| mean negative errors | 6.4167 |
+| positive flagged % (clean FPR) | 100.0 |
+| negative gold detection rate % | 100.0 |
 
-**By negative op** (Spearman is `null` within every op because the gold penalty is constant per op — same severity/weight — so the judge score ordering within an op cannot correlate with a constant)
+##### By source role
 
-| negative_op | n | flagged | detection% | mean gold pen | mean judge pen | mean judge errors | severity exact% | within 1 level% |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| case_error | 9 | 9 | 100.0 | 1.0 | 24.68 | 4.33 | 0.00 | 77.78 |
-| char_typo | 6 | 6 | 100.0 | 1.0 | 24.83 | 6.17 | 0.00 | 100.00 |
-| ne_swap | 17 | 17 | 100.0 | 5.0 | 36.36 | 7.47 | 94.12 | 100.00 |
-| num_swap | 11 | 11 | 100.0 | 5.0 | 29.64 | 6.00 | 90.91 | 100.00 |
-| parenthetical_delete | 10 | 10 | 100.0 | 5.0 | 37.20 | 6.40 | 80.00 | 100.00 |
-| punct_delete | 6 | 6 | 100.0 | 0.1 | 32.00 | 5.33 | 0.00 | 83.33 |
-| sentence_delete | 15 | 15 | 100.0 | 5.0 | 30.87 | 6.33 | 100.00 | 100.00 |
-| sentence_duplicate | 13 | 13 | 100.0 | 5.0 | 31.54 | 5.69 | 84.62 | 100.00 |
-| sentence_truncate | 7 | 7 | 100.0 | 5.0 | 42.43 | 9.29 | 100.00 | 100.00 |
-| span_repeat | 11 | 11 | 100.0 | 5.0 | 25.91 | 4.45 | 81.82 | 100.00 |
-| unrelated_insert | 10 | 10 | 100.0 | 25.0 | 38.20 | 6.60 | 30.00 | 100.00 |
-| word_drop | 14 | 14 | 100.0 | 5.0 | 33.21 | 6.64 | 92.86 | 100.00 |
-| word_swap | 11 | 11 | 100.0 | 1.0 | 43.36 | 8.45 | 0.00 | 81.82 |
+| source_role | n | judged | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin | mean_pos_err | mean_neg_err | pos_flagged% | neg_detect% |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| anchor | 8 | 8 | 3 | 37.50 | 1 | 4 | 31.25 | 33.25 | 2.00 | -1.50 | 7.25 | 7.75 | 100.00 | 100.00 |
+| better | 26 | 26 | 13 | 50.00 | 3 | 10 | 33.08 | 33.85 | 0.77 | 1.00 | 5.54 | 6.00 | 100.00 | 100.00 |
+| human | 26 | 26 | 14 | 53.85 | 3 | 9 | 31.38 | 36.54 | 5.16 | 3.00 | 5.54 | 6.42 | 100.00 | 100.00 |
 
-**By target language** (detection 100% in all; FPR/flagged 100% in all)
+##### By positive tier
 
-| target_lang | n | Spearman(gold, judge) | mean gold pen | mean judge pen | severity exact% | within 1 level% |
-|---|---:|---:|---:|---:|---:|---:|
-| de | 16 | 0.2307 | 6.00 | 29.56 | 37.50 | 81.25 |
-| en | 12 | −0.1672 | 7.67 | 45.33 | 75.00 | 100.00 |
-| es | 24 | −0.0809 | 6.13 | 50.63 | 83.33 | 100.00 |
-| fr | 24 | −0.0118 | 4.59 | 24.92 | 66.67 | 95.83 |
-| ja | 16 | 0.1712 | 5.44 | 26.50 | 75.00 | 100.00 |
-| pt | 16 | 0.2135 | 3.69 | 23.69 | 68.75 | 100.00 |
-| ru | 12 | 0.3581 | 4.33 | 31.25 | 41.67 | 91.67 |
-| zh | 20 | −0.3268 | 6.16 | 32.50 | 65.00 | 100.00 |
+| positive_tier | n | judged | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin | mean_pos_err | mean_neg_err | pos_flagged% | neg_detect% |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| better | 28 | 28 | 10 | 35.71 | 5 | 13 | 32.64 | 29.72 | -2.92 | 0.00 | 5.79 | 5.04 | 100.00 | 100.00 |
+| human | 32 | 32 | 20 | 62.50 | 2 | 10 | 31.62 | 39.50 | 7.88 | 5.00 | 5.75 | 7.62 | 100.00 | 100.00 |
 
-**Positive clean FPR (positives are assumed clean seeds / claimed improvements):** 140/140 flagged (**100%**); by positive tier: `human` 76/76 (100%), mean penalty 27.08, mean errors 5.08; `better` 64/64 (100%), mean penalty 32.66, mean errors 6.53. This reproduces the Phase-1 evaluator finding: whole-document `judge-v1` finds genuine remaining issues in Wikipedia human translations (and claimed improvements), so raw judge penalty on clean positives is large (mean ~27–33) and flag-level FPR cannot discriminate positives from perturbed negatives. Judge–gold penalty correlation is weak (Spearman +0.09 overall; non-monotonic within ops because gold weight is constant per op); the judge mostly over-estimates penalties relative to construction gold (~6×) and tends to rate minor-gold ops (`case_error`, `char_typo`, `punct_delete`, `word_swap`) as major.
+##### By source role × positive tier
 
-### 7.7 Findings — direct answers
+| source_role | positive_tier | n | judged | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin | mean_pos_err | mean_neg_err | pos_flagged% | neg_detect% |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| anchor | better | 4 | 4 | 2 | 50.00 | 0 | 2 | 29.50 | 30.25 | 0.75 | 1.50 | 7.50 | 7.25 | 100.00 | 100.00 |
+| anchor | human | 4 | 4 | 1 | 25.00 | 1 | 2 | 33.00 | 36.25 | 3.25 | -1.50 | 7.00 | 8.25 | 100.00 | 100.00 |
+| better | better | 13 | 13 | 5 | 38.46 | 2 | 6 | 28.54 | 30.15 | 1.62 | 0.00 | 4.85 | 4.62 | 100.00 | 100.00 |
+| better | human | 13 | 13 | 8 | 61.54 | 1 | 4 | 37.62 | 37.54 | -0.08 | 4.00 | 6.23 | 7.38 | 100.00 | 100.00 |
+| human | better | 11 | 11 | 3 | 27.27 | 3 | 5 | 38.64 | 29.01 | -9.63 | 0.00 | 6.27 | 4.73 | 100.00 | 100.00 |
+| human | human | 15 | 15 | 11 | 73.33 | 0 | 4 | 26.07 | 42.07 | 16.00 | 10.00 | 5.00 | 7.67 | 100.00 | 100.00 |
 
-1. **Do positives beat perturbed negatives on the blind MQM judge?** *Weakly on average, not reliably.* Positive wins 75/140 = **53.57%** (ties 13, positive worse 52 = 37.14%); mean penalty 29.63 vs 33.27 (mean margin +3.64, median +2.0); mean errors 5.74 vs 6.43. Every positive and every negative is flagged (100% / 100%). Separation is strongest for `num_swap` (72.73% wins), `sentence_duplicate` (69.23%), `word_drop` (64.29%), `ne_swap` (58.82%), and for `non_en->en` triplets (83.33%, margin +21.0); it is negative for `punct_delete` (16.67%, margin −16.33), `case_error` (33.33%), `unrelated_insert` (40%) and `span_repeat` (45.45%). Why: the judge reports baseline errors on every clean positive, so a single small deterministic perturbation often does not raise total penalty above the positive's baseline (the same phenomenon seen for `cx_pe`/`perturbed` in the Phase-1 evaluation).
-2. **Is the BETTER translation better than the human translation (direct quality vs the English anchor)?** *On average yes, but only modestly and not uniformly.* Across 35 non-English docs: mean penalty **27.89 (BETTER) vs 31.80 (human)**, paired mean delta **−3.91** (median −5.0), **18 wins / 6 ties / 11 losses**. The 6 ties include the 5 zero-edit identical docs; among the 30 edited docs: **18 wins / 1 tie / 11 losses**, mean delta −4.57. By language BETTER wins on average in **pt** (80% wins, delta −19.2), **ja** (80%, −9.0), **ru** (60%, −6.2), **zh** (60%, −1.4), but is judged *worse* on average in **fr** (20% wins, +2.0), **de** (20% wins, +2.0, 3 ties), **es** (40% wins, +4.4). By anchor it helps most on **Timothy Snyder** (−10.71, 6 wins / 1 tie / 0 losses) and **Vaccine** (−15.57, 5/1/1), is slightly positive on **Marginal cost** (−1.13), and slightly negative on **Poetry** (+2.27) and **Mount Everest** (+5.57). Both human and BETTER are flagged 100% (mean errors 6.46 vs 5.74).
-3. **Does BETTER work better as the non-English source (vs human translation as source)?** *Slight edge in margin, no clear win-rate advantage.* Unpaired aggregates: better-source triplets 56.06% wins / mean margin +4.82 vs human-source 51.52% / +2.44. Paired matched combos (same positive/negative targets, only SOURCE differs; n=10): win rate 40% for both; mean margin −1.10 (better source) vs −6.90 (human source), mean diff **+5.8** (better-source higher in 3 pairs, human-source higher in 4, equal in 3); positive penalty 24.10 vs 38.30, negative penalty 23.00 vs 31.40. Verdict: **weak/mixed evidence** that using BETTER as source yields larger, cleaner margins (mostly through lower judged penalty on the positive target); it does not reliably increase triplet win rate, and the paired sample is small.
-4. **Does BETTER work better as the positive tier (vs human translation as positive)?** *No in this triplet design.* Human positives: 76 rows, 61.84% wins, mean margin +6.17, mean penalty 27.08. Better positives: 64 rows, 43.75% wins, mean margin +0.64, mean penalty 32.66. In the paired role×tier cell `human source → better positive` the margin is negative (−2.73; 11 wins, 15 worse), whereas `human source → human positive` is +6.75 (63.89% wins). Note the judge score of the same target text depends on the source used (e.g. human positives judged against better sources average 29.17 vs 24.33 against human sources), so BETTER positives are penalized more when the source is a human translation.
-5. **Judge vs gold:** detection of "some error" is 100% on negatives and 100% on positives (saturated; FPR 100%), so the useful signal is penalty magnitude only. Overall Spearman(gold, judge) = **+0.0909**; by language ranges −0.33 (zh) to +0.36 (ru); severity exact agreement 65.71%, within one level 96.43%. The judge finds and describes errors in all rows, detects semantic perturbations with high severity agreement (`sentence_delete`/`sentence_truncate` 100%, `ne_swap` 94.12%, `word_drop` 92.86%, `num_swap` 90.91%), and over-rates minor-gold ops.
+##### By direction
 
-### 7.8 Phase 2 limitations
+| direction | n | judged | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin | mean_pos_err | mean_neg_err | pos_flagged% | neg_detect% |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| en->non_en | 8 | 8 | 3 | 37.50 | 1 | 4 | 31.25 | 33.25 | 2.00 | -1.50 | 7.25 | 7.75 | 100.00 | 100.00 |
+| non_en->en | 4 | 4 | 4 | 100.00 | 0 | 0 | 40.25 | 81.25 | 41.00 | 34.50 | 8.25 | 16.25 | 100.00 | 100.00 |
+| non_en->non_en | 48 | 48 | 23 | 47.92 | 6 | 19 | 31.56 | 31.36 | -0.21 | 0.00 | 5.31 | 5.38 | 100.00 | 100.00 |
 
+##### By positive tier × direction
+
+| positive_tier | direction | n | judged | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin | mean_pos_err | mean_neg_err | pos_flagged% | neg_detect% |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| better | en->non_en | 4 | 4 | 2 | 50.00 | 0 | 2 | 29.50 | 30.25 | 0.75 | 1.50 | 7.50 | 7.25 | 100.00 | 100.00 |
+| better | non_en->non_en | 24 | 24 | 8 | 33.33 | 5 | 11 | 33.17 | 29.63 | -3.54 | 0.00 | 5.50 | 4.67 | 100.00 | 100.00 |
+| human | en->non_en | 4 | 4 | 1 | 25.00 | 1 | 2 | 33.00 | 36.25 | 3.25 | -1.50 | 7.00 | 8.25 | 100.00 | 100.00 |
+| human | non_en->en | 4 | 4 | 4 | 100.00 | 0 | 0 | 40.25 | 81.25 | 41.00 | 34.50 | 8.25 | 16.25 | 100.00 | 100.00 |
+| human | non_en->non_en | 24 | 24 | 15 | 62.50 | 1 | 8 | 29.96 | 33.08 | 3.12 | 5.00 | 5.12 | 6.08 | 100.00 | 100.00 |
+
+##### By negative op
+
+| negative_op | n | judged | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin | mean_pos_err | mean_neg_err | pos_flagged% | neg_detect% |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| case_error | 3 | 3 | 0 | 0.00 | 0 | 3 | 46.67 | 23.33 | -23.33 | -25.00 | 4.00 | 2.00 | 100.00 | 100.00 |
+| case_error+char_typo | 2 | 2 | 2 | 100.00 | 0 | 0 | 42.50 | 95.00 | 52.50 | 52.50 | 8.50 | 19.00 | 100.00 | 100.00 |
+| case_error+ne_swap+word_drop | 1 | 1 | 0 | 0.00 | 0 | 1 | 30.00 | 22.00 | -8.00 | -8.00 | 6.00 | 6.00 | 100.00 | 100.00 |
+| case_error+num_swap | 1 | 1 | 0 | 0.00 | 1 | 0 | 35.00 | 35.00 | 0.00 | 0.00 | 7.00 | 7.00 | 100.00 | 100.00 |
+| case_error+punct_add | 1 | 1 | 0 | 0.00 | 0 | 1 | 30.00 | 10.00 | -20.00 | -20.00 | 6.00 | 2.00 | 100.00 | 100.00 |
+| case_error+unrelated_insert | 1 | 1 | 1 | 100.00 | 0 | 0 | 20.00 | 22.00 | 2.00 | 2.00 | 4.00 | 6.00 | 100.00 | 100.00 |
+| char_typo | 2 | 2 | 2 | 100.00 | 0 | 0 | 18.00 | 27.00 | 9.00 | 9.00 | 4.00 | 7.00 | 100.00 | 100.00 |
+| ne_swap | 2 | 2 | 1 | 50.00 | 0 | 1 | 28.00 | 37.50 | 9.50 | 9.50 | 6.00 | 7.50 | 100.00 | 100.00 |
+| ne_swap+punct_delete | 1 | 1 | 1 | 100.00 | 0 | 0 | 21.00 | 65.00 | 44.00 | 44.00 | 5.00 | 13.00 | 100.00 | 100.00 |
+| num_swap | 2 | 2 | 1 | 50.00 | 0 | 1 | 47.50 | 42.50 | -5.00 | -5.00 | 7.50 | 8.50 | 100.00 | 100.00 |
+| num_swap+char_typo+case_error | 1 | 1 | 0 | 0.00 | 0 | 1 | 125.00 | 76.00 | -49.00 | -49.00 | 25.00 | 16.00 | 100.00 | 100.00 |
+| num_swap+char_typo+word_drop | 1 | 1 | 0 | 0.00 | 0 | 1 | 45.00 | 35.00 | -10.00 | -10.00 | 9.00 | 7.00 | 100.00 | 100.00 |
+| parenthetical_delete | 1 | 1 | 1 | 100.00 | 0 | 0 | 20.00 | 50.00 | 30.00 | 30.00 | 4.00 | 2.00 | 100.00 | 100.00 |
+| punct_add+ne_swap | 1 | 1 | 0 | 0.00 | 0 | 1 | 36.00 | 33.00 | -3.00 | -3.00 | 8.00 | 9.00 | 100.00 | 100.00 |
+| punct_add+sentence_truncate+sentence_delete | 2 | 2 | 0 | 0.00 | 1 | 1 | 37.50 | 25.00 | -12.50 | -12.50 | 1.50 | 1.00 | 100.00 | 100.00 |
+| punct_delete | 3 | 3 | 1 | 33.33 | 1 | 1 | 28.33 | 26.67 | -1.67 | 0.00 | 5.67 | 5.33 | 100.00 | 100.00 |
+| punct_delete+sentence_duplicate | 1 | 1 | 1 | 100.00 | 0 | 0 | 21.00 | 25.00 | 4.00 | 4.00 | 5.00 | 5.00 | 100.00 | 100.00 |
+| punct_delete+span_repeat | 2 | 2 | 1 | 50.00 | 0 | 1 | 12.50 | 11.50 | -1.00 | -1.00 | 2.50 | 3.50 | 100.00 | 100.00 |
+| sentence_delete | 2 | 2 | 0 | 0.00 | 1 | 1 | 38.50 | 28.00 | -10.50 | -10.50 | 8.50 | 6.00 | 100.00 | 100.00 |
+| sentence_delete+case_error+sentence_truncate | 2 | 2 | 1 | 50.00 | 0 | 1 | 30.00 | 27.50 | -2.50 | -2.50 | 6.00 | 5.50 | 100.00 | 100.00 |
+| sentence_delete+ne_swap+char_typo | 1 | 1 | 0 | 0.00 | 0 | 1 | 25.00 | 20.00 | -5.00 | -5.00 | 5.00 | 4.00 | 100.00 | 100.00 |
+| sentence_delete+punct_add+ne_swap | 1 | 1 | 1 | 100.00 | 0 | 0 | 20.00 | 35.00 | 15.00 | 15.00 | 4.00 | 3.00 | 100.00 | 100.00 |
+| sentence_delete+unrelated_insert | 2 | 2 | 2 | 100.00 | 0 | 0 | 22.50 | 52.50 | 30.00 | 30.00 | 2.50 | 2.50 | 100.00 | 100.00 |
+| sentence_duplicate | 3 | 3 | 3 | 100.00 | 0 | 0 | 38.33 | 45.00 | 6.67 | 5.00 | 7.67 | 9.00 | 100.00 | 100.00 |
+| sentence_truncate+punct_add | 2 | 2 | 1 | 50.00 | 0 | 1 | 25.50 | 18.55 | -6.95 | -6.95 | 5.50 | 5.00 | 100.00 | 100.00 |
+| span_repeat | 2 | 2 | 1 | 50.00 | 0 | 1 | 19.50 | 16.50 | -3.00 | -3.00 | 3.50 | 4.50 | 100.00 | 100.00 |
+| span_repeat+sentence_duplicate+ne_swap | 1 | 1 | 1 | 100.00 | 0 | 0 | 15.00 | 56.00 | 41.00 | 41.00 | 3.00 | 12.00 | 100.00 | 100.00 |
+| span_repeat+unrelated_insert+char_typo | 2 | 2 | 2 | 100.00 | 0 | 0 | 18.00 | 24.00 | 6.00 | 6.00 | 6.00 | 8.00 | 100.00 | 100.00 |
+| unrelated_insert | 2 | 2 | 1 | 50.00 | 0 | 1 | 38.50 | 35.50 | -3.00 | -3.00 | 6.50 | 3.50 | 100.00 | 100.00 |
+| unrelated_insert+ne_swap | 2 | 2 | 0 | 0.00 | 0 | 2 | 50.00 | 36.00 | -14.00 | -14.00 | 6.00 | 8.00 | 100.00 | 100.00 |
+| unrelated_insert+span_repeat | 1 | 1 | 1 | 100.00 | 0 | 0 | 14.00 | 22.00 | 8.00 | 8.00 | 6.00 | 6.00 | 100.00 | 100.00 |
+| word_drop | 3 | 3 | 1 | 33.33 | 2 | 0 | 25.00 | 28.33 | 3.33 | 0.00 | 3.67 | 4.33 | 100.00 | 100.00 |
+| word_swap | 4 | 4 | 3 | 75.00 | 0 | 1 | 29.25 | 48.75 | 19.50 | 14.50 | 6.25 | 8.75 | 100.00 | 100.00 |
+| word_swap+case_error+sentence_truncate | 1 | 1 | 0 | 0.00 | 1 | 0 | 35.00 | 35.00 | 0.00 | 0.00 | 3.00 | 3.00 | 100.00 | 100.00 |
+| word_swap+unrelated_insert+sentence_duplicate | 1 | 1 | 0 | 0.00 | 0 | 1 | 45.00 | 36.00 | -9.00 | -9.00 | 9.00 | 8.00 | 100.00 | 100.00 |
+
+##### By negative complexity (single vs random multi)
+
+| negative_complexity | n | judged | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin | mean_pos_err | mean_neg_err | pos_flagged% | neg_detect% |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| multi | 31 | 31 | 15 | 48.39 | 3 | 13 | 32.06 | 35.71 | 3.65 | 0.00 | 5.87 | 6.84 | 100.00 | 100.00 |
+| single | 29 | 29 | 15 | 51.72 | 4 | 10 | 32.14 | 34.10 | 1.97 | 2.00 | 5.66 | 5.97 | 100.00 | 100.00 |
+
+##### By source language
+
+| source_lang | n | judged | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin | mean_pos_err | mean_neg_err | pos_flagged% | neg_detect% |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| de | 9 | 9 | 4 | 44.44 | 0 | 5 | 33.56 | 30.01 | -3.54 | -10.00 | 6.00 | 6.56 | 100.00 | 100.00 |
+| en | 8 | 8 | 3 | 37.50 | 1 | 4 | 31.25 | 33.25 | 2.00 | -1.50 | 7.25 | 7.75 | 100.00 | 100.00 |
+| es | 4 | 4 | 1 | 25.00 | 0 | 3 | 39.25 | 27.75 | -11.50 | -10.00 | 8.25 | 5.75 | 100.00 | 100.00 |
+| fr | 12 | 12 | 6 | 50.00 | 2 | 4 | 28.25 | 31.08 | 2.83 | 1.00 | 3.25 | 5.08 | 100.00 | 100.00 |
+| ja | 8 | 8 | 5 | 62.50 | 2 | 1 | 24.50 | 41.25 | 16.75 | 15.00 | 3.00 | 3.75 | 100.00 | 100.00 |
+| pt | 7 | 7 | 4 | 57.14 | 0 | 3 | 43.14 | 38.43 | -4.71 | 1.00 | 8.86 | 8.14 | 100.00 | 100.00 |
+| ru | 3 | 3 | 2 | 66.67 | 1 | 0 | 25.00 | 29.00 | 4.00 | 2.00 | 5.00 | 6.33 | 100.00 | 100.00 |
+| zh | 9 | 9 | 5 | 55.56 | 1 | 3 | 33.89 | 43.33 | 9.44 | 5.00 | 6.78 | 8.22 | 100.00 | 100.00 |
+
+##### By target language
+
+| target_lang | n | judged | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin | mean_pos_err | mean_neg_err | pos_flagged% | neg_detect% |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| de | 8 | 8 | 2 | 25.00 | 1 | 5 | 35.62 | 26.88 | -8.75 | -12.50 | 2.62 | 2.38 | 100.00 | 100.00 |
+| en | 4 | 4 | 4 | 100.00 | 0 | 0 | 40.25 | 81.25 | 41.00 | 34.50 | 8.25 | 16.25 | 100.00 | 100.00 |
+| es | 7 | 7 | 4 | 57.14 | 1 | 2 | 45.43 | 49.29 | 3.86 | 2.00 | 9.43 | 10.43 | 100.00 | 100.00 |
+| fr | 7 | 7 | 3 | 42.86 | 0 | 4 | 28.86 | 22.71 | -6.14 | -3.00 | 6.00 | 4.43 | 100.00 | 100.00 |
+| ja | 5 | 5 | 2 | 40.00 | 1 | 2 | 23.20 | 24.00 | 0.80 | 0.00 | 4.80 | 4.80 | 100.00 | 100.00 |
+| pt | 8 | 8 | 6 | 75.00 | 0 | 2 | 23.62 | 25.51 | 1.89 | 6.00 | 5.62 | 6.62 | 100.00 | 100.00 |
+| ru | 11 | 11 | 6 | 54.55 | 3 | 2 | 24.36 | 32.45 | 8.09 | 5.00 | 4.00 | 3.73 | 100.00 | 100.00 |
+| zh | 10 | 10 | 3 | 30.00 | 1 | 6 | 38.70 | 37.10 | -1.60 | -4.00 | 7.10 | 7.90 | 100.00 | 100.00 |
+
+##### By anchor
+
+| anchor_id | n | judged | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin | mean_pos_err | mean_neg_err | pos_flagged% | neg_detect% |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| en:marginal-cost | 9 | 9 | 5 | 55.56 | 0 | 4 | 31.78 | 34.33 | 2.56 | 2.00 | 5.56 | 6.78 | 100.00 | 100.00 |
+| en:mount-everest | 10 | 10 | 6 | 60.00 | 1 | 3 | 21.40 | 29.81 | 8.41 | 5.00 | 4.60 | 6.70 | 100.00 | 100.00 |
+| en:poetry | 20 | 20 | 6 | 30.00 | 4 | 10 | 32.35 | 32.20 | -0.15 | -1.50 | 3.95 | 3.60 | 100.00 | 100.00 |
+| en:timothy-snyder | 11 | 11 | 8 | 72.73 | 1 | 2 | 21.91 | 26.18 | 4.27 | 5.00 | 5.55 | 6.55 | 100.00 | 100.00 |
+| en:vaccine | 10 | 10 | 5 | 50.00 | 1 | 4 | 53.80 | 55.70 | 1.90 | 2.50 | 11.00 | 11.30 | 100.00 | 100.00 |
+
+#### Source-role comparison: human translation vs BETTER as non-English source
+
+Matched triplet combos share anchor, ordered pair (s→t), positive tier and negative record; only the SOURCE text differs (human translation vs BETTER translation of the same source article). margin = negative penalty − positive penalty; diff = better-source margin − human-source margin (positive = BETTER source gives a larger margin).
+
+| scope | n_pairs | human_src_win% | better_src_win% | both_win | human_only_win | better_only_win | neither_win | mean_margin_human_src | mean_margin_better_src | mean_diff_better-human | median_diff_better-human | better_margin_higher | human_margin_higher | equal_margin |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| overall | 50.00 | 62.50 | 3 | 1 | 2 | 2 | 9.39 | 3.50 | -5.89 | 0.00 | 3 | 3 | 2 |
+| src=de | 0.00 | 50.00 | 0 | 0 | 1 | 1 | -18.45 | -2.50 | 15.95 | 15.95 | 1 | 0 | 1 |
+| src=es | 0.00 | 100.00 | 0 | 0 | 1 | 0 | -10.00 | 5.00 | 15.00 | 15.00 | 1 | 0 | 0 |
+| src=fr | 50.00 | 50.00 | 1 | 0 | 0 | 1 | 3.00 | -9.50 | -12.50 | -12.50 | 0 | 1 | 1 |
+| src=ja | 100.00 | 100.00 | 1 | 0 | 0 | 0 | 25.00 | 35.00 | 10.00 | 10.00 | 1 | 0 | 0 |
+| src=pt | 100.00 | 0.00 | 0 | 1 | 0 | 0 | 1.00 | -3.00 | -4.00 | -4.00 | 0 | 1 | 0 |
+| src=zh | 100.00 | 100.00 | 1 | 0 | 0 | 0 | 90.00 | 15.00 | -75.00 | -75.00 | 0 | 1 | 0 |
+
+- Excluded `anchor` rows (English source): 8 · unmatched human-only groups: 18 · better-only groups: 18 · unjudged matched groups: 0.
+
+#### Direct human vs BETTER translation quality (SOURCE = English anchor)
+
+delta = BETTER penalty − human penalty (negative = BETTER judged better; 0 = tie; positive = human judged better).
+
+| n | judged | mean_human_pen | med_human_pen | mean_better_pen | med_better_pen | mean_delta_b-h | med_delta_b-h | better_wins | ties | better_losses | better_win% | mean_h_err | mean_b_err | human_flagged% | better_flagged% | identical_text |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 20 | 20 | 33.60 | 30.50 | 30.41 | 28.00 | -3.19 | 0.00 | 9 | 3 | 8 | 45.00 | 6.80 | 6.05 | 100.00 | 100.00 | 3 |
+
+##### By language
+
+| lang | n | judged | mean_human_pen | med_human_pen | mean_better_pen | med_better_pen | mean_delta_b-h | med_delta_b-h | better_wins | ties | better_losses | better_win% | mean_h_err | mean_b_err | human_flagged% | better_flagged% | identical_text |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| fr | 3 | 3 | 23.67 | 16.00 | 24.00 | 25.00 | 0.33 | 1.00 | 1 | 0 | 2 | 33.33 | 5.00 | 4.00 | 100.00 | 100.00 | 0 |
+| de | 3 | 3 | 13.67 | 15.00 | 22.00 | 25.00 | 8.33 | 0.00 | 0 | 2 | 1 | 0.00 | 3.00 | 4.67 | 100.00 | 100.00 | 2 |
+| pt | 3 | 3 | 55.33 | 26.00 | 29.03 | 31.10 | -26.30 | -14.00 | 2 | 0 | 1 | 66.67 | 11.33 | 6.67 | 100.00 | 100.00 | 0 |
+| zh | 3 | 3 | 37.33 | 36.00 | 28.33 | 20.00 | -9.00 | -11.00 | 2 | 0 | 1 | 66.67 | 8.00 | 5.67 | 100.00 | 100.00 | 0 |
+| es | 3 | 3 | 30.67 | 32.00 | 37.33 | 32.00 | 6.67 | 0.00 | 1 | 1 | 1 | 33.33 | 6.67 | 8.00 | 100.00 | 100.00 | 1 |
+| ru | 3 | 3 | 41.67 | 35.00 | 36.67 | 30.00 | -5.00 | -5.00 | 2 | 0 | 1 | 66.67 | 7.00 | 6.00 | 100.00 | 100.00 | 0 |
+| ja | 2 | 2 | 32.50 | 32.50 | 38.00 | 38.00 | 5.50 | 5.50 | 1 | 0 | 1 | 50.00 | 6.50 | 8.00 | 100.00 | 100.00 | 0 |
+
+##### By anchor
+
+| anchor_id | n | judged | mean_human_pen | med_human_pen | mean_better_pen | med_better_pen | mean_delta_b-h | med_delta_b-h | better_wins | ties | better_losses | better_win% | mean_h_err | mean_b_err | human_flagged% | better_flagged% | identical_text |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| en:marginal-cost | 4 | 4 | 24.25 | 25.50 | 26.52 | 27.50 | 2.27 | 2.55 | 1 | 1 | 2 | 25.00 | 5.25 | 4.75 | 100.00 | 100.00 | 1 |
+| en:timothy-snyder | 1 | 1 | 20.00 | 20.00 | 6.00 | 6.00 | -14.00 | -14.00 | 1 | 0 | 0 | 100.00 | 4.00 | 2.00 | 100.00 | 100.00 | 0 |
+| en:mount-everest | 4 | 4 | 20.25 | 17.50 | 32.75 | 28.00 | 12.50 | 17.50 | 1 | 0 | 3 | 25.00 | 4.25 | 6.75 | 100.00 | 100.00 | 0 |
+| en:poetry | 5 | 5 | 30.80 | 35.00 | 35.80 | 32.00 | 5.00 | 1.00 | 1 | 1 | 3 | 20.00 | 6.00 | 7.00 | 100.00 | 100.00 | 1 |
+| en:vaccine | 6 | 6 | 53.33 | 42.50 | 31.00 | 25.00 | -22.33 | -17.50 | 5 | 1 | 0 | 83.33 | 10.67 | 6.33 | 100.00 | 100.00 | 1 |
+
+#### Judge vs construction gold on perturbed negatives
+
+| n_gold | judge_flagged | detect% | spearman_pen | mean_gold_pen | mean_judge_pen | mean_delta_j-g | mean_judge_errs | sev_exact% | sev_within1% |
+|---|---|---|---|---|---|---|---|---|---|
+| 60 | 60 | 100.00 | -0.01 | 9.41 | 34.94 | 25.53 | 6.42 | 51.67 | 95.00 |
+
+##### By negative op
+
+| negative_op | n_gold | judge_flagged | detect% | spearman_pen | mean_gold_pen | mean_judge_pen | mean_delta_j-g | mean_judge_errs | sev_exact% | sev_within1% |
+|---|---|---|---|---|---|---|---|---|---|---|
+| case_error | 3 | 3 | 100.00 | – | 1.00 | 23.33 | 22.33 | 2.00 | 0.00 | 33.33 |
+| case_error+char_typo | 2 | 2 | 100.00 | – | 2.00 | 95.00 | 93.00 | 19.00 | 0.00 | 100.00 |
+| case_error+ne_swap+word_drop | 1 | 1 | 100.00 | – | 11.00 | 22.00 | 11.00 | 6.00 | 100.00 | 100.00 |
+| case_error+num_swap | 1 | 1 | 100.00 | – | 6.00 | 35.00 | 29.00 | 7.00 | 100.00 | 100.00 |
+| case_error+punct_add | 1 | 1 | 100.00 | – | 1.10 | 10.00 | 8.90 | 2.00 | 0.00 | 100.00 |
+| case_error+unrelated_insert | 1 | 1 | 100.00 | – | 26.00 | 22.00 | -4.00 | 6.00 | 0.00 | 100.00 |
+| char_typo | 2 | 2 | 100.00 | – | 1.00 | 27.00 | 26.00 | 7.00 | 0.00 | 100.00 |
+| ne_swap | 2 | 2 | 100.00 | – | 5.00 | 37.50 | 32.50 | 7.50 | 100.00 | 100.00 |
+| ne_swap+punct_delete | 1 | 1 | 100.00 | – | 5.10 | 65.00 | 59.90 | 13.00 | 100.00 | 100.00 |
+| num_swap | 2 | 2 | 100.00 | – | 5.00 | 42.50 | 37.50 | 8.50 | 100.00 | 100.00 |
+| num_swap+char_typo+case_error | 1 | 1 | 100.00 | – | 7.00 | 76.00 | 69.00 | 16.00 | 100.00 | 100.00 |
+| num_swap+char_typo+word_drop | 1 | 1 | 100.00 | – | 11.00 | 35.00 | 24.00 | 7.00 | 100.00 | 100.00 |
+| parenthetical_delete | 1 | 1 | 100.00 | – | 5.00 | 50.00 | 45.00 | 2.00 | 0.00 | 100.00 |
+| punct_add+ne_swap | 1 | 1 | 100.00 | – | 5.10 | 33.00 | 27.90 | 9.00 | 100.00 | 100.00 |
+| punct_add+sentence_truncate+sentence_delete | 2 | 2 | 100.00 | – | 10.10 | 25.00 | 14.90 | 1.00 | 0.00 | 100.00 |
+| punct_delete | 3 | 3 | 100.00 | – | 0.10 | 26.67 | 26.57 | 5.33 | 0.00 | 100.00 |
+| punct_delete+sentence_duplicate | 1 | 1 | 100.00 | – | 5.10 | 25.00 | 19.90 | 5.00 | 100.00 | 100.00 |
+| punct_delete+span_repeat | 2 | 2 | 100.00 | – | 5.10 | 11.50 | 6.40 | 3.50 | 100.00 | 100.00 |
+| sentence_delete | 2 | 2 | 100.00 | – | 5.00 | 28.00 | 23.00 | 6.00 | 100.00 | 100.00 |
+| sentence_delete+case_error+sentence_truncate | 2 | 2 | 100.00 | – | 11.00 | 27.50 | 16.50 | 5.50 | 100.00 | 100.00 |
+| sentence_delete+ne_swap+char_typo | 1 | 1 | 100.00 | – | 11.00 | 20.00 | 9.00 | 4.00 | 100.00 | 100.00 |
+| sentence_delete+punct_add+ne_swap | 1 | 1 | 100.00 | – | 10.10 | 35.00 | 24.90 | 3.00 | 0.00 | 100.00 |
+| sentence_delete+unrelated_insert | 2 | 2 | 100.00 | – | 30.00 | 52.50 | 22.50 | 2.50 | 100.00 | 100.00 |
+| sentence_duplicate | 3 | 3 | 100.00 | – | 5.00 | 45.00 | 40.00 | 9.00 | 100.00 | 100.00 |
+| sentence_truncate+punct_add | 2 | 2 | 100.00 | – | 5.10 | 18.55 | 13.45 | 5.00 | 100.00 | 100.00 |
+| span_repeat | 2 | 2 | 100.00 | – | 5.00 | 16.50 | 11.50 | 4.50 | 100.00 | 100.00 |
+| span_repeat+sentence_duplicate+ne_swap | 1 | 1 | 100.00 | – | 15.00 | 56.00 | 41.00 | 12.00 | 100.00 | 100.00 |
+| span_repeat+unrelated_insert+char_typo | 2 | 2 | 100.00 | – | 31.00 | 24.00 | -7.00 | 8.00 | 0.00 | 100.00 |
+| unrelated_insert | 2 | 2 | 100.00 | – | 25.00 | 35.50 | 10.50 | 3.50 | 50.00 | 100.00 |
+| unrelated_insert+ne_swap | 2 | 2 | 100.00 | – | 30.00 | 36.00 | 6.00 | 8.00 | 0.00 | 100.00 |
+| unrelated_insert+span_repeat | 1 | 1 | 100.00 | – | 30.00 | 22.00 | -8.00 | 6.00 | 0.00 | 100.00 |
+| word_drop | 3 | 3 | 100.00 | – | 5.00 | 28.33 | 23.33 | 4.33 | 66.67 | 100.00 |
+| word_swap | 4 | 4 | 100.00 | – | 1.00 | 48.75 | 47.75 | 8.75 | 0.00 | 75.00 |
+| word_swap+case_error+sentence_truncate | 1 | 1 | 100.00 | – | 7.00 | 35.00 | 28.00 | 3.00 | 0.00 | 100.00 |
+| word_swap+unrelated_insert+sentence_duplicate | 1 | 1 | 100.00 | – | 31.00 | 36.00 | 5.00 | 8.00 | 0.00 | 100.00 |
+
+##### By negative complexity
+
+| negative_complexity | n_gold | judge_flagged | detect% | spearman_pen | mean_gold_pen | mean_judge_pen | mean_delta_j-g | mean_judge_errs | sev_exact% | sev_within1% |
+|---|---|---|---|---|---|---|---|---|---|---|
+| multi | 31 | 31 | 100.00 | 0.09 | 13.87 | 35.71 | 21.84 | 6.84 | 54.84 | 100.00 |
+| single | 29 | 29 | 100.00 | 0.06 | 4.63 | 34.10 | 29.47 | 5.97 | 48.28 | 89.66 |
+
+##### By target language
+
+| target_lang | n_gold | judge_flagged | detect% | spearman_pen | mean_gold_pen | mean_judge_pen | mean_delta_j-g | mean_judge_errs | sev_exact% | sev_within1% |
+|---|---|---|---|---|---|---|---|---|---|---|
+| de | 8 | 8 | 100.00 | 0.68 | 9.28 | 26.88 | 17.60 | 2.38 | 50.00 | 75.00 |
+| en | 4 | 4 | 100.00 | -0.32 | 2.50 | 81.25 | 78.75 | 16.25 | 25.00 | 100.00 |
+| es | 7 | 7 | 100.00 | 0.04 | 9.73 | 49.29 | 39.56 | 10.43 | 85.71 | 100.00 |
+| fr | 7 | 7 | 100.00 | 0.40 | 8.90 | 22.71 | 13.81 | 4.43 | 57.14 | 100.00 |
+| ja | 5 | 5 | 100.00 | -0.55 | 3.48 | 24.00 | 20.52 | 4.80 | 40.00 | 100.00 |
+| pt | 8 | 8 | 100.00 | 0.15 | 9.91 | 25.51 | 15.60 | 6.62 | 37.50 | 100.00 |
+| ru | 11 | 11 | 100.00 | 0.23 | 12.18 | 32.45 | 20.27 | 3.73 | 54.55 | 90.91 |
+| zh | 10 | 10 | 100.00 | -0.26 | 11.91 | 37.10 | 25.19 | 7.90 | 50.00 | 100.00 |
+
+##### Positive clean FPR by positive tier
+
+| positive_tier | n | flagged | flagged% | mean_penalty | mean_errors |
+|---|---|---|---|---|---|
+| better | 28 | 28 | 100.00 | 32.64 | 5.79 |
+| human | 32 | 32 | 100.00 | 31.62 | 5.75 |
+
+#### Limitations
+
+- Single judge pass per judge input (no repeated sampling / aggregation); temperature is fixed by reasoning_effort.
+- The judge model (gpt-6-luna) is the same model family that generated the BETTER translations: self-preference and self-consistency bias are possible.
+- Whole-document judging on very long articles (up to ~184k chars per prompt): localized errors in long texts can be under-detected; no segment alignment or sentence-level FSP loop.
+- Human translations are current Wikipedia article revisions (plain-text extracts), not CX raw-MT pairs, and are assumed clean seeds ('clean_seed_assumed'); the MQM judge nevertheless finds real errors in them.
+- No human audit of judge errors or of BETTER rows; construction-gold negatives are deterministic single- or random multi-error perturbations, not independent human MQM labels.
+- Evaluation may use a seeded stratified subset (evaluation.sample_triplets / sample_direct_pairs) instead of all triplets/direct docs; metrics cover only sampled rows and are not a full-dataset census (total/selected/excluded counts and selected ids are recorded in evaluation_sampling).
+- CJK length normalisation counts CJK characters individually via perturb.word_count; penalties are raw additive weighted counts, so length affects per-1k metrics more than raw penalty totals.
+- 5 accepted BETTER docs claimed 0 edits (identical text to the human translation): their direct human-vs-BETTER judge inputs collapse to one deduplicated call and are ties by construction.
+- Triplet rows are treated as independent samples in aggregate metrics even when they share sources/targets; the paired source_role comparison controls for anchor, language pair, positive tier and negative record.
+- Per-row provenance and judge keys refer to the unique deduplicated judge call; usage/cost is counted once per unique call.
+
+
+### 7.5 Judge vs construction gold on the 60 sampled negatives, and positive clean FPR
+
+- **Overall (n=60 gold negatives):** detection of some error 100% (60/60 flagged; penalty>0 100%); mean gold penalty **9.4067** vs mean judge penalty **34.935** (3.7138×; mean delta +25.5283); **Spearman(gold, judge) = −0.0052**; severity exact agreement **51.67%** / within one level **95.0%**; mean gold errors 1.75 vs mean judge errors 6.4167.
+- **By negative complexity:** **multi** (n=31): mean gold penalty 13.8742 vs judge 35.7129 (delta +21.8387, 2.5741×), Spearman +0.0896, exact severity 54.84% / within one level 100.0%, mean gold errors 2.4516 vs judge 6.8387; **single** (n=29): mean gold penalty 4.631 vs judge 34.1034 (delta +29.4724, 7.3642×), Spearman +0.0598, exact severity 48.28% / within one level 89.66%, mean gold errors 1.0 vs judge 5.9655. Multi negatives carry larger construction gold penalties (mean ~3× single) and the judge over-penalises them by ~2.6× vs ~7.4× for single, but detection is saturated for both.
+- **By target language (Spearman):** de +0.6806, fr +0.40, ru +0.2279, pt +0.1534, es +0.0371, zh −0.2602, en −0.3162, ja −0.5526; severity exact ranges 25.0% (en) – 85.71% (es), within one level 75.0% (de) – 100.0% (others except ru 90.91%). Full per-op / per-complexity / per-language gold tables are in §7.4.
+- **Positive clean FPR (positives are assumed-clean seeds / claimed improvements):** **60/60 flagged (100%)**; by positive tier: `human` 32/32 (100%, mean penalty 31.625, mean errors 5.75), `better` 28/28 (100%, mean penalty 32.6429, mean errors 5.7857). This reproduces the Phase-1 finding: whole-document `judge-v1` finds genuine remaining issues in Wikipedia human translations and claimed improvements, so raw judge penalty on positives is large and flag-level FPR cannot discriminate positives from perturbed negatives; the useful signal is penalty magnitude only.
+
+### 7.6 Findings — direct answers (sampled evaluation)
+
+1. **Do positives beat perturbed negatives on the blind MQM judge?** *Weakly on average, not reliably.* Positive wins **30/60 = 50.0%** (ties 7 = 11.67%, positive worse 23 = 38.33%); mean penalty 32.1 vs 34.935, mean margin **+2.835** (median +0.5); mean errors 5.7667 vs 6.4167. Every positive and negative is flagged (100% / 100%). **Multi-error negatives behave similarly to single-error negatives** in this sample: multi n=31, 15 wins / 3 ties / 13 losses (48.39% win rate, mean margin +3.6484, mean penalties 32.0645 vs 35.7129, mean errors 5.871 vs 6.8387); single n=29, 15/4/10 (51.72%, +1.9655, 32.1379 vs 34.1034, 5.6552 vs 5.9655). The judge often does not raise total penalty above the positive's baseline for either small single edits or 2–3-op multi negatives (it still reports errors on positives); multi negatives have a slightly larger mean penalty margin but a lower win rate and median margin (0.0 vs 2.0). Per-op and per-pair samples are small (most rows n≤3), so apparent extremes in §7.4 should not be over-interpreted.
+2. **Is the BETTER translation better than the human translation (direct quality vs the English anchor)?** *On average slightly yes, but not uniformly; 20 sampled docs.* Mean penalty **30.405 (BETTER) vs 33.6 (human)**, paired mean delta **−3.195** (median 0.0), **9 wins / 3 ties / 8 losses**. The 3 ties are all zero-edit identical docs (`en:marginal-cost:de`, `en:poetry:es`, `en:vaccine:de`); among the 17 edited docs: **9 wins / 0 ties / 8 losses**. By language BETTER is judged better on average in **pt** (−26.3, 2W/0T/1L), **zh** (−9.0, 2/0/1), **ru** (−5.0, 2/0/1), roughly neutral in **fr** (+0.333, 1/0/2), and worse on average in **de** (+8.333, 0/2/1), **es** (+6.667, 1/1/1), **ja** (+5.5, 1/0/1, n=2). By anchor it helps most on **Vaccine** (−22.33, 5/1/0, n=6) and **Timothy Snyder** (−14.0, 1/0/0, n=1), and is slightly negative on **Marginal cost** (+2.275, n=4), **Poetry** (+5.0, n=5) and **Mount Everest** (+12.5, n=4). Both human and BETTER are flagged 100% (mean errors 6.8 vs 6.05). Note the direct subset is 20/35 docs (stratified by target language, not by anchor), so anchor-level and small-language cells are noisy.
+3. **Does BETTER work better as the non-English source (vs human translation as source)?** *Mixed/small-n, no reliable edge.* Unpaired: human-source triplets 53.85% wins / mean margin +5.1577 (n=26) vs better-source 50.0% / +0.7692 (n=26). Paired matched combos (same positive/negative targets, only SOURCE differs; **n=8**): human-source win rate 50.0% vs better-source 62.5%; mean margin human +9.3875 vs better +3.5; mean diff (better − human) **−5.8875** (better higher in 3, human in 3, equal 2); positive penalty 29.75 vs 29.875, negative penalty 39.1375 vs 33.375. Verdict: **too few matched pairs (8) and conflicting win-rate/margin signs** to claim a clear source-role benefit.
+4. **Does BETTER work better as the positive tier (vs human translation as positive)?** *No in this triplet design.* Human positives: n=32, **62.5%** wins, mean margin **+7.875**, mean penalty 31.625, mean negative penalty 39.5. Better positives: n=28, **35.71%** wins, mean margin **−2.925**, mean penalty 32.6429, mean negative penalty 29.7179. In the paired role×tier cell `human source → better positive` the margin is strongly negative (−9.6273; 3 wins / 3 ties / 5 worse), whereas `human source → human positive` is +16.0 (11 wins, 4 worse, 73.33%). The same human positive is judged differently depending on the source text, and better positives are penalised more when paired with a human source.
+5. **Judge vs construction gold:** detection of "some error" is 100% on both negatives and positives (saturated; FPR 100%), so only penalty magnitude carries signal. Overall Spearman(gold, judge) = **−0.0052** (essentially no monotonic ranking; by target language ranges −0.5526 ja to +0.6806 de); severity exact agreement **51.67%**, within one level **95.0%**. The judge finds and describes errors in all rows and over-estimates construction-gold penalty (3.71× overall; 2.57× for multi vs 7.36× for single gold penalties). With 60 sampled negatives (single and multi mixed) and different ops/severities, per-op correlation is not estimable for most rows (`n=1` groups), and gold weight is constant within a single op.
+
+### 7.7 Phase 2 limitations
+
+- **Sampled subset, not a census:** the live evaluation judged a seeded stratified subset of **60/140 triplets and 20/35 direct docs** (`sample_seed=13`, seed/stratify config in `evaluation_sampling`); 80 triplets and 15 direct docs were excluded and never sent to the judge. Metrics describe the sample only; per-op, per-pair, per-anchor, and by-language cells are small (many n=1–3) and should not be read as full-dataset estimates. Re-running with `--sample-triplets 0 --sample-direct-pairs 0` (or different configs/seeds) evaluates all/another subset; the selection is deterministic for a given dataset/config/seed.
 - Single judge pass per input (no repeated sampling/aggregation); reasoning setting fixed (`low`).
 - Same-model judge risk: `gpt-6-luna` judges BETTER rows generated by `gpt-6-luna` (self-preference/self-consistency bias possible); no human audit.
-- Whole-document judging on very long articles (up to 184,543 prompt chars for an Everest doc): localized perturbations can be diluted by many baseline errors; no segment alignment or sentence-level FSP loop.
+- Whole-document judging on very long articles (up to ~168k prompt chars in the sampled inputs): localized perturbations can be diluted by many baseline errors; no segment alignment or sentence-level FSP loop.
 - Human translations are current Wikipedia plain-text revisions (not CX raw-MT pairs), assumed clean seeds; the judge finds real residual errors in them, so positives are not error-free.
-- Construction-gold negatives carry one deterministic error each; gold weight is constant within an op, so per-op penalty Spearman is undefined and overall correlation mixes ops/severities.
+- Construction-gold negatives now mix **single-error rows (1 gold error)** and **random multi-error rows (2–3 distinct ops, non-overlapping mapped final spans, gold errors in application order)**; gold weight varies with op/severity and multi rows have larger total gold penalty, but per-op Spearman is undefined/very low-n within single-op groups, and the judge mostly over-estimates gold penalties and tends to rate minor-gold ops as major.
 - CJK length normalisation counts CJK characters individually (`word_count`); raw additive penalty totals are not length-normalised in the main comparisons.
-- 5 accepted BETTER docs claimed 0 edits (identical text → direct ties, deduped to one judge call each); `en:timothy-snyder:pt` BETTER was accepted at char similarity 0.7518.
-- Paired source-role comparison covers only 10 matched combo groups because per-role seeding usually selects different negative ops; most source-role evidence is unpaired.
-- Triplet rows are aggregated as independent samples even when they reuse sources/targets/positives (positive targets are reused across the 2 negatives per combo); the paired source-role comparison controls for anchor, language pair, positive tier and negative record.
+- 3 selected direct docs are zero-edit identical-text BETTER rows (`en:marginal-cost:de`, `en:poetry:es`, `en:vaccine:de`) → direct ties, deduplicated to one judge call each; the remaining 17 selected edited docs have 9 wins / 8 losses.
+- Paired source-role comparison covers only 8 matched combo groups (selected subset; per-role seeding usually selects different negative ops), so most source-role evidence is unpaired and the paired comparison is low-powered.
+- Triplet rows are aggregated as independent samples even when they reuse sources/targets/positives (positive targets are reused across negatives/roles); the paired source-role comparison controls for anchor, language pair, positive tier and negative record.
 - Judge scores are deterministic functions of reported errors, but error type/severity/span assignment is model-judged; scores of the same target vary with the SOURCE text used.
-- Per-row provenance refers to the unique deduplicated judge call; usage/cost counts each unique call once.
+- Per-row provenance refers to the unique deduplicated judge call; usage/cost counts each unique call once, and 104 of the 135 sampled unique inputs were served from the persistent judge content cache at $0 (only 31 live calls billed).
 
-### 7.9 Evaluation artifacts and hashes
+### 7.8 Evaluation artifacts and hashes
 
-Location: `data/evaluations/triplets-8lang-5docs-v1/` (git-ignored); cached rerun check: `data/evaluations/triplets-8lang-5docs-v1-cached-rerun/`.
+Location: `data/evaluations/triplets-8lang-5docs-v1/` (git-ignored; regenerated for this sampled run; the prior full-run evaluation directory was moved to a temporary backup and is not part of the current artifacts). All timestamps/results below are from the live sampled run `2026-12-18T17:40:42Z`.
 
 | file | rows / bytes | sha256 |
 |---|---:|---|
-| `summary.json` | 101,380 B | `d1e4e8088a78f2f6657ef9365b4561e61718d5634123bd092964e62b27d1cfae` |
-| `usage.json` | 2,354 B | `f664892f95389ae95737210be3a368528b721389b97a739b2be7b8e6cb951225` |
-| `summary_tables.md` | 19,372 B | `0b9e1c377f7a50052fc1095312ccbeaecb7310e7e2f2f199ff531ed4614a0ba5` |
-| `results/triplets.jsonl` | 140 rows / 1,012,609 B | `ef0cf661bc5abbd1d1ada11f155eed40e4c381d98d9831f6baf3142135e580df` |
-| `results/direct_human_vs_better.jsonl` | 35 rows / 219,024 B | `45c58d7ffd09a252d45e448c0a0fad856171d3c71133bbee8cefa2ec4c3d2c20` |
-| `judge_calls.jsonl` | 263 ledger entries / 161,691 B | `fbb39296b6dd52e320ec497320239cee160b274393b47eeb469fea9a1f1394ce` |
+| `summary.json` | 177,165 B | `6b28b9ff0ab095773f1e5cc31799a085bab0482ca2e3b79dbf0d01014291fd85` |
+| `usage.json` | 41,366 B | `b066e9aa56cc5f52dc44022d1ae02f1a505d93afb27c292801ef66d14d273db5` |
+| `summary_tables.md` | 26,792 B | `078d6ad4eebddaa2025c9f9af71af71fe9aeec1da75323a51b5b09692034e9b4` |
+| `results/triplets.jsonl` | 60 rows / 477,316 B | `9908f138f1a504ee7032fb42627b447bee62724137b6024eba0eb1765d5879d9` |
+| `results/direct_human_vs_better.jsonl` | 20 rows / 134,811 B | `04ec2158f283f6c01955c4005230efbbc2f0073903284eb77beaa98d8672386b` |
+| `judge_calls.jsonl` | 31 ledger entries / 19,982 B | `9b14248bf6c7ab4d82bde266451dbc9b2088894729daad2f72eb7ecfff2882ef` |
 
-Raw result rows include per-judgment `judge_errors`, derived `judge_score`, gold fields (negatives), outcome/margin and provenance (provider/model/cached/attempts/usage/cost) for each judge key. Evaluation code/tests are committed (see §8); data/evaluation artifacts remain git-ignored.
+Raw result rows include `evaluation_sampling` (collection, configured_sample, sample_seed, stratify_by, total, selected, excluded, subset), per-judgment `judge_errors`, derived `judge_score`, gold fields (negatives, incl. `negative_complexity`/`negative_ops` on triplet rows and gold errors/scores), outcome/margin and provenance (provider/model/cached/attempts/usage/cost) for each judge key. Summary/usage/tables also carry the resolved `evaluation_sampling` block with selected IDs and per-stratum totals/selected counts.
 
-### 7.10 Joined pair-level export (`judged_pairs.jsonl`) and HF staging bundle
+### 7.9 Joined pair-level export (`judged_pairs.jsonl`) and HF staging bundle
 
-Added `synth_mqm/evaluate_triplets.py:build_judged_pairs` / `write_judged_pairs` + CLI `scripts/export_judged_pairs.py` (offline; does **not** re-run the judge) to join the rebuilt dataset with the existing evaluation artifacts:
+`synth_mqm/evaluate_triplets.py:build_judged_pairs` / `write_judged_pairs` + CLI `scripts/export_judged_pairs.py` join the current dataset with the sampled evaluation (offline; does **not** re-run the judge; supports partial/sampled results):
 
 ```powershell
 uv run python scripts\export_judged_pairs.py --dataset data\datasets\triplets-8lang-5docs-v1 `
@@ -458,12 +639,11 @@ uv run python scripts\export_judged_pairs.py --dataset data\datasets\triplets-8l
   --out data\exports\hf-triplets-8lang-5docs-v1\evaluation\judged_pairs.jsonl
 ```
 
-- **Consistency guarantees:** every occurrence is re-keyed from dataset texts with `judge_input_key(source_lang, target_lang, source_text, target_text)` and must equal its evaluation result's judge key (stale/mismatched evaluation → error); referenced candidate records must exist with matching text/lang; unjudged/failed occurrences raise (never silently dropped); repeated judge keys must agree on score/errors/request_id; duplicate usage references raise.
-- **Result:** 350 occurrences (140 triplet positive + 140 triplet negative + 35 direct human + 35 direct better) → **263 unique judged pairs** (87 duplicates collapsed), sorted by `judge_key`; **280 triplet usages + 70 direct usages**; 71 pairs have >1 usage (192×1, 61×2, 4×3, 6×4; max 4 usages/pair). Each row has `judge_key`, `judge_prompt_version` (`judge-v1`), `schema_version` (`1.0`), `source_lang`, `target_lang`, `source_text`, `target_text`, sorted unique `source_record_ids` / `candidate_record_ids`, sorted unique `usages` (`{"triplet_id","side"}` and/or `{"direct_anchor_id","target_lang","tier"}`; `target_lang` identifies the anchor×language direct doc), `judge_score`, normalized `judge_errors`, and `judge_provenance` (`request_id`, `provider`, `model`, `cached`, `attempts`, `cost_usd`, `usage`; prompts not embedded).
-- **Artifact:** `data/exports/hf-triplets-8lang-5docs-v1/evaluation/judged_pairs.jsonl` — 263 rows, **20,782,942 B**, sha256 `a52f3ec9baba122e49cf3673b9de797550846f4fcd701e9243b2c854a60ab642`; independently re-verified against the rebuilt dataset and all 350 evaluation occurrences (0 mismatches; no `gold_positive` key in dataset JSON).
-- **HF staging refreshed** (`data/exports/hf-triplets-8lang-5docs-v1/`, git-ignored; **not uploaded** — Supervisor will upload the new revision): root = rebuilt dataset files (`anchors.jsonl`, `candidates.jsonl`, `documents.jsonl`, `triplets.jsonl`, `manifest.json`, `usage.json`, `failures.jsonl`, `REPORT.md`, `LICENSE-DATA.md`, `reader.html`), `EVALUATION.md` (copy of this report), `EVALUATION_TABLES.md` (copy of `summary_tables.md`), rewritten `README.md` (HF card: new hashes/sizes, `judged_pairs` config, no-gold-positive note, `evaluation/` description), and `evaluation/` containing `judged_pairs.jsonl`, `judged_triplets.jsonl` (copy of `results/triplets.jsonl`), `judged_direct_human_vs_better.jsonl` (copy of `results/direct_human_vs_better.jsonl`), `summary.json`, `usage.json`, `summary_tables.md`, `judge_calls.jsonl`. 20 files; staging secret scan (current `.env` key value, never printed) found no leaks; `validate_triplets.py` passes on the staging root.
-- **Tests:** `tests/test_triplet_eval.py` adds 2 tests (judged-pairs dedupe/usages/fields/CLI determinism on the tiny replay fixture; rejection of stale judge keys, unjudged occurrences and changed dataset texts); suite total **83 passed**.
-- **Documentation updates:** `README.md` triplet section/dataset paragraph (no gold score on positives, gold only on perturbed negatives, `judged_pairs` export, rebuilt hashes/export hash/cost, 83 tests) and staging `README.md`.
+- **Consistency guarantees (partial-aware):** every occurrence is re-keyed from dataset texts with `judge_input_key(source_lang, target_lang, source_text, target_text)` and must equal its evaluation result's judge key (stale/mismatched evaluation → error); referenced candidate records must exist with matching text/lang; unjudged/failed occurrences raise (never silently dropped); repeated judge keys must agree on score/errors/request_id; duplicate usage references raise. For sampled/partial evaluations, result triplet IDs and direct `(anchor_id, lang)` pairs must be a subset of the dataset, must **exactly match** `evaluation_sampling` `selected_ids` from `summary.json` (top-level and `inputs` copies must agree), and unknown/stale result rows or keys are rejected. Stats include dataset totals, evaluated counts, excluded counts and `partial`.
+- **Result:** **60 evaluated triplets** (out of 140; 80 excluded) and **20 direct docs** (out of 35; 15 excluded) → 160 occurrences (60 triplet positive + 60 triplet negative + 20 direct human + 20 direct better) → **135 unique judged pairs** (25 duplicates collapsed), sorted by `judge_key`; **120 triplet usages + 40 direct usages**; 21 pairs have >1 usage (114×1, 17×2, 4×3; max 3 usages/pair); `partial=true`. Each row has `judge_key`, `judge_prompt_version` (`judge-v1`), `schema_version` (`1.0`), `source_lang`, `target_lang`, `source_text`, `target_text`, sorted unique `source_record_ids` / `candidate_record_ids`, sorted unique `usages` (`{"triplet_id","side"}` and/or `{"direct_anchor_id","target_lang","tier"}`; `target_lang` identifies the anchor×language direct doc), `judge_score`, normalized `judge_errors`, and `judge_provenance` (`request_id`, `provider`, `model`, `cached`, `attempts`, `cost_usd`, `usage`; prompts not embedded).
+- **Artifact:** `data/exports/hf-triplets-8lang-5docs-v1/evaluation/judged_pairs.jsonl` — 135 rows, **11,721,431 B**, sha256 `89ca205cec406b540bc6426a8f9e8cf563239d6767c734d8ee3bd19017d776d9`; independently re-verified against the rebuilt dataset and all 160 evaluation occurrences (0 mismatches; partial stats `60/140 triplets, 20/35 direct docs`; no `gold_positive` key in dataset JSON).
+- **HF staging refreshed** (`data/exports/hf-triplets-8lang-5docs-v1/`, git-ignored; **not uploaded** — Supervisor handles upload): 20 files = root `anchors.jsonl`, `candidates.jsonl`, `documents.jsonl`, `triplets.jsonl`, `manifest.json`, `usage.json`, `failures.jsonl`, `REPORT.md`, `LICENSE-DATA.md`, `reader.html`, rewritten HF card `README.md`, `EVALUATION.md` (copy of this report), `EVALUATION_TABLES.md` (copy of `summary_tables.md`), and `evaluation/` containing `judged_pairs.jsonl`, `judged_triplets.jsonl` (copy of sampled `results/triplets.jsonl`), `judged_direct_human_vs_better.jsonl` (copy of sampled `results/direct_human_vs_better.jsonl`), `summary.json`, `usage.json`, `summary_tables.md`, `judge_calls.jsonl`. Staging passes `validate_triplets.py` (plain and with `.env` secret scan; no leaks) and its judged-pair/hash counts match the artifacts above.
+- **Tests:** `tests/test_triplets.py` adds multi-perturbation determinism/schema/stats, quota/fallback, multi-enabled replay e2e, and validator positive/tamper tests; `tests/test_triplet_eval.py` adds evaluation config resolution/overrides, stratified-selection determinism/coverage, sampled replay metadata/only-sampled judging, partial judged-pairs export, stale/unknown/missing rejection, CLI sampling flags/config, and negative-complexity/direct stratification tests; total suite **94 passed**.
 
 ## 8. Reproduce
 
@@ -474,9 +654,11 @@ uv run ruff check synth_mqm/triplets.py synth_mqm/wikipages.py synth_mqm/cli.py 
 uv run synth-mqm build-triplets --config configs\triplets-8lang.json --backend openai --model gpt-6-luna --reasoning-effort low
 uv run python scripts\validate_triplets.py data\datasets\triplets-8lang-5docs-v1
 uv run --env-file .env python scripts\validate_triplets.py data\datasets\triplets-8lang-5docs-v1
+uv run python scripts\validate_dataset.py data\datasets\triplets-8lang-5docs-v1
 uv run python scripts\export_dataset.py data\datasets\triplets-8lang-5docs-v1
-uv run python scripts\evaluate_triplets.py --dataset data\datasets\triplets-8lang-5docs-v1 --backend openai --model gpt-6-luna --reasoning-effort low --concurrency 6 --out-dir data\evaluations\triplets-8lang-5docs-v1 --max-cost-usd 2.0
-# cached rerun (0 new calls, $0; separate out-dir so the live usage/cost stays canonical)
-uv run python scripts\evaluate_triplets.py --dataset data\datasets\triplets-8lang-5docs-v1 --backend openai --model gpt-6-luna --reasoning-effort low --concurrency 6 --out-dir data\evaluations\triplets-8lang-5docs-v1-cached-rerun --max-cost-usd 2.0
+uv run python scripts\evaluate_triplets.py --dataset data\datasets\triplets-8lang-5docs-v1 --config configs\triplets-8lang.json --backend openai --model gpt-6-luna --reasoning-effort low --concurrency 6 --out-dir data\evaluations\triplets-8lang-5docs-v1 --max-cost-usd 2.0
+# sampling CLI overrides (all = 0 or negative; --no-stratify disables strata):
+#   --sample-triplets 60 --sample-direct-pairs 20 --sample-seed 13 [--no-stratify]
 uv run python scripts\export_judged_pairs.py --dataset data\datasets\triplets-8lang-5docs-v1 --evaluation data\evaluations\triplets-8lang-5docs-v1 --out data\exports\hf-triplets-8lang-5docs-v1\evaluation\judged_pairs.jsonl
+uv run python scripts\validate_triplets.py data\exports\hf-triplets-8lang-5docs-v1
 ```
