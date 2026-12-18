@@ -1157,3 +1157,60 @@ def test_judged_pairs_partial_rejects_stale_unknown_and_missing(tmp_path):
     (e / "summary.json").write_text(json.dumps(summ, ensure_ascii=False), encoding="utf-8")
     with pytest.raises(ValueError, match="evaluation_sampling selected direct docs"):
         build_judged_pairs(d, e)
+
+
+def test_eval_negative_injected_error_count_breakdowns(tmp_path):
+    """Result rows + summary triplet/gold breakdowns include injected-error-count groups."""
+    d = _make_tiny_dataset(tmp_path)
+    # Turn t1 into a 2-error and t2 into a 3-error multi negative (texts unchanged -> same replay keys).
+    trips = [json.loads(line) for line in (d / "triplets.jsonl").open(encoding="utf-8")]
+    for t in trips:
+        if t["triplet_id"] == "t1":
+            t["negative_complexity"] = "multi"
+            t["negative_ops"] = ["char_typo", "word_drop"]
+            t["n_injected_errors"] = 2
+            t["negative_op"] = "char_typo+word_drop"
+        elif t["triplet_id"] == "t2":
+            t["negative_complexity"] = "multi"
+            t["negative_ops"] = ["char_typo", "word_drop", "num_swap"]
+            t["n_injected_errors"] = 3
+            t["negative_op"] = "char_typo+word_drop+num_swap"
+    with (d / "triplets.jsonl").open("w", encoding="utf-8") as fh:
+        for t in trips:
+            fh.write(json.dumps(t, ensure_ascii=False) + "\n")
+
+    out = tmp_path / "eval_ec"
+    summary = evaluate_triplet_dataset(d, _replay_backend(tmp_path), model="replay-test", concurrency=2, out_dir=out)
+    trip_rows = [json.loads(line) for line in (out / "results" / "triplets.jsonl").open(encoding="utf-8")]
+    by_tid = {r["triplet_id"]: r for r in trip_rows}
+    assert by_tid["t1"]["negative_injected_error_count"] == 2
+    assert by_tid["t2"]["negative_injected_error_count"] == 3
+    assert by_tid["t6"]["negative_injected_error_count"] == 1
+    assert all(r["negative_injected_error_count"] == len(r["negative_ops"]) for r in trip_rows)
+
+    tr = summary["triplets"]
+    by_ec = {r["negative_injected_error_count"]: r for r in tr["by_negative_injected_error_count"]}
+    assert set(by_ec) == {1, 2, 3}
+    assert (by_ec[1]["n"], by_ec[2]["n"], by_ec[3]["n"]) == (6, 1, 1)
+    assert sum(r["n"] for r in by_ec.values()) == tr["rows"] == 8
+    assert sum(r["judged"] for r in by_ec.values()) == tr["judged"] == 8
+    assert sum(r["positive_wins"] for r in by_ec.values()) == tr["overall"]["positive_wins"] == 7
+    assert sum(r["ties"] for r in by_ec.values()) == tr["overall"]["ties"] == 1
+    assert by_ec[2]["positive_wins"] == 1 and by_ec[3]["positive_wins"] == 1
+    assert by_ec[1]["n"] == 6 and by_ec[1]["judged"] == 6
+
+    gold_ec = {r["negative_injected_error_count"]: r for r in tr["gold_agreement"]["by_negative_injected_error_count"]}
+    assert set(gold_ec) == {1, 2, 3}
+    assert (gold_ec[1]["n_gold_error"], gold_ec[2]["n_gold_error"], gold_ec[3]["n_gold_error"]) == (6, 1, 1)
+    assert sum(r["n_gold_error"] for r in gold_ec.values()) == tr["gold_agreement"]["n_occurrences"] == 8
+    assert tr["gold_agreement"]["n_judged"] == 8
+    assert gold_ec[1]["n_flagged"] == 6 and gold_ec[2]["n_flagged"] == 1 and gold_ec[3]["n_flagged"] == 1
+    assert all(r["detection_rate_pct"] == 100.0 for r in gold_ec.values())
+
+    md = (out / "summary_tables.md").read_text(encoding="utf-8")
+    assert "### By negative error count (injected errors)" in md
+    assert "### By negative complexity (single vs multi)" in md
+    assert "### By negative error count\n" in md
+    assert md == triplet_summary_to_markdown(summary)
+    usage = json.loads((out / "usage.json").read_text(encoding="utf-8"))
+    assert usage["inputs"]["unique_judge_inputs"] == summary["inputs"]["unique_judge_inputs"]

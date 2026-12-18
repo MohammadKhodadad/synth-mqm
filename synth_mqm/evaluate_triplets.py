@@ -1235,7 +1235,7 @@ def evaluate_triplet_dataset(
             "The judge model (gpt-6-luna) is the same model family that generated the BETTER translations: self-preference and self-consistency bias are possible.",
             "Whole-document judging on very long articles (up to ~184k chars per prompt): localized errors in long texts can be under-detected; no segment alignment or sentence-level FSP loop.",
             "Human translations are current Wikipedia article revisions (plain-text extracts), not CX raw-MT pairs, and are assumed clean seeds ('clean_seed_assumed'); the MQM judge nevertheless finds real errors in them.",
-            "No human audit of judge errors or of BETTER rows; construction-gold negatives are deterministic single- or random multi-error perturbations, not independent human MQM labels.",
+            "No human audit of judge errors or of BETTER rows; construction-gold negatives are deterministic per-error-count perturbations (single- and multi-error, n distinct ops with non-overlapping mapped spans), not independent human MQM labels.",
             "Evaluation may use a seeded stratified subset (evaluation.sample_triplets / sample_direct_pairs) instead of all triplets/direct docs; metrics cover only sampled rows and are not a full-dataset census (total/selected/excluded counts and selected ids are recorded in evaluation_sampling).",
             "CJK length normalisation counts CJK characters individually via perturb.word_count; penalties are raw additive weighted counts, so length affects per-1k metrics more than raw penalty totals.",
             "5 accepted BETTER docs claimed 0 edits (identical text to the human translation): their direct human-vs-BETTER judge inputs collapse to one deduplicated call and are ties by construction.",
@@ -1787,7 +1787,7 @@ def triplet_summary_to_markdown(summary: dict[str, Any]) -> str:
     lines.append("")
     lines.append(_triplet_table(tr["by_negative_op"], ["negative_op"], ["negative_op"]))
     lines.append("")
-    lines.append("### By negative complexity (single vs random multi)")
+    lines.append("### By negative complexity (single vs multi)")
     lines.append("")
     lines.append(_triplet_table(tr.get("by_negative_complexity") or [], ["negative_complexity"], ["negative_complexity"]))
     lines.append("")

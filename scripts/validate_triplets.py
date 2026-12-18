@@ -1212,14 +1212,56 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append("manifest negatives.multi_perturbation.mode must be 'counts' in counts mode")
             if mneg.get("enabled") != exp_enabled:
                 errors.append("manifest negatives.multi_perturbation.enabled != config.multi_perturbation.enabled")
+            exp_counts = mcfg.get("counts")
+            if negs.get("mode") != "counts":
+                errors.append("manifest negatives.mode must be 'counts' in counts mode")
+            if mneg.get("counts") != exp_counts:
+                errors.append("manifest negatives.multi_perturbation.counts != config.multi_perturbation.counts")
+            if negs.get("counts_config") != exp_counts:
+                errors.append("manifest negatives.counts_config != config.multi_perturbation.counts")
             per_n = mneg.get("per_n")
             if not isinstance(per_n, dict):
                 errors.append("manifest negatives.multi_perturbation.per_n missing")
                 per_n = {}
             elif counts_valid is not None and set(per_n) != set(counts_valid):
                 errors.append("manifest negatives.multi_perturbation.per_n keys != config counts keys")
-            if "per_n" in negs and negs.get("per_n") != per_n:
+            if negs.get("per_n") != per_n:
                 errors.append("manifest negatives.per_n != multi_perturbation.per_n")
+            # Summary mirrors must equal sums derived from per_n and actual perturbed rows.
+            sum_gen = 0
+            sum_gen_single = 0
+            sum_gen_multi = 0
+            for n_key, st in per_n.items():
+                if not isinstance(st, dict):
+                    continue
+                g = st.get("generated")
+                if not isinstance(g, int) or isinstance(g, bool):
+                    continue
+                sum_gen += g
+                if str(n_key) == "1":
+                    sum_gen_single += g
+                elif str(n_key).isdigit() and int(n_key) >= 2:
+                    sum_gen_multi += g
+            actual_single_rows = sum(1 for r in pert_rows if r.get("n_injected_errors") == 1)
+            actual_multi_rows = sum(
+                1 for r in pert_rows
+                if isinstance(r.get("n_injected_errors"), int) and not isinstance(r.get("n_injected_errors"), bool)
+                and r.get("n_injected_errors") >= 2
+            )
+            if mneg.get("total_generated") != sum_gen:
+                errors.append("manifest negatives.multi_perturbation.total_generated != sum(per_n.generated)")
+            if mneg.get("total_generated") != len(pert_rows):
+                errors.append("manifest negatives.multi_perturbation.total_generated != actual perturbed rows")
+            if mneg.get("total_generated_single") != sum_gen_single:
+                errors.append("manifest negatives.multi_perturbation.total_generated_single != sum(per_n[n=1].generated)")
+            if mneg.get("total_generated_single") != actual_single_rows:
+                errors.append("manifest negatives.multi_perturbation.total_generated_single != actual single rows")
+            if mneg.get("total_generated_multi") != sum_gen_multi:
+                errors.append("manifest negatives.multi_perturbation.total_generated_multi != sum(per_n[n>=2].generated)")
+            if mneg.get("total_generated_multi") != actual_multi_rows:
+                errors.append("manifest negatives.multi_perturbation.total_generated_multi != actual multi rows")
+            if mneg.get("base_rows_total") != len(base_rows_all):
+                errors.append("manifest negatives.multi_perturbation.base_rows_total != base rows count")
             if not exp_enabled:
                 if pert_rows:
                     errors.append("counts mode enabled=false must have no perturbed rows")

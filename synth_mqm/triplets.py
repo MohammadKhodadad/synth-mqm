@@ -22,7 +22,7 @@ MediaWiki API; human translations are current Wikipedia article revisions, plain
   ops (no repetition) in canonical ``multi_perturbation.ops`` order; each n is configured as
   ``"all"`` (exhaustive unordered op-subset enumeration) or a numeric count N (seeded round-robin
   sample without replacement, honest shortfall/exhausted). Legacy configs without ``counts`` keep
-  the historical per-op single pool plus ``count`` random multi rows (k in
+  the historical per-op single pool plus ``count`` legacy-mode multi rows (k in
   ``[min_errors, max_errors]``).
 * Triplet sampling: ordered language pairs ``s -> t`` (s != t) are sampled deterministically and
   balanced across anchors (``triplets.pairs_per_anchor`` per anchor). For each pair:
@@ -138,7 +138,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "multi_perturbation": {
         "enabled": False,
         # Legacy mode (counts absent/None): per-op single pool from triplets.negative_ops plus
-        # `count` random multi rows with k in [min_errors, max_errors].
+        # `count` legacy-mode multi rows with k in [min_errors, max_errors].
         # Counts mode (`counts` object): per-n map n -> "all" | non-negative int.
         "counts": None,
         "count": 0,
@@ -152,7 +152,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "positive_tiers": ["human", "better"],
         "pairs_per_anchor": 4,
         "negatives_per_positive": 2,
-        # Number of random multi-error negatives per (pair, source_role, positive_tier) combo
+        # Number of multi-error negatives selected from the n>=2 pool per (pair, source_role, positive_tier) combo
         # (0 = all single negatives; backward compatible).
         "multi_negatives_per_positive": 0,
         "negative_ops": list(DEFAULT_NEGATIVE_OPS),
@@ -939,7 +939,7 @@ def build_multi_negative_rows(
     pools_by_lang: dict[str, dict[str, dict[str, list[str]]]] | None = None,
     existing_single_rows: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Random deterministic multi-error negatives: `count` rows spread across all base rows.
+    """Legacy deterministic multi-error negatives: `count` rows spread across all base rows.
 
     The base rows (human for all 8 languages + better for non-English = 75 in the live config) are
     shuffled with ``random.Random(f"{mseed}:multi_negative_bases")`` and visited round-robin in
@@ -1064,7 +1064,7 @@ def build_multi_negative_rows(
                 "candidate_text": final_text, "base_text": base_text, "base_record_id": base["record_id"],
                 "annotations": {
                     "label_status": "gold_by_construction", "errors": errs, "scores": scores,
-                    "note": f"Deterministic random {k}-error multi-perturbation of {base['record_id']} combining k={k} "
+                    "note": f"Deterministic {k}-error multi-perturbation of {base['record_id']} combining k={k} "
                             f"distinct ops ({op_label}); gold errors mapped to final spans with no overlapping spans; "
                             "gold by construction.",
                 },
@@ -1119,7 +1119,7 @@ def build_multi_negative_rows(
         "per_base_counts": {bid: int(per_base_counts.get(bid, 0)) for bid in base_ids},
         "per_base_attempts": {bid: int(per_base_attempts.get(bid, 0)) for bid in base_ids},
         "passes_completed": passes, "pool_sizes": pool_sizes, "by_lang": by_lang,
-        "note": "Random deterministic multi-error negatives: seeded round-robin visits over shuffled base rows; each "
+        "note": "Legacy deterministic multi-error negatives: seeded round-robin visits over shuffled base rows; each "
                 "row combines k distinct ops (k in [min_errors, max_errors]) with unchanged-region span mapping and "
                 "non-overlapping gold spans; failed/conflicting attempts are counted in skip_counts.",
     })
@@ -1988,7 +1988,7 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
         negatives_info["multi_pool_sizes"] = multi_info.get("pool_sizes", {})
         negatives_info["note"] = (
             "Deterministic perturbations with gold-by-construction MQM errors. Single-error negatives: every configured op "
-            "per base row (ops that cannot apply are skipped and recorded in by_lang). Random multi-error negatives: seeded "
+            "per base row (ops that cannot apply are skipped and recorded in by_lang). Legacy multi-error negatives: seeded "
             "round-robin over base rows, k distinct ops per row (k in [min_errors, max_errors]) with unchanged-region span "
             "mapping and non-overlapping gold spans; requested/generated/shortfall/skips/distributions are in "
             "multi_perturbation. Positives (human/better) carry no gold MQM scores."
@@ -2411,7 +2411,31 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
     lines.append(f"- **English anchor:** `{manifest['anchor_lang']}` — English is the clean anchor reference (`role='anchor'`, `label_status='anchor_reference'`) and is used **only** to generate BETTER translations for the other languages. There is **no BETTER row for English**, and English only appears as source role `anchor` and positive tier `human`.")
     lines.append(f"- **Non-English source roles:** `human` or `better` (configured: {', '.join(manifest['config']['source_roles'])}); **positive tiers:** `human` or `better` (configured: {', '.join(manifest['config']['positive_tiers'])}), filtered by availability per doc/language.")
     lines.append(f"- **Anchors:** {manifest['counts']['total_anchors']} · **documents:** {manifest['counts']['total_documents']} (anchor × language) · **candidate rows:** {manifest['counts']['total_candidates']} · **triplets:** {manifest['counts']['total_triplets']}")
-    lines.append("- **Gold MQM annotations/scores exist ONLY on perturbed negatives** — single-error (deterministic ops) and random multi-error (2-3 distinct ops, non-overlapping mapped spans) rows in `candidates.jsonl`, and `triplets.jsonl` `gold_negative`. Positive candidates (`human`/`better`, including the English anchor) carry `annotations.errors: []` and `annotations.scores: null`: they are assumed-clean/claimed reference texts, **not** gold MQM annotations (blind evaluation found residual background errors in every language). There is no `gold_positive` field.")
+    if negs.get("mode") == "counts":
+        _mneg_top = negs.get("multi_perturbation") or {}
+        _pn_top = _mneg_top.get("per_n") or {}
+        _counts_bits = ", ".join(
+            f"n={n}: {st.get('generated')} rows ({st.get('mode')}={st.get('value')})"
+            for n, st in sorted(_pn_top.items(), key=lambda kv: int(kv[0]))
+            if isinstance(st, dict)
+        )
+        lines.append(
+            "- **Gold MQM annotations/scores exist ONLY on perturbed negatives** — deterministic single-error (n=1 all "
+            "valid single-op perturbations) and multi-error (n>=2, n distinct ops composed with non-overlapping mapped spans; "
+            f"counts mode per-error-count config: {_counts_bits}) rows in `candidates.jsonl`, and `triplets.jsonl` `gold_negative`. "
+            "Positive candidates (`human`/`better`, including the English anchor) carry `annotations.errors: []` and "
+            "`annotations.scores: null`: they are assumed-clean/claimed reference texts, **not** gold MQM annotations "
+            "(blind evaluation found residual background errors in every language). There is no `gold_positive` field."
+        )
+    else:
+        lines.append(
+            "- **Gold MQM annotations/scores exist ONLY on perturbed negatives** — deterministic single-error (deterministic ops) "
+            "and multi-error (legacy count/range mode: k distinct ops in [min_errors, max_errors], non-overlapping mapped spans) "
+            "rows in `candidates.jsonl`, and `triplets.jsonl` `gold_negative`. Positive candidates (`human`/`better`, including the "
+            "English anchor) carry `annotations.errors: []` and `annotations.scores: null`: they are assumed-clean/claimed reference "
+            "texts, **not** gold MQM annotations (blind evaluation found residual background errors in every language). There is no "
+            "`gold_positive` field."
+        )
     lines.append(f"- License: {manifest['license']} — see `LICENSE-DATA.md` and per-record URLs/revision ids.")
     lines.append("")
     lines.append("## Data source: current Wikipedia article revisions (not CX)")
@@ -2518,7 +2542,7 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
              for n, st in sorted(per_n.items(), key=lambda kv: int(kv[0]))],
         ))
         lines.append("")
-        lines.append("### Multi-error negatives (random multi-perturbation)")
+        lines.append("### Multi-error negatives (per-error-count config)")
         lines.append("")
         lines.append(f"- Enabled: `{mcfg.get('enabled')}` · counts: `{json.dumps(mneg.get('counts') or mcfg.get('counts') or {}, ensure_ascii=False)}` · "
                      f"total generated: `{mneg.get('total_generated')}` (single `{mneg.get('total_generated_single')}`, multi `{mneg.get('total_generated_multi')}`)")
@@ -2541,7 +2565,7 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
         lines.append("")
         lines.append("Skipped counts by op (unavailable / non-prose / duplicate) are recorded in `manifest.json` → `negatives.by_lang` and example skips in `negatives.skipped_examples`.")
         lines.append("")
-        lines.append("### Multi-error negatives (random multi-perturbation)")
+        lines.append("### Multi-error negatives (legacy count/range mode)")
         lines.append("")
         lines.append("Multi-error negatives are composed on a single base row by applying `k` distinct ops sequentially "
                      "(`k` in `[min_errors, max_errors]`), mapping earlier gold error spans through the unchanged prefix/suffix "

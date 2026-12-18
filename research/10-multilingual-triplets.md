@@ -25,7 +25,7 @@ This lets Phase 2 compare `human` vs `better` both as translation quality agains
 
 **Why `human` translations are current Wikipedia article revisions (not CX):** CX published-translation dumps only cover a handful of language pairs and lag current Wikipedia; for 8 languages (including zh/ja/ru) the only uniform, attributable human translation of the same source article is the current article revision in each language wiki. The pipeline therefore acquires plain-text Wikipedia extracts via the MediaWiki API and records per-language URL, revision id, revision timestamp and retrieval time for every document and every triplet.
 
-**Per-error-count negatives are the default config.** `multi_perturbation` is `{"enabled": true, "counts": {"1": "all", "2": 1000, "3": 500, "4": 250}, "ops": [14 ops incl. punct_add], "seed": 13}` and `triplets.negative_ops` is unified to the same 14-op list. Counts keys are positive integer strings `"1"`..`"n"` (`n <= len(ops)`); values are `"all"` or non-negative integers (`0` = none). A numeric N is a target count across all bases, not per base; `"all"` has no cap and should be used carefully for large n because of combinatorial growth (`C(14,5)=2002` op subsets per base; default only n=1 is `"all"`). Config validation rejects unknown/duplicate keys, non-canonical keys (`"01"`, `"0"`, non-integers), keys `n > len(ops)`, bad values, duplicate/unknown/excluded ops, and combining `counts` with legacy `count`/`min_errors`/`max_errors` in the same config; duplicate JSON keys are rejected on load. If raw config omits `triplets.negative_ops` in counts mode it is auto-unified to `multi_perturbation.ops`; if specified differently the config is rejected. **Legacy configs** without `counts` (old `count`/`min_errors`/`max_errors`, no `counts`) remain supported: old per-op single pool from `triplets.negative_ops`, plus `count` random multi rows with k in `[min_errors, max_errors]` (deprecated; documented in code/report). `enabled=false` in counts mode disables count-driven negative generation entirely; in legacy mode it only disables multi rows (single pool remains). Unit tests call the counts generator directly with config-like dicts, while production validation normalizes keys.
+**Per-error-count negatives are the default config.** `multi_perturbation` is `{"enabled": true, "counts": {"1": "all", "2": 1000, "3": 500, "4": 250}, "ops": [14 ops incl. punct_add], "seed": 13}` and `triplets.negative_ops` is unified to the same 14-op list. Counts keys are positive integer strings `"1"`..`"n"` (`n <= len(ops)`); values are `"all"` or non-negative integers (`0` = none). A numeric N is a target count across all bases, not per base; `"all"` has no cap and should be used carefully for large n because of combinatorial growth (`C(14,5)=2002` op subsets per base; default only n=1 is `"all"`). Config validation rejects unknown/duplicate keys, non-canonical keys (`"01"`, `"0"`, non-integers), keys `n > len(ops)`, bad values, duplicate/unknown/excluded ops, and combining `counts` with legacy `count`/`min_errors`/`max_errors` in the same config; duplicate JSON keys are rejected on load. If raw config omits `triplets.negative_ops` in counts mode it is auto-unified to `multi_perturbation.ops`; if specified differently the config is rejected. **Legacy configs** without `counts` (old `count`/`min_errors`/`max_errors`, no `counts`) remain supported: old per-op single pool from `triplets.negative_ops`, plus `count` legacy multi rows with k in `[min_errors, max_errors]` (deprecated; documented in code/report). `enabled=false` in counts mode disables count-driven negative generation entirely; in legacy mode it only disables multi rows (single pool remains). Unit tests call the counts generator directly with config-like dicts, while production validation normalizes keys.
 
 **`untranslated_insert` is excluded** from both single and multi negative pools: it inserts a fragment of the *source* language into the target, which is ill-defined for arbitrary `s→t` pairs (e.g. `zh→ja` or `fr→de`) and would require a source-aware implementation. Config validation rejects it explicitly; the unified live op list has 14 ops (adding `punct_add` to the historical 13).
 
@@ -84,7 +84,7 @@ New/changed files:
 - `configs/triplets-8lang.json` — the 8-language 5-anchor config (seed 13, pairs_per_anchor 4, negatives_per_positive 2, unified 14-op `negative_ops` incl. `punct_add`; **`multi_perturbation`**: `enabled=true`, `counts={"1":"all","2":1000,"3":500,"4":250}`, 14 ops, `seed=13`; `multi_negatives_per_positive=1`; `evaluation`: sample_triplets 60/sample_direct_pairs 20/sample_seed 13/4 strata keys; LLM `gpt-6-luna` reasoning `low`, sync `openai`, concurrency 4, improve max output 8000, semantic retries 2).
 - `tests/test_triplets.py` — **19 offline tests** (config validation incl. counts/legacy modes, duplicate JSON keys, unified ops, bad keys/values/legacy combinations; sampling determinism/balance; CJK/Russian perturbations; mocked acquisition + cache reuse + substitution + 429 backoff; replay e2e with one rejected language; `--no-llm`; legacy multi-perturbation determinism/schema/stats; negative quota/fallback selection; legacy multi-enabled e2e + validator; counts-mode `all`/numeric/no-repetition/shortfall/exhausted/N=0/disabled determinism tests; counts-mode e2e replay + validator + report/reader; validator positive + legacy/counts tamper cases; deterministic export).
 - `synth_mqm/evaluate_triplets.py` + `scripts/evaluate_triplets.py` — evaluation config resolution (`resolve_evaluation_config`/`normalize_evaluation_config`: defaults < manifest < `--config` < CLI overrides), deterministic stratified subset selector (`select_stratified`: seeded within-stratum shuffle + round-robin over seeded-shuffled strata), sampling metadata in summary/usage/tables/results, `by_negative_complexity` + `by_negative_injected_error_count` breakdowns, partial `build_judged_pairs` consistency checks; `scripts/export_judged_pairs.py` reports partial counts.
-- `tests/test_triplet_eval.py` — 18 offline tests (blindness/dedupe, config resolution/overrides, stratified selection determinism/coverage, sampled replay metadata/only-sampled judging, full replay metrics, failure/budget guards, source-role comparison, partial judged-pairs export, stale/unknown/missing rejection, CLI sampling flags/config, judged-pairs export full).
+- `tests/test_triplet_eval.py` — 19 offline tests (blindness/dedupe, config resolution/overrides, stratified selection determinism/coverage, sampled replay metadata/only-sampled judging, full replay metrics, failure/budget guards, source-role comparison, partial judged-pairs export, stale/unknown/missing rejection, CLI sampling flags/config, judged-pairs export full).
 
 Reference rows and BETTER:
 - human row per anchor×language: `record_id="<anchor_id>:<lang>:human"`, `candidate_kind="human"`, `base_tier="human"`; en `role="anchor"` / `anchor_reference`; non-en `role="human"` / `clean_seed_assumed`; `annotations={"label_status", "errors": [], "scores": null, "note": ...}` — **no constructed gold MQM score** (positives are assumed-clean references; the blind judge found residual background errors in every language, so a constructed gold score was dropped: zeros would misrepresent them). The note says this explicitly.
@@ -117,7 +117,7 @@ Command (live, synchronous, no Batch API):
 uv run synth-mqm build-triplets --config configs\triplets-8lang.json --backend openai --model gpt-6-luna --reasoning-effort low
 ```
 
-- **Artifact:** `data/datasets/triplets-8lang-5docs-v1/` — current artifact rebuilt `2026-12-18T19:08:07Z` (elapsed `873.06 s` / log `875.5 s`, **0 new API calls**, cost **$0.00000000**, 35/35 BETTER responses from the LLM content cache), pipeline v0.2.0, schema 1.0, seed 13. The dataset history: original live build `2026-12-17T21:08:26Z` (elapsed 1081.7 s, cost $0.10111464); `2026-12-18T07:39:43Z` cached rebuild dropped the zero-score baseline on `human` positives; `2026-12-18T17:39:55Z` added 80 random multi-error negatives; **this build replaces the single count with per-error-count generation** (`counts`: `1: all`, `2: 1000`, `3: 500`, `4: 250`; unified 14-op pool). `documents.jsonl` (1,383,431 B, sha256 `1b02db77…33b1`), `anchors.jsonl` (11,235 B, `b4bd1d5a…40a5`), `usage.json` (17,967 B, `4ac72aeb…07ff`) and `LICENSE-DATA.md` (1,041 B, `4a0bd70c…1537`) are byte-identical to the previous artifact; `candidates.jsonl`, `triplets.jsonl`, `manifest.json`, `REPORT.md` and `reader.html` changed. Cost history: only the original live BETTER run cost money ($0.10111464); all cached rebuilds cost $0.
+- **Artifact:** `data/datasets/triplets-8lang-5docs-v1/` — current artifact rebuilt `2026-12-18T19:08:07Z` (elapsed `873.06 s` / log `875.5 s`, **0 new API calls**, cost **$0.00000000**, 35/35 BETTER responses from the LLM content cache), pipeline v0.2.0, schema 1.0, seed 13. The dataset history: original live build `2026-12-17T21:08:26Z` (elapsed 1081.7 s, cost $0.10111464); `2026-12-18T07:39:43Z` cached rebuild dropped the zero-score baseline on `human` positives; `2026-12-18T17:39:55Z` added 80 multi-error negatives (legacy count mode); **this build replaces the single count with per-error-count generation** (`counts`: `1: all`, `2: 1000`, `3: 500`, `4: 250`; unified 14-op pool). `documents.jsonl` (1,383,431 B, sha256 `1b02db77…33b1`), `anchors.jsonl` (11,235 B, `b4bd1d5a…40a5`), `usage.json` (17,967 B, `4ac72aeb…07ff`) and `LICENSE-DATA.md` (1,041 B, `4a0bd70c…1537`) are byte-identical to the previous artifact; `candidates.jsonl`, `triplets.jsonl`, `manifest.json`, `REPORT.md` and `reader.html` changed. Cost history: only the original live BETTER run cost money ($0.10111464); all cached rebuilds cost $0.
 - **Config:** `languages=["en","fr","de","pt","es","zh","ja","ru"]`, `source_roles=["human","better"]`, `positive_tiers=["human","better"]`, `pairs_per_anchor=4`, `negatives_per_positive=2`, **unified `triplets.negative_ops` = `multi_perturbation.ops` = 14 ops** (`char_typo`, `word_drop`, `word_swap`, `punct_delete`, `punct_add`, `sentence_delete`, `sentence_duplicate`, `sentence_truncate`, `span_repeat`, `num_swap`, `case_error`, `ne_swap`, `parenthetical_delete`, `unrelated_insert`; no `untranslated_insert`); **`multi_perturbation`**: `enabled=true`, `counts={"1":"all","2":1000,"3":500,"4":250}`, 14 ops, `seed=13`; **`triplets.multi_negatives_per_positive=1`**; **`evaluation`**: `sample_triplets=60`, `sample_direct_pairs=20`, `sample_seed=13`, `stratify_by=["source_role","positive_tier","negative_complexity","target_lang"]`; `llm.backend=openai`, `model=gpt-6-luna`, `reasoning_effort=low`, `concurrency=4`, `improve_max_output_tokens=8000`, `max_semantic_retries=2`, acquisition `min_words=100`, `max_words=26000`, `min_interval_sec=2.0`.
 - **Anchors / documents:** 5 anchors × 8 languages = **40 documents**; requested = selected = `Marginal cost` (Business & economics), `Timothy Snyder` (History), `Mount Everest` (Geography & environment), `Poetry` (Literature & writing), `Vaccine` (Medicine & Health); **no substitutions, no rejected titles**. Snapshot `2026-12-17`; retrieved `2026-12-17T20:29:51Z … 2026-12-17T20:49:13Z`; revision timestamps `2023-11-10T03:34:50Z … 2026-12-17T17:31:35Z`. The build reused the raw cache (`fetch_stats`: 0 HTTP requests, 5 langlink cache hits, 40 page cache hits).
 - **Revision ids** (`en / fr / de / pt / es / zh / ja / ru`; full titles/URLs/timestamps in `manifest.acquisition.pages` and `documents.jsonl`):
@@ -146,10 +146,10 @@ uv run synth-mqm build-triplets --config configs\triplets-8lang.json --backend o
   - `anchors.jsonl`: 5 rows, 11,235 B, `b4bd1d5abc59a01392371c1eab9359632388f1de2f07027ddfeb9002848940a5` (byte-identical)
   - `candidates.jsonl`: 2767 rows, 193,509,085 B, `e2d517025af43b2226a9a949a4795399b79bd39c979faaaf6486675c0211f029`
   - `triplets.jsonl`: 140 rows, 15,505,229 B, `3ee19f77d40b3a2bfa1a1f594a968e66fc834cf5e1ea2bb2152362790d2d94ab`
-  - Other files: `manifest.json` 1,155,438 B (sha256 `b4670d23448395779c58f06079b9fead3732bdc1e4ba2330e213497b905f9067`; larger because of per-n stats incl. per-base/ops-combo maps), `usage.json` 17,967 B (`4ac72aebd24388d8e599a4af4110614fd9306d668e34c27eeb1b832ba8a607ff`), `failures.jsonl` 0 B (`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`), `REPORT.md` 22,679 B (`3fbf0822586355a7a89a53c3789133cb5ac1e0185c2cacf1f1c11ad229a25f5e`), `LICENSE-DATA.md` 1,041 B (`4a0bd70cea594077976bc3a746b1d1baad0225143bbdad49fe009b4338311537`), `reader.html` 888,591 B (`8d66d1ec3c4ca3f5fa80c84bbdbff553c04b907d753afb93e42b1c118d398747`).
+  - Other files: `manifest.json` 1,155,438 B (sha256 `b4670d23448395779c58f06079b9fead3732bdc1e4ba2330e213497b905f9067`; larger because of per-n stats incl. per-base/ops-combo maps), `usage.json` 17,967 B (`4ac72aebd24388d8e599a4af4110614fd9306d668e34c27eeb1b832ba8a607ff`), `failures.jsonl` 0 B (`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`), `REPORT.md` 22,870 B (`abf093a3ea0a75a15c72d32a363d5c420c2f43c49a359451569fce03a7edd8b7`), `LICENSE-DATA.md` 1,041 B (`4a0bd70cea594077976bc3a746b1d1baad0225143bbdad49fe009b4338311537`), `reader.html` 888,591 B (`8d66d1ec3c4ca3f5fa80c84bbdbff553c04b907d753afb93e42b1c118d398747`).
 - **Validation:** `scripts/validate_triplets.py` OK **plain**, OK with `uv run --env-file .env` (secret scan) and OK via `scripts/validate_dataset.py` (delegates to triplet validator): 40 documents, 2767 candidates, 140 triplets, all integrity checks passed. This includes counts-mode checks (canonical 14-op order, no duplicate `(base, op-subset)`, no duplicate candidate text per base, gold/score/span/non-overlap semantics, per-n requested/generated/shortfall/exhausted/attempts/skips/distributions/coverage/`pool_sizes` consistency with actual rows, unified `negative_ops == multi_perturbation.ops`, per-n alias equality). An independent artifact scan also confirmed 2692 unique perturbed record ids/`(base, op-subset)` pairs/per-base candidate texts, distinct ops per row, and zero `gold_positive` keys.
-- **Export:** `data/exports/triplets-8lang-5docs-v1.zip` — **56,865,808 B**, sha256 `d0110ee51ea37e8a39aaa661b8bee13504ffcc0777305a7be669cfe7c7b35f55`; sidecar `triplets-8lang-5docs-v1.zip.sha256` matches; `verify_zip` returned no errors (all 10 entries byte-identical to the dataset folder). Existing datasets/exports (`anchored-en-cs-de-v1`, `wiki-5docs-en2is-v1`, `wiki-5docs-en2is-v1-replay` and their zips/sidecars) are unchanged (hashes identical: anchored `21bfcfaad54db9bdd6cb8a99b3689dcd706e01ad9df9ff087e1aaf159d034972`, live wiki `d8ea33809d50294e29449a8d88a5c03742a8cd85242bfcf65b85ed97d994e883`, replay `1b2f61c1519927426aa03b26714e2d4861a33c5d1ba701308acd35b31cea00ab`).
-- **Tests / lint:** current suite **97 passed** = 60 pre-existing + 19 in `tests/test_triplets.py` + 18 in `tests/test_triplet_eval.py`; ruff clean on all touched files (`synth_mqm/triplets.py`, `synth_mqm/evaluate_triplets.py`, `scripts/validate_triplets.py`, `scripts/evaluate_triplets.py`, `scripts/export_judged_pairs.py`, `tests/test_triplets.py`, `tests/test_triplet_eval.py`; full `uv run pytest -q` run: 97 passed after docs edits).
+- **Export:** `data/exports/triplets-8lang-5docs-v1.zip` — **56,865,879 B**, sha256 `396e6c5a74c1fdb040d4c610f2bf8d03878c3b19fa7e5759fd60af54d7203437`; sidecar `triplets-8lang-5docs-v1.zip.sha256` matches; `verify_zip` returned no errors (all 10 entries byte-identical to the dataset folder). Existing datasets/exports (`anchored-en-cs-de-v1`, `wiki-5docs-en2is-v1`, `wiki-5docs-en2is-v1-replay` and their zips/sidecars) are unchanged (hashes identical: anchored `21bfcfaad54db9bdd6cb8a99b3689dcd706e01ad9df9ff087e1aaf159d034972`, live wiki `d8ea33809d50294e29449a8d88a5c03742a8cd85242bfcf65b85ed97d994e883`, replay `1b2f61c1519927426aa03b26714e2d4861a33c5d1ba701308acd35b31cea00ab`).
+- **Tests / lint:** current suite **98 passed** = 60 pre-existing + 19 in `tests/test_triplets.py` + 19 in `tests/test_triplet_eval.py`; ruff clean on all touched files (`synth_mqm/triplets.py`, `synth_mqm/evaluate_triplets.py`, `scripts/validate_triplets.py`, `scripts/evaluate_triplets.py`, `scripts/export_judged_pairs.py`, `tests/test_triplets.py`, `tests/test_triplet_eval.py`; full `uv run pytest -q` run: 98 passed after docs edits).
 
 ## 5. Label trust and scoring conventions
 
@@ -170,7 +170,7 @@ Gold MQM annotations/scores exist **only on perturbed negatives** (`candidates.j
 - BETTER rows are single-model claimed improvements (same-model judge in Phase 2 ⇒ self-preference risk); no human audit. 5 of the 35 accepted BETTER rows claimed 0 edits (candidate text identical to the human translation: `en:marginal-cost:de`, `en:timothy-snyder:fr`, `en:poetry:de`, `en:poetry:es`, `en:vaccine:de`), so human-vs-BETTER comparison is a tie by construction for those docs; `en:timothy-snyder:pt` was accepted at char similarity 0.7518 (just above the 0.75 rewrite guard) on a 107-word stub.
 - Negative pool has deterministic errors by construction: n=1 rows inject 1 error; counts-mode n>=2 rows inject n distinct ops (canonical unordered op-subset, no repetition) with non-overlapping mapped spans; `"all"` for large n grows combinatorially (`C(14,5)=2002` subsets per base) and is intentionally uncapped (default only n=1 uses `"all"`), while numeric N is a seeded target across bases and may report shortfall/exhausted if fewer valid instances exist. Multi-op composition can fail/skip attempts (per-n reasons in `manifest.negatives.multi_perturbation.per_n[n].skip_counts`), and `untranslated_insert` is excluded from all pools; CJK/Russian op availability differs (see §3 and manifest negatives).
 - Plain-text extracts include section headings, formulas flattened to text, and occasional list remnants; perturbation prose filters skip citation/template/non-prose sentences.
-- Dataset is large on disk (candidate and triplet rows embed full document texts; per-error-count generation with 2692 perturbed rows makes it substantially larger): `candidates.jsonl` **193.5 MB / 193,509,085 B**, `triplets.jsonl` **15.5 MB / 15,505,229 B**, `manifest.json` 1.16 MB (per-n stats), export zip `data/exports/triplets-8lang-5docs-v1.zip` **56.9 MB / 56,865,808 B** (sha256 `d0110ee51ea37e8a39aaa661a8bee13504ffcc0777305a7be669cfe7c7b35f55`); `reader.html` shows excerpts and full data lives in the JSONL files. The original live build took ≈18 min wall time mostly because edit validation/difflib runs on the very long articles (twice per accepted response: backend validator + post-processing); API latency itself was seconds to a few minutes per request. The cached rebuilds also spend most of their time re-validating cached BETTER edits plus counts-mode generation/writing (2026-12-18 counts-mode cached rebuild: 873.06 s, 0 new calls, $0; standalone counts generation benchmark 53.3 s).
+- Dataset is large on disk (candidate and triplet rows embed full document texts; per-error-count generation with 2692 perturbed rows makes it substantially larger): `candidates.jsonl` **193.5 MB / 193,509,085 B**, `triplets.jsonl` **15.5 MB / 15,505,229 B**, `manifest.json` 1.16 MB (per-n stats), export zip `data/exports/triplets-8lang-5docs-v1.zip` **56.9 MB / 56,865,879 B** (sha256 `396e6c5a74c1fdb040d4c610f2bf8d03878c3b19fa7e5759fd60af54d7203437`); `reader.html` shows excerpts and full data lives in the JSONL files. The original live build took ≈18 min wall time mostly because edit validation/difflib runs on the very long articles (twice per accepted response: backend validator + post-processing); API latency itself was seconds to a few minutes per request. The cached rebuilds also spend most of their time re-validating cached BETTER edits plus counts-mode generation/writing (2026-12-18 counts-mode cached rebuild: 873.06 s, 0 new calls, $0; standalone counts generation benchmark 53.3 s).
 
 ## 7. Phase 2 — blind MQM-judge evaluation (configurable stratified sampling; live sampled run on counts-mode dataset)
 
@@ -343,6 +343,86 @@ The following tables are generated directly from `data/evaluations/triplets-8lan
 | positive flagged % (clean FPR) | 100.0 |
 | negative gold detection rate % | 100.0 |
 
+### Triplet MQM-judge evaluation — triplets-8lang-5docs-v1
+
+- Generated: 2026-12-18T19:09:41Z · judge prompt `judge-v1` (system sha256 `76acf480fb3bdb90831591679dc26adb61e844cb0d7044e71d765f9e7759851a`) · **blind** (language names + SOURCE/TARGET only)
+- Backend: **openai** · model: **gpt-6-luna** · reasoning effort: `low` · max_output_tokens 4096 · concurrency 6 · max_attempts 2
+- Scoring: `score_judge_errors`/`score_errors` weights critical 25 / major 5 / minor 1 / minor fluency-punctuation 0.1; words = CJK-aware `word_count`.
+
+#### Evaluation sampling (seeded stratified subset)
+
+- Config: `sample_triplets=60` · `sample_direct_pairs=20` · `sample_seed=13` · `stratify_by=['source_role', 'positive_tier', 'negative_complexity', 'target_lang']` (null/<=0 = all; empty `stratify_by` = seeded uniform shuffle)
+- Subset evaluated: **true** · totals/excluded: triplets 60/140 selected (80 excluded), direct docs 20/35 selected (15 excluded).
+
+| collection | total | selected | excluded | strata | configured_sample |
+|---|---|---|---|---|---|
+| triplets | 140 | 60 | 80 | 68 | 60 |
+| direct human-vs-BETTER docs | 35 | 20 | 15 | 7 | 20 |
+
+- Selection: seeded within-stratum shuffle + round-robin over seeded-shuffled strata; one stratum ('all') when stratify_by is empty; selected rows are returned in dataset order. Full strata counts and selected ids are in `summary.json` → `evaluation_sampling` and in `usage.json`; each result row embeds its collection's total/selected/excluded counts.
+
+#### Inputs, dedupe, usage and cost
+
+| metric | value |
+|---|---|
+| triplet positive occurrences | 60 |
+| triplet negative occurrences | 60 |
+| direct human-vs-BETTER occurrences | 40 |
+| total judge occurrences | 160 |
+| unique judge inputs | 137 |
+| duplicates collapsed | 23 |
+| unique triplet inputs | 102 |
+| unique direct inputs | 37 |
+| shared between triplet and direct | 2 |
+| direct identical-text pairs (0-edit BETTER) | 3 |
+
+| usage | value |
+|---|---|
+| requests (unique inputs) | 137 |
+| accepted | 137 |
+| failed | 0 |
+| cached hits | 82 |
+| live requests | 55 |
+| input tokens | 1129503 |
+| cached input tokens | 0 |
+| cache write tokens | 1129338 |
+| output tokens | 46072 |
+| reasoning tokens | 27197 |
+| total tokens | 1175575 |
+| cost USD | 0.16421979 |
+| cost_complete | True |
+| providers | openai |
+| models | gpt-6-luna |
+
+- Cumulative ledger (`judge_calls.jsonl`): 55 billed calls, 1175575 tokens, cost USD 0.16421979 (cost_complete=True).
+- Budget guard: live cost USD 0.16421979 of cap 2.0; stopped=False; executed 137 keys, unexecuted 0.
+
+**Failures:** 0.
+
+#### Triplet evaluation (SOURCE vs positive / SOURCE vs negative)
+
+| metric | value |
+|---|---|
+| triplets | 60 |
+| judged | 60 |
+| failed | 0 |
+| positive wins | 28 |
+| ties | 5 |
+| positive worse (negative wins) | 27 |
+| positive win rate % | 46.67 |
+| tie % | 8.33 |
+| positive worse % | 45.0 |
+| mean positive penalty | 32.1 |
+| median positive penalty | 25.0 |
+| mean negative penalty | 31.635 |
+| median negative penalty | 26.0 |
+| mean margin (negative − positive) | -0.465 |
+| median margin | 0.0 |
+| mean positive errors | 5.7667 |
+| mean negative errors | 5.7167 |
+| positive flagged % (clean FPR) | 100.0 |
+| negative gold detection rate % | 100.0 |
+
 ##### By source role
 
 | source_role | n | judged | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin | mean_pos_err | mean_neg_err | pos_flagged% | neg_detect% |
@@ -433,7 +513,7 @@ The following tables are generated directly from `data/evaluations/triplets-8lan
 | word_swap+sentence_truncate+case_error+ne_swap | 1 | 1 | 1 | 100.00 | 0 | 0 | 21.00 | 22.00 | 1.00 | 1.00 | 5.00 | 6.00 | 100.00 | 100.00 |
 | word_swap+unrelated_insert | 1 | 1 | 1 | 100.00 | 0 | 0 | 20.00 | 35.00 | 15.00 | 15.00 | 4.00 | 3.00 | 100.00 | 100.00 |
 
-##### By negative complexity (single vs random multi)
+##### By negative complexity (single vs multi)
 
 | negative_complexity | n | judged | pos_wins | pos_win% | ties | pos_worse | mean_pos_pen | mean_neg_pen | mean_margin | median_margin | mean_pos_err | mean_neg_err | pos_flagged% | neg_detect% |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -619,13 +699,12 @@ delta = BETTER penalty − human penalty (negative = BETTER judged better; 0 = t
 - The judge model (gpt-6-luna) is the same model family that generated the BETTER translations: self-preference and self-consistency bias are possible.
 - Whole-document judging on very long articles (up to ~184k chars per prompt): localized errors in long texts can be under-detected; no segment alignment or sentence-level FSP loop.
 - Human translations are current Wikipedia article revisions (plain-text extracts), not CX raw-MT pairs, and are assumed clean seeds ('clean_seed_assumed'); the MQM judge nevertheless finds real errors in them.
-- No human audit of judge errors or of BETTER rows; construction-gold negatives are deterministic single- or random multi-error perturbations, not independent human MQM labels.
+- No human audit of judge errors or of BETTER rows; construction-gold negatives are deterministic per-error-count perturbations (single- and multi-error, n distinct ops with non-overlapping mapped spans), not independent human MQM labels.
 - Evaluation may use a seeded stratified subset (evaluation.sample_triplets / sample_direct_pairs) instead of all triplets/direct docs; metrics cover only sampled rows and are not a full-dataset census (total/selected/excluded counts and selected ids are recorded in evaluation_sampling).
 - CJK length normalisation counts CJK characters individually via perturb.word_count; penalties are raw additive weighted counts, so length affects per-1k metrics more than raw penalty totals.
 - 5 accepted BETTER docs claimed 0 edits (identical text to the human translation): their direct human-vs-BETTER judge inputs collapse to one deduplicated call and are ties by construction.
 - Triplet rows are treated as independent samples in aggregate metrics even when they share sources/targets; the paired source_role comparison controls for anchor, language pair, positive tier and negative record.
 - Per-row provenance and judge keys refer to the unique deduplicated judge call; usage/cost is counted once per unique call.
-
 
 ### 7.5 Judge vs construction gold on the 60 sampled negatives, and positive clean FPR
 
@@ -664,9 +743,9 @@ Location: `data/evaluations/triplets-8lang-5docs-v1/` (git-ignored; regenerated 
 
 | file | rows / bytes | sha256 |
 |---|---:|---|
-| `summary.json` | 188,058 B | `e07898fdb33da51c614e00a3b3a2d68d6fc824a7ecf4afbaaf7e8b9aff821927` |
+| `summary.json` | 188,120 B | `013aa6485cb1c3601c230f7fe4dd924e38b92df7291dcb42f66fed81a99e913a` |
 | `usage.json` | 41,837 B | `f483fdef7bd0280f5e358c7e8ac59896007edcd4696d5239e28142e3920c2627` |
-| `summary_tables.md` | 29,351 B | `d779267ffa3d499c9f5b81ae7a5f559cc7276f5b90d9725a5f292c050ca3fab6` |
+| `summary_tables.md` | 29,406 B | `e3327ae4262e9dbee228096a5d5e14e80dd8e46b35faa07d81c021fc0d77d288` |
 | `results/triplets.jsonl` | 60 rows / 474,110 B | `cba94e64f3a647ad7cf56d1fe53e23dd60828c032e08bdcbe7f27858aff3ec09` |
 | `results/direct_human_vs_better.jsonl` | 20 rows / 134,811 B | `04ec2158f283f6c01955c4005230efbbc2f0073903284eb77beaa98d8672386b` |
 | `judge_calls.jsonl` | 55 ledger entries / 35,186 B | `ee4cd742e8c79ccc9cf79923497eb372310e33356a512338afefca1568622ca6` |
@@ -687,7 +766,7 @@ uv run python scripts\export_judged_pairs.py --dataset data\datasets\triplets-8l
 - **Result:** **60 evaluated triplets** (out of 140; 80 excluded) and **20 direct docs** (out of 35; 15 excluded) → 160 occurrences (60 triplet positive + 60 triplet negative + 20 direct human + 20 direct better) → **137 unique judged pairs** (23 duplicates collapsed), sorted by `judge_key`; **120 triplet usages + 40 direct usages**; 19 pairs have >1 usage (118×1, 15×2, 4×3; max 3 usages/pair); `partial=true`. Each row has `judge_key`, `judge_prompt_version` (`judge-v1`), `schema_version` (`1.0`), `source_lang`, `target_lang`, `source_text`, `target_text`, sorted unique `source_record_ids` / `candidate_record_ids`, sorted unique `usages` (`{"triplet_id","side"}` and/or `{"direct_anchor_id","target_lang","tier"}`), `judge_score`, normalized `judge_errors`, and `judge_provenance` (`request_id`, `provider`, `model`, `cached`, `attempts`, `cost_usd`, `usage`; prompts not embedded).
 - **Artifact:** `data/exports/hf-triplets-8lang-5docs-v1/evaluation/judged_pairs.jsonl` — 137 rows, **11,744,482 B**, sha256 `63c909e2d364c7b2536230c93cb89c9c672a1b8497eaef36dfece3c859f6d4c2`; independently re-verified against the rebuilt counts-mode dataset and all 160 evaluation occurrences (0 mismatches; partial stats `60/140 triplets, 20/35 direct docs`; no `gold_positive` key in dataset JSON).
 - **HF staging refreshed** (`data/exports/hf-triplets-8lang-5docs-v1/`, git-ignored; **not uploaded** — Supervisor handles upload): 20 files = root `anchors.jsonl`, `candidates.jsonl`, `documents.jsonl`, `triplets.jsonl`, `manifest.json`, `usage.json`, `failures.jsonl`, `REPORT.md`, `LICENSE-DATA.md`, `reader.html`, rewritten HF card `README.md`, `EVALUATION.md` (copy of this report), `EVALUATION_TABLES.md` (copy of sampled `summary_tables.md`), and `evaluation/` containing `judged_pairs.jsonl`, `judged_triplets.jsonl` (copy of sampled `results/triplets.jsonl`), `judged_direct_human_vs_better.jsonl` (copy of sampled `results/direct_human_vs_better.jsonl`), `summary.json`, `usage.json`, `summary_tables.md`, `judge_calls.jsonl`. Staging passes `validate_triplets.py` (plain and with `.env` secret scan; no leaks) and its judged-pair/hash counts match the artifacts above.
-- **Tests:** `tests/test_triplets.py` adds counts-mode config validation (legacy vs counts, duplicate JSON keys, unified ops, bad keys/values/legacy combinations), `all`/numeric/no-repetition/shortfall/exhausted/N=0/disabled generation tests, counts-mode e2e replay + validator + report/reader, validator counts tamper tests; `tests/test_triplet_eval.py` covers evaluation config resolution/overrides, stratified selection, sampled replay metadata, partial judged-pairs export/stale rejection, CLI flags/config, and negative-complexity stratification; total suite **97 passed** (60 pre-existing + 19 `tests/test_triplets.py` + 18 `tests/test_triplet_eval.py`).
+- **Tests:** `tests/test_triplets.py` adds counts-mode config validation (legacy vs counts, duplicate JSON keys, unified ops, bad keys/values/legacy combinations), `all`/numeric/no-repetition/shortfall/exhausted/N=0/disabled generation tests, counts-mode e2e replay + validator + report/reader, validator counts tamper tests; `tests/test_triplet_eval.py` covers evaluation config resolution/overrides, stratified selection, sampled replay metadata, partial judged-pairs export/stale rejection, CLI flags/config, and negative-complexity stratification; total suite **98 passed** (60 pre-existing + 19 `tests/test_triplets.py` + 19 `tests/test_triplet_eval.py`).
 
 ## 8. Reproduce
 

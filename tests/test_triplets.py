@@ -1385,7 +1385,7 @@ def test_triplets_build_e2e_multi_and_validator(tmp_path, monkeypatch):
     assert "quota_fallbacks" in manifest["sampling"]
     assert manifest["counts"]["by_triplet_negative_complexity"].get("multi", 0) >= 1
     report = (out / "REPORT.md").read_text(encoding="utf-8")
-    assert "Multi-error negatives (random multi-perturbation)" in report
+    assert "Multi-error negatives (legacy count/range mode)" in report
     assert "multi negatives" in (out / "reader.html").read_text(encoding="utf-8").lower() or "multi negatives" in (out / "reader.html").read_text(encoding="utf-8")
     validator = _load_validator()
     errs = validator.validate(out)
@@ -1655,7 +1655,7 @@ def test_triplets_build_e2e_counts_mode_and_validator(tmp_path, monkeypatch):
         assert t["negative_ops"] and t["negative_op"] == "+".join(t["negative_ops"]) if t["negative_complexity"] == "multi" else t["negative_op"] == t["negative_ops"][0]
     report = (out / "REPORT.md").read_text(encoding="utf-8")
     assert "Per-error-count negatives (`multi_perturbation.counts`)" in report
-    assert "Multi-error negatives (random multi-perturbation)" in report
+    assert "Multi-error negatives (per-error-count config)" in report
     assert "no repetition" in report.lower()
     html_text = (out / "reader.html").read_text(encoding="utf-8")
     assert "Per-error-count negatives (counts mode; no op repetition)" in html_text
@@ -1757,3 +1757,35 @@ def test_validator_counts_mode_tamper_cases(tmp_path, monkeypatch):
     verrs = validator.validate(d)
     assert any("negative_ops != negative row perturbation_ops" in e for e in verrs)
     assert any("gold_negative.error_count mismatch" in e for e in verrs)
+
+    # 7. counts-mode summary mirrors (totals / single+multi splits / base rows)
+    d = _copy("counts_summary_mirrors")
+    manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    mneg = manifest["negatives"]["multi_perturbation"]
+    mneg["total_generated"] = 999
+    mneg["total_generated_single"] = 998
+    mneg["total_generated_multi"] = 997
+    mneg["base_rows_total"] = 123
+    (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    verrs = validator.validate(d)
+    assert any("multi_perturbation.total_generated != sum(per_n.generated)" in e for e in verrs)
+    assert any("multi_perturbation.total_generated != actual perturbed rows" in e for e in verrs)
+    assert any("multi_perturbation.total_generated_single != sum(per_n[n=1].generated)" in e for e in verrs)
+    assert any("multi_perturbation.total_generated_single != actual single rows" in e for e in verrs)
+    assert any("multi_perturbation.total_generated_multi != sum(per_n[n>=2].generated)" in e for e in verrs)
+    assert any("multi_perturbation.total_generated_multi != actual multi rows" in e for e in verrs)
+    assert any("multi_perturbation.base_rows_total != base rows count" in e for e in verrs)
+
+    # 8. counts/counts_config/mode/per_n alias mirrors
+    d = _copy("counts_alias_mirrors")
+    manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    manifest["negatives"]["multi_perturbation"]["counts"]["2"] = 99
+    manifest["negatives"]["counts_config"]["3"] = 99
+    manifest["negatives"]["mode"] = "legacy"
+    manifest["negatives"]["per_n"] = {"1": {"generated": 0}}
+    (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    verrs = validator.validate(d)
+    assert any("multi_perturbation.counts != config.multi_perturbation.counts" in e for e in verrs)
+    assert any("negatives.counts_config != config.multi_perturbation.counts" in e for e in verrs)
+    assert any("negatives.mode must be 'counts'" in e for e in verrs)
+    assert any("manifest negatives.per_n != multi_perturbation.per_n" in e for e in verrs)
