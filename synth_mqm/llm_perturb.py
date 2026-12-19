@@ -125,6 +125,28 @@ LLM_OPS: dict[str, dict[str, Any]] = {
                        "grammar but changes the meaning (fluent mask in-fill / hallucination); keep the rest identical.",
         "research": "SMAUG transf-swp-poisson-span / mask in-fill (mT5)",
     },
+    "unit_substitution": {
+        "category": "accuracy", "subcategory": "mistranslation", "severity": "major",
+        "description": "one measurement unit replaced by a different or wrong unit",
+        "instruction": "Replace ONE measurement unit (e.g. km -> miles, kg -> pounds, °C -> °F) with a different "
+                       "unit while keeping the number and the rest of the sentence identical, so the stated quantity "
+                       "becomes wrong.",
+        "research": "Semantic unit/quantity substitution from the perturbation synthesis table (major)",
+    },
+    "terminology_substitution": {
+        "category": "accuracy", "subcategory": "mistranslation", "severity": "major",
+        "description": "one domain/technical term replaced by an incorrect or inconsistent term",
+        "instruction": "Replace ONE domain-specific or technical term with a plausible but incorrect or inconsistent "
+                       "term for this context; keep everything else identical.",
+        "research": "Terminology inconsistency / mistranslation from the perturbation synthesis table (major)",
+    },
+    "modality_change": {
+        "category": "accuracy", "subcategory": "mistranslation", "severity": "major",
+        "description": "one modal verb/expression changed so possibility, obligation or ability is altered",
+        "instruction": "Change ONE modal verb or modal expression (e.g. can -> must, may -> will, should -> could) so "
+                       "the modality of the sentence changes; keep everything else identical.",
+        "research": "Modality/commitment shift from the perturbation synthesis table (major)",
+    },
 }
 
 INSTRUCTIONS_TEMPLATE = """# Perturber task — introduce exactly ONE error of a given type into one target sentence
@@ -166,7 +188,8 @@ When done, reply with the number of tasks completed and any tasks you were unsur
 
 def lang_name(code: str) -> str:
     return {"en": "English", "is": "Icelandic", "cs": "Czech", "de": "German", "da": "Danish",
-            "sv": "Swedish", "nb": "Norwegian", "fi": "Finnish"}.get(code, code)
+            "sv": "Swedish", "nb": "Norwegian", "fi": "Finnish", "fr": "French", "pt": "Portuguese",
+            "es": "Spanish", "zh": "Chinese", "ja": "Japanese", "ru": "Russian"}.get(code, code)
 
 
 def catalogue_markdown() -> str:

@@ -69,17 +69,27 @@ from .llm import (
     load_env,
     run_json_requests,
 )
+from .llm_perturb import (
+    LLM_OPS,
+    PERTURB_SCHEMA,
+    build_perturb_system_prompt,
+    build_perturb_user_prompt,
+    single_edit_region,
+    validate_llm_perturb_payload,
+)
 from .perturb import (
     PERTURBATIONS,
     apply_perturbation,
     extract_entities,
     is_junk_sentence,
+    prose_sentences,
     sentence_start_ok,
     split_sentences,
     word_count,
 )
 from .pipeline import (
     IMPROVE_PROMPT_VERSION,
+    PERTURB_PROMPT_VERSION,
     PRICE_TABLE_DATE,
     SCHEMA_VERSION,
     _finalize_staging,
@@ -91,7 +101,7 @@ from .pipeline import (
     sha256_file,
     utc_now_iso,
 )
-from .scoring import score_errors
+from .scoring import make_error, score_errors
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -145,6 +155,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "min_errors": 2,
         "max_errors": 3,
         "ops": list(DEFAULT_NEGATIVE_OPS),
+        "seed": None,
+    },
+    "llm_perturbation": {
+        "enabled": False,
+        # Counts mode: per-error-count map n -> "all" | non-negative int (same shape as multi_perturbation.counts).
+        # Disabled builds may omit counts or use zero counts; enabled=true requires a non-empty counts object.
+        "counts": None,
+        "ops": list(LLM_OPS.keys()),
         "seed": None,
     },
     "triplets": {
@@ -414,6 +432,80 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
                 f"multi_perturbation.ops has {len(mops)} ops, fewer than max_errors={max_err} "
                 "(each multi row needs k distinct ops)"
             )
+
+    # -- LLM perturbation config (optional; disabled by default) -----------------------------
+    lcfg_raw = cfg.get("llm_perturbation")
+    if not isinstance(lcfg_raw, dict):
+        raise ValueError("config.llm_perturbation must be a JSON object")
+    allowed_lkeys = {"enabled", "counts", "ops", "seed"}
+    bad_lkeys = sorted(set(lcfg_raw) - allowed_lkeys)
+    if bad_lkeys:
+        raise ValueError(f"unknown llm_perturbation config key(s): {bad_lkeys}")
+    lenabled = lcfg_raw.get("enabled", False)
+    if not isinstance(lenabled, bool):
+        raise ValueError("llm_perturbation.enabled must be a boolean")
+    lops_raw = lcfg_raw.get("ops")
+    if not isinstance(lops_raw, list) or not lops_raw:
+        raise ValueError("llm_perturbation.ops must be a non-empty list")
+    lops: list[str] = []
+    for o in lops_raw:
+        if not isinstance(o, str):
+            raise ValueError(f"llm_perturbation.ops entries must be strings, got {o!r}")
+        lops.append(o.strip())
+    if len(set(lops)) != len(lops):
+        raise ValueError("llm_perturbation.ops contains duplicates")
+    bad_lops = [o for o in lops if o not in LLM_OPS]
+    if bad_lops:
+        raise ValueError(
+            f"unknown llm_perturbation.ops: {bad_lops}; known LLM_OPS: {sorted(LLM_OPS)}"
+        )
+    lseed = lcfg_raw.get("seed")
+    if lseed is None:
+        lseed = cfg["seed"]
+    if not _is_int(lseed):
+        raise ValueError("llm_perturbation.seed must be an integer or null")
+    lcounts_raw = lcfg_raw.get("counts")
+    lcounts_norm: dict[str, Any] = {}
+    if lcounts_raw is None:
+        if lenabled:
+            raise ValueError(
+                "llm_perturbation.enabled=true requires a non-empty llm_perturbation.counts object "
+                "(mapping positive integer strings to 'all' or non-negative integers)"
+            )
+    else:
+        if not isinstance(lcounts_raw, dict):
+            raise ValueError(
+                "llm_perturbation.counts must be a JSON object mapping positive integer strings "
+                "('1', '2', ...) to 'all' or non-negative integers"
+            )
+        if lenabled and not lcounts_raw:
+            raise ValueError("llm_perturbation.enabled=true requires a non-empty llm_perturbation.counts object")
+        for k, v in lcounts_raw.items():
+            if not isinstance(k, str) or not k.isdigit() or int(k) < 1 or str(int(k)) != k:
+                raise ValueError(
+                    f"llm_perturbation.counts key {k!r} invalid: keys must be positive integer strings "
+                    "('1', '2', ...) without leading zeros"
+                )
+            n = int(k)
+            if n > len(lops):
+                raise ValueError(
+                    f"llm_perturbation.counts[{k!r}] error count {n} exceeds len(llm_perturbation.ops)={len(lops)}"
+                )
+            if v == "all":
+                val: Any = "all"
+            elif _is_int(v) and int(v) >= 0:
+                val = int(v)
+            else:
+                raise ValueError(
+                    f"llm_perturbation.counts[{k!r}] must be 'all' or a non-negative integer, got {v!r}"
+                )
+            lcounts_norm[str(n)] = val
+    cfg["llm_perturbation"] = {
+        "enabled": lenabled,
+        "counts": {str(n): lcounts_norm[str(n)] for n in sorted(int(x) for x in lcounts_norm)},
+        "ops": lops,
+        "seed": int(lseed),
+    }
 
     # -- evaluation subset sampling -----------------------------------------------------------
     ecfg = cfg["evaluation"]
@@ -1587,6 +1679,720 @@ def build_counts_negative_rows(
 
 
 # ------------------------------------------------------------------------------------------------
+# LLM perturbations (single + multi; counts mode): replayable edits, pending-audit labels
+# ------------------------------------------------------------------------------------------------
+
+LLM_PERTURB_SENTENCE_ATTEMPTS = 8
+_LLM_PROSE_MIN_WORDS = 10
+_LLM_PROSE_MAX_WORDS = 40
+
+
+def llm_perturb_request_id(
+    base_record_id: str, n: int, combo_label: str, step: int, op: str, attempt: int,
+) -> str:
+    """Unique deterministic request id encoding base/n/combo/step/op/sentence-attempt/prompt version."""
+    return (
+        f"perturb:llm:{base_record_id}:n{n}:{combo_label}:step{step}:{op}:attempt{attempt}:"
+        f"{PERTURB_PROMPT_VERSION}"
+    )
+
+
+def _llm_eligible_sentences(
+    text: str, excluded_spans: list[tuple[int, int]] | None = None,
+) -> list[Any]:
+    """Unique prose-like sentences (10-40 CJK-aware words) not overlapping excluded spans."""
+    sents = prose_sentences(text, min_words=8)
+    counts = Counter(s.text for s in sents)
+    excluded = list(excluded_spans or [])
+    out: list[Any] = []
+    for s in sents:
+        t = s.text
+        if not _is_prose_like(t):
+            continue
+        if counts[t] != 1 or text.count(t) != 1:
+            continue
+        wc = word_count(t)
+        if not (_LLM_PROSE_MIN_WORDS <= wc <= _LLM_PROSE_MAX_WORDS):
+            continue
+        if any(spans_conflict(int(s.start), int(s.end), int(xs), int(xe)) for xs, xe in excluded):
+            continue
+        out.append(s)
+    return out
+
+
+def _llm_sentence_order(
+    text: str, seed_key: str, excluded_spans: list[tuple[int, int]] | None = None,
+) -> list[Any]:
+    """Deterministic seeded ordering of eligible sentence attempts for one step."""
+    sents = _llm_eligible_sentences(text, excluded_spans)
+    rng = random.Random(seed_key)
+    rng.shuffle(sents)
+    return sents
+
+
+def _llm_edit_error(
+    op: str, orig_sentence: str, edited_sentence: str, edit_start: int, payload_note: str,
+) -> tuple[dict[str, Any], int, int, int, int, str, str]:
+    """Build the requested-label LLM MQM error for one validated single edit (clean removed/orig fields)."""
+    spec = LLM_OPS[op]
+    o_s, o_e, e_s, e_e = single_edit_region(orig_sentence, edited_sentence)
+    span_text = edited_sentence[e_s:e_e]
+    orig_mid = orig_sentence[o_s:o_e]
+    removed = orig_mid if (not span_text and orig_mid) else None
+    original_span_text = orig_mid if (span_text and orig_mid) else None
+    note = spec["description"]
+    if payload_note:
+        note += f" | model note: {str(payload_note)[:200]}"
+    err = make_error(
+        spec["category"], spec["subcategory"], spec["severity"],
+        edit_start + e_s, edit_start + e_e, span_text,
+        perturbation=f"llm_{op}",
+        original_span_text=original_span_text,
+        removed_text=removed,
+        note=note,
+        source_inspiration=f"LLM perturber · {spec['research']}",
+    )
+    return err, o_s, o_e, e_s, e_e, orig_mid, span_text
+
+
+def _llm_job_context(
+    base: dict[str, Any], n: int, combo: tuple[str, ...], step: int, attempt: int,
+) -> dict[str, Any]:
+    return {
+        "base_record_id": str(base["record_id"]), "lang": str(base["lang"]),
+        "base_tier": str(base["base_tier"]), "n_errors": n, "ops": list(combo),
+        "step": step, "sentence_attempt": attempt,
+    }
+
+
+def _run_llm_perturb_job(
+    backend: Any, *, base: dict[str, Any], combo: tuple[str, ...], n: int, lseed: int,
+    system_prompt: str, max_output_tokens: int,
+) -> dict[str, Any]:
+    """Run one (base, op-subset) LLM perturbation job with bounded deterministic sentence attempts.
+
+    Returns a local result: calls/failures are collected locally (deterministic aggregation later);
+    a multi job whose later step fails keeps earlier accepted calls (disclosed as orphaned accepted calls).
+    """
+    lang = str(base["lang"])
+    bid = str(base["record_id"])
+    doc_id = str(base["doc_id"])
+    base_text = str(base["candidate_text"])
+    combo_label = "+".join(combo)
+    local_calls: list[dict[str, Any]] = []
+    local_failures: list[dict[str, Any]] = []
+    attempt_outcomes: Counter = Counter()
+    current_text = base_text
+    errors: list[dict[str, Any]] = []
+    edits: list[dict[str, Any]] = []
+    edited_regions: list[tuple[int, int]] = []
+    accepted_rids: list[str] = []
+    n_attempts = 0
+
+    def _fail(reason: str) -> dict[str, Any]:
+        return {"ok": False, "reason": reason, "calls": local_calls, "failures": local_failures,
+                "attempts": n_attempts, "attempt_outcomes": dict(attempt_outcomes),
+                "accepted_rids": accepted_rids}
+
+    for step, op in enumerate(combo):
+        excluded = [(int(e["span_start"]), int(e["span_end"])) for e in errors] + list(edited_regions)
+        seed_key = f"{lseed}:{bid}:n{n}:{combo_label}:step{step}"
+        order = _llm_sentence_order(current_text, seed_key, excluded)
+        if not order:
+            return _fail("skipped_no_sentence")
+        max_attempts = min(LLM_PERTURB_SENTENCE_ATTEMPTS, len(order))
+        last_reason = "skipped"
+        step_done = False
+        for attempt in range(max_attempts):
+            sentence = order[attempt]
+            orig_sentence = str(sentence.text)
+            os_start, os_end = int(sentence.start), int(sentence.end)
+            if current_text.count(orig_sentence) != 1 or current_text[os_start:os_end] != orig_sentence:
+                last_reason = "sentence_not_unique"
+                continue
+            rid = llm_perturb_request_id(bid, n, combo_label, step, op, attempt)
+            user = build_perturb_user_prompt(op, orig_sentence, lang)
+
+            def validator(payload: dict[str, Any], _op: str = op, _sent: str = orig_sentence) -> tuple[bool, Any]:
+                ok, problems, _ = validate_llm_perturb_payload(_op, _sent, payload)
+                return ok, problems
+
+            n_attempts += 1
+            try:
+                resp = backend.complete_json(
+                    rid, system_prompt, user, schema_name="single_error_perturbation",
+                    schema=PERTURB_SCHEMA, validator=validator, max_output_tokens=max_output_tokens,
+                )
+            except LLMValidationError as exc:
+                n_fail = len(local_failures)
+                _log_rejected_error(
+                    local_calls, local_failures, backend=backend, kind="llm_perturb", request_id=rid,
+                    doc_id=doc_id, op=op, exc=exc,
+                )
+                _augment_llm_failure(local_failures[n_fail], base, n, combo, step, attempt, lang=lang)
+                attempt_outcomes["rejected"] += 1
+                last_reason = "rejected"
+                continue
+            payload = resp.parsed if isinstance(resp.parsed, dict) else {}
+            if payload.get("skip") is True:
+                _log_call(local_calls, request_id=rid, kind="llm_perturb", doc_id=doc_id, op=op,
+                          status="skipped", resp=resp)
+                local_failures.append({
+                    "request_id": rid, "kind": "llm_perturb", "doc_id": doc_id, "op": op, "lang": lang,
+                    "status": "skipped", "reason": str(payload.get("reason") or "")[:300],
+                    "target_sentence": orig_sentence,
+                    **_llm_job_context(base, n, combo, step, attempt),
+                })
+                attempt_outcomes["skipped"] += 1
+                last_reason = "skipped"
+                continue
+            ok, problems, info = validate_llm_perturb_payload(op, orig_sentence, payload)
+            if not ok:
+                _log_call(local_calls, request_id=rid, kind="llm_perturb", doc_id=doc_id, op=op,
+                          status="rejected", resp=resp, problems=problems)
+                local_failures.append({
+                    "request_id": rid, "kind": "llm_perturb", "doc_id": doc_id, "op": op, "lang": lang,
+                    "status": "rejected", "problems": problems,
+                    **_llm_job_context(base, n, combo, step, attempt),
+                })
+                attempt_outcomes["rejected"] += 1
+                last_reason = "rejected"
+                continue
+            edited_sent = str(info["edited_sentence"])
+            # Compose: splice the edited sentence; map previous errors/edited regions through unchanged prefix/suffix.
+            delta = len(edited_sent) - (os_end - os_start)
+            new_text = current_text[:os_start] + edited_sent + current_text[os_end:]
+            mapped_errors: list[dict[str, Any]] = []
+            map_problem: str | None = None
+            for e in errors:
+                es, ee = int(e["span_start"]), int(e["span_end"])
+                if ee <= os_start:
+                    ms, me = es, ee
+                elif es >= os_end:
+                    ms, me = es + delta, ee + delta
+                else:
+                    map_problem = "conflict_overlap"
+                    break
+                if not (0 <= ms <= me <= len(new_text)) or new_text[ms:me] != (e.get("span_text") or ""):
+                    map_problem = "mapping_mismatch"
+                    break
+                enew = dict(e)
+                enew["span_start"], enew["span_end"] = ms, me
+                mapped_errors.append(enew)
+            new_regions: list[tuple[int, int]] = []
+            if map_problem is None:
+                for rs, re_ in edited_regions:
+                    if re_ <= os_start:
+                        new_regions.append((rs, re_))
+                    elif rs >= os_end:
+                        new_regions.append((rs + delta, re_ + delta))
+                    else:
+                        map_problem = "conflict_overlap"
+                        break
+            new_err: dict[str, Any] | None = None
+            if map_problem is None:
+                payload_note = info.get("note") or ""
+                new_err, _o_s, _o_e, e_s, e_e, _orig_mid, span_text = _llm_edit_error(
+                    op, orig_sentence, edited_sent, os_start, str(payload_note),
+                )
+                ns, ne = int(new_err["span_start"]), int(new_err["span_end"])
+                if not (0 <= ns <= ne <= len(new_text)) or new_text[ns:ne] != span_text:
+                    map_problem = "span_check_failed"
+                elif any(spans_conflict(ns, ne, int(e["span_start"]), int(e["span_end"])) for e in mapped_errors):
+                    map_problem = "overlap_after_mapping"
+                elif any(spans_conflict(ns, ne, rs, re_) for rs, re_ in new_regions):
+                    map_problem = "overlap_with_previous_sentence"
+            if map_problem is not None:
+                _log_call(local_calls, request_id=rid, kind="llm_perturb", doc_id=doc_id, op=op,
+                          status="rejected", resp=resp, error=map_problem)
+                local_failures.append({
+                    "request_id": rid, "kind": "llm_perturb", "doc_id": doc_id, "op": op, "lang": lang,
+                    "status": "rejected", "error": map_problem,
+                    **_llm_job_context(base, n, combo, step, attempt),
+                })
+                attempt_outcomes[map_problem] += 1
+                last_reason = map_problem
+                continue
+            # Accepted edit for this step.
+            _log_call(local_calls, request_id=rid, kind="llm_perturb", doc_id=doc_id, op=op,
+                      status="accepted", resp=resp)
+            accepted_rids.append(str(resp.request_id))
+            attempt_outcomes["accepted"] += 1
+            edit_rec = {
+                "op": op, "perturbation": f"llm_{op}",
+                "original_sentence": orig_sentence, "edited_sentence": edited_sent,
+                "note": str(info.get("note") or "")[:500],
+                "similarity": info.get("similarity"),
+                "orig_start": os_start, "orig_end": os_end,
+                "provenance": {
+                    "provider": resp.provider, "model": resp.model,
+                    "request_id": resp.request_id, "cached": resp.cached,
+                },
+            }
+            edits.append(edit_rec)
+            errors = [*mapped_errors, new_err]
+            edited_regions = [*new_regions, (os_start, os_start + len(edited_sent))]
+            current_text = new_text
+            step_done = True
+            break
+        if not step_done:
+            return _fail(last_reason)
+
+    # Final invariants before building the row (duplicate candidate text is checked by the caller).
+    if len(edits) != n or len(errors) != n:
+        return _fail("final_validation_failed")
+    if not current_text or current_text == base_text:
+        return _fail("no_change")
+    for e in errors:
+        s0, e0 = int(e["span_start"]), int(e["span_end"])
+        if not (0 <= s0 <= e0 <= len(current_text)) or current_text[s0:e0] != (e.get("span_text") or ""):
+            return _fail("final_span_mismatch")
+    ordered = sorted(errors, key=lambda e: (int(e["span_start"]), int(e["span_end"])))
+    for a, b in zip(ordered, ordered[1:], strict=False):
+        if spans_conflict(int(a["span_start"]), int(a["span_end"]), int(b["span_start"]), int(b["span_end"])):
+            return _fail("overlap_final")
+    wc = max(1, word_count(current_text))
+    scores = score_errors(errors, wc)
+    total_weight = float(sum(float(e["weight"]) for e in errors))
+    if scores["error_count"] != n or abs(float(scores["penalty_total"]) - total_weight) > 1e-9:
+        return _fail("score_check_failed")
+    return {
+        "ok": True, "calls": local_calls, "failures": local_failures,
+        "attempts": n_attempts, "attempt_outcomes": dict(attempt_outcomes),
+        "accepted_rids": accepted_rids,
+        "result": {"base": base, "combo": tuple(combo), "n": n, "final_text": current_text,
+                   "errors": errors, "edits": edits, "scores": scores},
+    }
+
+
+def _augment_llm_failure(
+    failure: dict[str, Any], base: dict[str, Any], n: int, combo: tuple[str, ...], step: int, attempt: int,
+    *, lang: str | None = None,
+) -> None:
+    failure.update({
+        "lang": lang or str(base["lang"]),
+        "base_record_id": str(base["record_id"]), "base_tier": str(base["base_tier"]),
+        "n_errors": n, "ops": list(combo), "step": step, "sentence_attempt": attempt,
+    })
+
+
+def _build_llm_negative_row(
+    base: dict[str, Any], n: int, combo: tuple[str, ...], value: Any,
+    final_text: str, errors: list[dict[str, Any]], edits: list[dict[str, Any]],
+    scores: dict[str, Any], lseed: int, seq: int,
+) -> dict[str, Any]:
+    aid, lang, tier = str(base["anchor_id"]), str(base["lang"]), str(base["base_tier"])
+    doc_id = str(base["doc_id"])
+    raw_ops = list(combo)
+    full_ops = [f"llm_{o}" for o in raw_ops]
+    perturbation = full_ops[0] if n == 1 else "+".join(full_ops)
+    if n == 1:
+        rid = f"{aid}:{lang}:{tier}:{full_ops[0]}"
+        complexity = "single"
+    else:
+        rid = f"{aid}:{lang}:{tier}:llm_multi_{seq}_{perturbation}"
+        complexity = "multi"
+    mode = "all" if value == "all" else "numeric"
+    return {
+        **_article_fields({"anchor_id": aid, "topic": base["topic"], "docs": {lang: {
+            "doc_id": doc_id, "title": base["title"], "url": base["url"],
+            "revision_id": base["revision_id"], "timestamp": base["timestamp"],
+        }}}, lang),
+        "record_id": rid,
+        "candidate_kind": "llm_perturbed", "role": "perturbed", "base_tier": tier,
+        "perturbation": perturbation, "perturbation_ops": full_ops,
+        "n_injected_errors": n, "complexity": complexity,
+        "candidate_text": final_text, "base_text": str(base["candidate_text"]),
+        "base_record_id": str(base["record_id"]),
+        "annotations": {
+            "label_status": "llm_generated_pending_audit",
+            "errors": errors,
+            "scores": scores,
+            "note": f"LLM-generated {n}-error perturbation of {base['record_id']} combining {n} distinct LLM "
+                    f"ops ({'+'.join(raw_ops)}) sequentially; requested LLM_OPS labels and exact spans are "
+                    "mechanically verified and replayable from edits, but whether the model truly introduced the "
+                    "requested error types is pending independent audit — NOT gold by construction.",
+            "llm": {
+                "prompt_version": PERTURB_PROMPT_VERSION,
+                "n_edits": len(edits),
+                "ops": raw_ops,
+                "edits": edits,
+            },
+        },
+        "provenance": {
+            "generator": "llm" if n == 1 else "llm_multi",
+            "ops": raw_ops,
+            "perturbation_ops": full_ops,
+            "n_injected_errors": n,
+            "seed": lseed,
+            "base_tier": tier,
+            "base_record_id": str(base["record_id"]),
+            "base_text_chars": len(str(base["candidate_text"])),
+            "base_text_words": word_count(str(base["candidate_text"])),
+            "prompt_version": PERTURB_PROMPT_VERSION,
+            "selection": "counts",
+            "mode": mode,
+            "research": [LLM_OPS[o]["research"] for o in raw_ops],
+            "note": "Sequential LLM single-edit composition in canonical ops order on non-English base rows; "
+                    "each step's sentence is unique/prose-like and avoids existing error spans and previously "
+                    "edited sentences; previous spans mapped through the unchanged prefix/suffix; skipped or "
+                    "rejected sentence attempts bounded and deterministic per (base, op-subset).",
+        },
+        "schema_version": SCHEMA_VERSION,
+    }
+
+
+def build_llm_perturb_rows(
+    backend: Any,
+    anchors: list[dict[str, Any]],
+    base_rows: list[dict[str, Any]],
+    langs: list[str],
+    cfg: dict[str, Any],
+    seed: int,
+    *,
+    deterministic_neg_rows: list[dict[str, Any]] | None = None,
+    calls: list[dict[str, Any]] | None = None,
+    failures: list[dict[str, Any]] | None = None,
+    concurrency: int = 1,
+    no_llm: bool = False,
+    max_output_tokens: int = 1024,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """LLM single+multi-error negatives in per-error-count (counts) mode.
+
+    Eligible bases are non-English target base rows (`human` for all non-English languages + `better`
+    where present). English base rows are never LLM-perturbed. For each n in `llm_perturbation.counts`:
+    n distinct ops from `llm_perturbation.ops` in canonical configured order (unordered op-subset
+    combinations), at most one row per (base, op-subset), no duplicate candidate_text per base across
+    base/deterministic/LLM rows. `"all"` attempts every (base, op-subset) once; numeric N samples
+    distinct combinations seeded round-robin over shuffled bases/combos without replacement and stops
+    at N accepted rows (honest shortfall/exhausted); N=0 generates none; enabled=false or no_llm generates
+    no rows/calls. Calls are logged with kind="llm_perturb"; accepted calls from a failed later step are
+    kept and disclosed as orphaned accepted calls.
+    """
+    calls = calls if calls is not None else []
+    failures = failures if failures is not None else []
+    lcfg = cfg["llm_perturbation"]
+    lseed = int(lcfg["seed"])
+    enabled = bool(lcfg["enabled"])
+    ops_pool = [str(o) for o in lcfg["ops"]]
+    counts_cfg = {str(k): lcfg["counts"][k] for k in sorted(lcfg["counts"], key=lambda x: int(x))}
+    config_info = {
+        "enabled": enabled, "counts": copy.deepcopy(counts_cfg), "ops": list(ops_pool), "seed": lseed,
+    }
+    eligible_bases = [b for b in base_rows if str(b.get("lang")) != ANCHOR_LANG]
+    base_ids = [str(b["record_id"]) for b in eligible_bases]
+    any_enabled = enabled and not no_llm
+
+    def _skeleton(n: int, value: Any) -> dict[str, Any]:
+        mode = "all" if value == "all" else "numeric"
+        combos_per_base = math.comb(len(ops_pool), n) if len(ops_pool) >= n else 0
+        return {
+            "n": n, "mode": mode, "value": value, "requested": value,
+            "generated": 0, "shortfall": 0, "exhausted": False,
+            "total_possible_combinations": len(eligible_bases) * combos_per_base,
+            "combinations_per_base": combos_per_base,
+            "combinations_attempted": 0,
+            "unattempted_combinations": len(eligible_bases) * combos_per_base,
+            "attempts_total": 0,
+            "skip_counts": {},
+            "sentence_attempt_outcomes": {},
+            "discarded_unselected": 0,
+            "valid_pool_size": 0,
+            "k_distribution": {}, "ops_distribution": {}, "ops_combo_counts": {},
+            "base_rows_total": len(eligible_bases), "bases_covered": 0,
+            "per_base_counts": {bid: 0 for bid in base_ids},
+            "per_base_attempts": {bid: 0 for bid in base_ids},
+            "per_base_combinations_attempted": {bid: 0 for bid in base_ids},
+            "pool_sizes": {}, "by_lang": {},
+            "llm_calls": {"requests": 0, "accepted": 0, "skipped": 0, "rejected": 0},
+            "orphaned_accepted_calls": 0,
+            "skipped_examples": [],
+        }
+
+    def _finalize_n(
+        n: int, stats: dict[str, Any], n_rows: list[dict[str, Any]], base_rows_n: list[dict[str, Any]],
+        skip_counts: Counter, sentence_outcomes: Counter, llm_calls: Counter,
+        *, shortfall: int, exhausted: bool, passes: int | None = None,
+    ) -> None:
+        bid_counts: Counter[str] = Counter(str(r["base_record_id"]) for r in n_rows)
+        ops_dist: Counter[str] = Counter(o for r in n_rows for o in (r.get("provenance") or {}).get("ops", []))
+        combo_counts: Counter[str] = Counter(
+            "+".join((r.get("provenance") or {}).get("ops", [])) for r in n_rows
+        )
+        k_dist: Counter[str] = Counter(str(r.get("n_injected_errors")) for r in n_rows)
+        by_lang_keys = sorted({(str(b["lang"]), str(b["base_tier"])) for b in base_rows_n},
+                              key=lambda x: (langs.index(x[0]) if x[0] in langs else 99, x[1]))
+        by_lang: dict[str, dict[str, int]] = {}
+        for lg, tier in by_lang_keys:
+            by_lang.setdefault(lg, {})[tier] = int(
+                sum(1 for r in n_rows if str(r["lang"]) == lg and str(r["base_tier"]) == tier)
+            )
+        gen = len(n_rows)
+        stats.update({
+            "generated": gen,
+            "shortfall": int(shortfall),
+            "exhausted": bool(exhausted),
+            "unattempted_combinations": max(
+                0, int(stats["total_possible_combinations"]) - int(stats["combinations_attempted"])
+            ),
+            "skip_counts": dict(sorted(skip_counts.items())),
+            "sentence_attempt_outcomes": dict(sorted(sentence_outcomes.items())),
+            "valid_pool_size": gen,
+            "k_distribution": dict(sorted(k_dist.items())),
+            "ops_distribution": dict(sorted(ops_dist.items())),
+            "ops_combo_counts": dict(sorted(combo_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "bases_covered": sum(1 for v in bid_counts.values() if v > 0),
+            "per_base_counts": {bid: int(bid_counts.get(bid, 0)) for bid in base_ids},
+            "pool_sizes": _pool_summary_from_counts(bid_counts, base_rows_n, langs),
+            "by_lang": by_lang,
+            "llm_calls": {
+                "requests": int(llm_calls.get("requests", 0)),
+                "accepted": int(llm_calls.get("accepted", 0)),
+                "skipped": int(llm_calls.get("skipped", 0)),
+                "rejected": int(llm_calls.get("rejected", 0)),
+            },
+            "orphaned_accepted_calls": max(
+                0, int(llm_calls.get("accepted", 0)) - sum(int(r.get("n_injected_errors", 0)) for r in n_rows)
+            ),
+        })
+        if passes is not None:
+            stats["passes_completed"] = passes
+        stats["note"] = (
+            f"n={n} ({stats['mode']}={stats['value']}): {gen} generated / {stats['shortfall']} shortfall, "
+            f"{stats['combinations_attempted']} of {stats['total_possible_combinations']} combinations attempted, "
+            f"{stats['attempts_total']} sentence attempts; pending-audit LLM labels (not gold)."
+        )
+
+    per_n: dict[str, dict[str, Any]] = {}
+    rows_out: list[dict[str, Any]] = []
+    if not any_enabled:
+        reason = (
+            "llm_perturbation disabled (--no-llm)" if no_llm and enabled else
+            "llm_perturbation disabled (enabled=false)" if not enabled else
+            "llm_perturbation disabled (--no-llm)"
+        )
+        for k in counts_cfg:
+            st = _skeleton(int(k), counts_cfg[k])
+            st["disabled"] = True
+            st["no_llm"] = bool(no_llm)
+            st["note"] = f"n={k} not generated: {reason}."
+            per_n[k] = st
+        info = _llm_info(config_info, enabled, no_llm, counts_cfg, ops_pool, lseed, per_n, [],
+                         eligible_bases, calls, failures)
+        info["note"] = f"{reason}: no LLM perturbed rows and no llm_perturb calls."
+        return [], info
+
+    if not eligible_bases:
+        for k in counts_cfg:
+            st = _skeleton(int(k), counts_cfg[k])
+            st["exhausted"] = True
+            st["shortfall"] = 0 if st["mode"] == "all" else int(st["value"])
+            st["note"] = f"n={k}: no eligible non-English base rows available."
+            per_n[k] = st
+        info = _llm_info(config_info, enabled, no_llm, counts_cfg, ops_pool, lseed, per_n, [],
+                         eligible_bases, calls, failures)
+        info["note"] = "no eligible non-English base rows available"
+        return [], info
+
+    seen_texts_by_base: dict[str, set[str]] = {
+        str(b["record_id"]): {str(b["candidate_text"])} for b in eligible_bases
+    }
+    for r in deterministic_neg_rows or []:
+        bid = str(r.get("base_record_id"))
+        if bid in seen_texts_by_base:
+            seen_texts_by_base[bid].add(str(r.get("candidate_text")))
+    llm_seq_by_base: Counter[str] = Counter()
+    system_prompts = {lg: build_perturb_system_prompt(ANCHOR_LANG, lg) for lg in {str(b["lang"]) for b in eligible_bases}}
+    eff_concurrency = max(1, int(concurrency or 1))
+    run_parallel = backend is not None and getattr(backend, "name", None) != "replay" and eff_concurrency > 1
+
+    for k in counts_cfg:
+        n = int(k)
+        value = counts_cfg[k]
+        stats = _skeleton(n, value)
+        skip_counts: Counter = Counter()
+        sentence_outcomes: Counter = Counter()
+        llm_calls: Counter = Counter()
+        skipped_examples: list[dict[str, Any]] = stats["skipped_examples"]
+        n_rows: list[dict[str, Any]] = []
+        if stats["mode"] == "numeric" and int(value) == 0:
+            _finalize_n(n, stats, [], eligible_bases, skip_counts, sentence_outcomes, llm_calls,
+                        shortfall=0, exhausted=False)
+            per_n[k] = stats
+            continue
+        all_combos = list(itertools.combinations(ops_pool, n))
+        schedule: list[tuple[int, tuple[str, ...], int]] = []
+        if stats["mode"] == "all":
+            for idx in range(len(eligible_bases)):
+                for combo in all_combos:
+                    schedule.append((idx, tuple(combo), 1))
+        else:
+            rng_bases = random.Random(f"{lseed}:llm_counts:{n}:bases")
+            idx_order = list(range(len(eligible_bases)))
+            rng_bases.shuffle(idx_order)
+            queues: dict[int, list[tuple[str, ...]]] = {}
+            for idx in idx_order:
+                bid = str(eligible_bases[idx]["record_id"])
+                q = list(all_combos)
+                random.Random(f"{lseed}:llm_counts:{n}:base:{bid}:combos").shuffle(q)
+                queues[idx] = q
+            ptrs = {idx: 0 for idx in idx_order}
+            pass_no = 0
+            while True:
+                progressed = False
+                pass_no += 1
+                for idx in idx_order:
+                    if ptrs[idx] < len(queues[idx]):
+                        schedule.append((idx, queues[idx][ptrs[idx]], pass_no))
+                        ptrs[idx] += 1
+                        progressed = True
+                if not progressed:
+                    break
+        want = None if stats["mode"] == "all" else int(value)
+        pos = 0
+        last_pass = 0
+        while pos < len(schedule):
+            if want is not None and len(n_rows) >= want:
+                break
+            remaining = len(schedule) - pos if want is None else (want - len(n_rows))
+            size = min(eff_concurrency if run_parallel else 1, remaining)
+            chunk = schedule[pos:pos + size]
+            pos += size
+            jobs = []
+            for idx, combo, pass_no in chunk:
+                base = eligible_bases[idx]
+                jobs.append((idx, combo, pass_no, base))
+            if run_parallel and len(jobs) > 1:
+                with ThreadPoolExecutor(max_workers=min(eff_concurrency, len(jobs))) as pool:
+                    futs = [
+                        pool.submit(
+                            _run_llm_perturb_job, backend, base=base, combo=combo, n=n, lseed=lseed,
+                            system_prompt=system_prompts[str(base["lang"])], max_output_tokens=max_output_tokens,
+                        )
+                        for _idx, combo, _pn, base in jobs
+                    ]
+                    results = [f.result() for f in futs]
+            else:
+                results = [
+                    _run_llm_perturb_job(
+                        backend, base=base, combo=combo, n=n, lseed=lseed,
+                        system_prompt=system_prompts[str(base["lang"])], max_output_tokens=max_output_tokens,
+                    )
+                    for _idx, combo, _pn, base in jobs
+                ]
+            for (_idx, combo, pass_no, base), job_res in zip(jobs, results, strict=True):
+                bid = str(base["record_id"])
+                lang, tier = str(base["lang"]), str(base["base_tier"])
+                last_pass = max(last_pass, int(pass_no))
+                stats["combinations_attempted"] += 1
+                stats["per_base_combinations_attempted"][bid] += 1
+                stats["attempts_total"] += int(job_res.get("attempts", 0))
+                stats["per_base_attempts"][bid] += int(job_res.get("attempts", 0))
+                calls.extend(job_res.get("calls") or [])
+                failures.extend(job_res.get("failures") or [])
+                for c in job_res.get("calls") or []:
+                    llm_calls["requests"] += 1
+                    st = str(c.get("status"))
+                    if st in ("accepted", "skipped", "rejected"):
+                        llm_calls[st] += 1
+                for outcome, cnt in (job_res.get("attempt_outcomes") or {}).items():
+                    sentence_outcomes[str(outcome)] += int(cnt)
+                if not job_res.get("ok"):
+                    why = str(job_res.get("reason") or "failed")
+                    skip_counts[why] += 1
+                    if len(skipped_examples) < 300:
+                        skipped_examples.append({
+                            "base_record_id": bid, "lang": lang, "base_tier": tier, "n_errors": n,
+                            "ops": list(combo), "reason": why,
+                        })
+                    continue
+                res = job_res["result"]
+                final_text = str(res["final_text"])
+                if final_text in seen_texts_by_base[bid]:
+                    skip_counts["skipped_duplicate"] += 1
+                    if len(skipped_examples) < 300:
+                        skipped_examples.append({
+                            "base_record_id": bid, "lang": lang, "base_tier": tier, "n_errors": n,
+                            "ops": list(combo), "reason": "skipped_duplicate",
+                        })
+                    continue
+                seq = 0
+                if n >= 2:
+                    llm_seq_by_base[bid] += 1
+                    seq = llm_seq_by_base[bid]
+                row = _build_llm_negative_row(
+                    base, n, combo, value, final_text, res["errors"], res["edits"], res["scores"], lseed, seq,
+                )
+                seen_texts_by_base[bid].add(final_text)
+                n_rows.append(row)
+                rows_out.append(row)
+        gen = len(n_rows)
+        if stats["mode"] == "all":
+            shortfall, exhausted = 0, True
+        else:
+            want_v = int(value)
+            shortfall = max(0, want_v - gen)
+            exhausted = bool(shortfall > 0 or stats["combinations_attempted"] >= stats["total_possible_combinations"])
+        _finalize_n(n, stats, n_rows, eligible_bases, skip_counts, sentence_outcomes, llm_calls,
+                    shortfall=shortfall, exhausted=exhausted,
+                    passes=last_pass if stats["mode"] == "numeric" else None)
+        per_n[k] = stats
+
+    info = _llm_info(config_info, enabled, no_llm, counts_cfg, ops_pool, lseed, per_n, rows_out,
+                     eligible_bases, calls, failures)
+    return rows_out, info
+
+
+def _llm_info(
+    config_info: dict[str, Any], enabled: bool, no_llm: bool, counts_cfg: dict[str, Any],
+    ops_pool: list[str], lseed: int, per_n: dict[str, Any], rows_out: list[dict[str, Any]],
+    eligible_bases: list[dict[str, Any]], calls: list[dict[str, Any]], failures: list[dict[str, Any]],
+) -> dict[str, Any]:
+    llm_calls = [c for c in calls if c.get("kind") == "llm_perturb"]
+    accepted_rids = [str(c.get("request_id")) for c in llm_calls if c.get("status") == "accepted"]
+    row_edit_rids = {
+        str((ed.get("provenance") or {}).get("request_id"))
+        for r in rows_out for ed in ((r.get("annotations") or {}).get("llm") or {}).get("edits", [])
+    }
+    orphan_rids = [rid for rid in accepted_rids if rid not in row_edit_rids]
+    call_summary = {
+        "requests": len(llm_calls),
+        "accepted": sum(1 for c in llm_calls if c.get("status") == "accepted"),
+        "skipped": sum(1 for c in llm_calls if c.get("status") == "skipped"),
+        "rejected": sum(1 for c in llm_calls if c.get("status") == "rejected"),
+        "accepted_row_edits": len(row_edit_rids),
+        "orphaned_accepted_calls": len(orphan_rids),
+        "orphaned_request_ids": orphan_rids,
+    }
+    return {
+        "enabled": enabled,
+        "no_llm": bool(no_llm),
+        "mode": "counts",
+        "config": config_info,
+        "counts": copy.deepcopy(counts_cfg),
+        "ops": list(ops_pool),
+        "seed": lseed,
+        "per_n": per_n,
+        "total_generated": len(rows_out),
+        "total_generated_single": sum(1 for r in rows_out if r.get("complexity") == "single"),
+        "total_generated_multi": sum(1 for r in rows_out if r.get("complexity") == "multi"),
+        "base_rows_total": len(eligible_bases),
+        "orphaned_accepted_calls": call_summary["orphaned_accepted_calls"],
+        "orphaned_request_ids": orphan_rids,
+        "call_summary": call_summary,
+        "note": "LLM single/multi perturbations in counts mode: non-English base rows only, n distinct LLM ops "
+                "in canonical configured order (unordered op-subset combinations), n=1 single-edit schema and "
+                "n>=2 sequential single-edit composition with mapped non-overlapping spans and replayable edits; "
+                "label_status=llm_generated_pending_audit (requested LLM_OPS labels, NOT gold by construction). "
+                "'all' attempts every (base, op-subset) once (A * C(len(ops), n) combinations, which can be "
+                "enormous and costs one or more LLM calls per step); numeric N samples distinct valid combinations "
+                "seeded round-robin without replacement and stops at N accepted rows (honest shortfall/exhausted); "
+                "0 generates none; enabled=false or --no-llm generates no rows/calls. Accepted calls from failed "
+                "multi rows remain billed and are disclosed as orphaned_accepted_calls.",
+    }
+
+
+# ------------------------------------------------------------------------------------------------
 # Pair sampling + triplets
 # ------------------------------------------------------------------------------------------------
 
@@ -1743,7 +2549,8 @@ def build_triplets(
                     tdoc = doc_index[(aid, t)]
                     neg_scores = neg["annotations"]["scores"]
                     neg_suffix = neg["record_id"].rsplit(":", 1)[-1]
-                    triplets.append({
+                    neg_is_llm = neg.get("candidate_kind") == "llm_perturbed"
+                    triplet_row = {
                         "triplet_id": triplet_id_for(aid, s, t, role, tier, neg_suffix),
                         "anchor_id": aid, "topic": a["topic"],
                         "source_lang": s, "target_lang": t,
@@ -1754,21 +2561,35 @@ def build_triplets(
                         "negative_op": neg["perturbation"],
                         "negative_ops": list(neg.get("perturbation_ops") or [neg["perturbation"]]),
                         "negative_complexity": neg.get("complexity", "single"),
+                        "negative_injected_error_count": int(neg.get("n_injected_errors", 1)),
                         "source_text": src_row["candidate_text"],
                         "positive_text": pos_row["candidate_text"],
                         "negative_text": neg["candidate_text"],
-                        "gold_negative": {
-                            "penalty_total": neg_scores["penalty_total"],
-                            "error_count": neg_scores["error_count"],
-                            "errors": neg["annotations"]["errors"],
-                            "scores": neg_scores,
-                        },
                         "source_doc_id": sdoc["doc_id"], "target_doc_id": tdoc["doc_id"],
                         "source_title": sdoc["title"], "target_title": tdoc["title"],
                         "source_url": sdoc["url"], "target_url": tdoc["url"],
                         "source_revision_id": sdoc["revision_id"], "target_revision_id": tdoc["revision_id"],
                         "schema_version": SCHEMA_VERSION,
-                    })
+                    }
+                    if neg_is_llm:
+                        triplet_row["llm_negative"] = {
+                            "label_status": "llm_generated_pending_audit",
+                            "pending_audit": True,
+                            "errors": neg["annotations"]["errors"],
+                            "scores": neg_scores,
+                            "penalty_total": neg_scores["penalty_total"],
+                            "error_count": neg_scores["error_count"],
+                            "note": "LLM-generated negative (requested LLM_OPS labels mechanically validated, pending "
+                                    "independent audit); NOT gold_by_construction. No gold_negative field.",
+                        }
+                    else:
+                        triplet_row["gold_negative"] = {
+                            "penalty_total": neg_scores["penalty_total"],
+                            "error_count": neg_scores["error_count"],
+                            "errors": neg["annotations"]["errors"],
+                            "scores": neg_scores,
+                        }
+                    triplets.append(triplet_row)
                     pair_n += 1
                 combos_meta.append({
                     **combo_key, "source_record_id": src_row["record_id"], "positive_record_id": pos_row["record_id"],
@@ -1839,6 +2660,11 @@ def build_sampling_manifest(
             "by_positive_tier": dict(Counter(t["positive_tier"] for t in triplets)),
             "by_negative_op": dict(Counter(t["negative_op"] for t in triplets)),
             "by_negative_complexity": dict(Counter(t.get("negative_complexity", "single") for t in triplets)),
+            "by_negative_kind": dict(Counter(
+                "llm_pending_audit" if isinstance(t.get("llm_negative"), dict) else "deterministic_gold"
+                for t in triplets
+            )),
+            "llm_negative_triplets": sum(1 for t in triplets if isinstance(t.get("llm_negative"), dict)),
             "by_negative_error_count": {
                 str(k): v for k, v in sorted(Counter(len(t.get("negative_ops") or [t.get("negative_op")]) for t in triplets).items())
             },
@@ -1998,6 +2824,30 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
         print(f"[negatives] {len(neg_rows)} perturbed rows = {len(single_neg_rows)} single + {len(multi_neg_rows)} multi "
               f"(requested multi={multi_info.get('requested')}, shortfall={multi_info.get('shortfall')}; base rows={len(base_rows)}; "
               f"min single pool per base={pool_min}; ops={len(cfg['triplets']['negative_ops'])})", flush=True)
+
+    # -- 3b. LLM perturbations (optional counts mode; single + multi) ---------------------------
+    llm_neg_rows, llm_info = build_llm_perturb_rows(
+        None if no_llm else backend, anchors, base_rows, langs, cfg, seed,
+        deterministic_neg_rows=neg_rows, calls=calls, failures=failures,
+        concurrency=concurrency, no_llm=no_llm, max_output_tokens=1024,
+    )
+    negatives_info["llm_perturbation"] = llm_info
+    if llm_neg_rows:
+        neg_rows = [*neg_rows, *llm_neg_rows]
+    if not cfg["llm_perturbation"]["enabled"]:
+        print("[negatives] llm_perturbation disabled (enabled=false): 0 LLM perturbed rows, 0 llm_perturb calls", flush=True)
+    elif no_llm:
+        print("[negatives] llm_perturbation skipped (--no-llm): 0 LLM perturbed rows, 0 llm_perturb calls", flush=True)
+    else:
+        per_n_llm = llm_info.get("per_n") or {}
+        llm_summary = ", ".join(
+            f"n={n}: {st.get('generated')}/{st.get('value')} (shortfall {st.get('shortfall')}, exhausted={st.get('exhausted')})"
+            for n, st in sorted(per_n_llm.items(), key=lambda kv: int(kv[0]))
+        )
+        print(f"[negatives] {len(llm_neg_rows)} LLM perturbed rows (pending audit) = "
+              f"{llm_info.get('total_generated_single')} single + {llm_info.get('total_generated_multi')} multi "
+              f"(ops={len(cfg['llm_perturbation']['ops'])}; {llm_summary}; "
+              f"orphaned accepted calls={llm_info.get('orphaned_accepted_calls')})", flush=True)
 
     # -- 4. sample pairs + triplets ------------------------------------------------------------
     sampled_pairs = sample_pairs(anchors, langs, int(cfg["triplets"]["pairs_per_anchor"]), seed)
@@ -2236,14 +3086,26 @@ def _write_triplet_outputs(
     by_lang = dict(Counter(r.get("lang") for r in rows))
     by_anchor = dict(Counter(r.get("anchor_id") for r in rows))
     pert_rows_all = [r for r in rows if r.get("candidate_kind") == "perturbed"]
+    llm_rows_all = [r for r in rows if r.get("candidate_kind") == "llm_perturbed"]
+    neg_rows_all = [*pert_rows_all, *llm_rows_all]
     by_base_tier = dict(Counter(r.get("base_tier") for r in pert_rows_all))
-    by_perturbation = dict(Counter(r.get("perturbation") for r in pert_rows_all))
-    by_complexity = dict(Counter(r.get("complexity", "single") for r in pert_rows_all))
-    by_error_count = {str(k): v for k, v in sorted(Counter(int(r.get("n_injected_errors", 1)) for r in pert_rows_all).items())}
+    by_base_tier_llm = dict(Counter(r.get("base_tier") for r in llm_rows_all))
+    by_base_tier_neg = dict(Counter(r.get("base_tier") for r in neg_rows_all))
+    by_perturbation = dict(Counter(r.get("perturbation") for r in neg_rows_all))
+    by_complexity = dict(Counter(r.get("complexity", "single") for r in neg_rows_all))
+    by_error_count = {str(k): v for k, v in sorted(Counter(int(r.get("n_injected_errors", 1)) for r in neg_rows_all).items())}
     trip_complexity = dict(Counter(t.get("negative_complexity", "single") for t in triplets))
     trip_neg_error_count = {
         str(k): v for k, v in sorted(Counter(len(t.get("negative_ops") or [t.get("negative_op")]) for t in triplets).items())
     }
+    trip_neg_kind = dict(Counter(
+        "llm_pending_audit" if isinstance(t.get("llm_negative"), dict) else "deterministic_gold"
+        for t in triplets
+    ))
+    llm_triplet_count = sum(1 for t in triplets if isinstance(t.get("llm_negative"), dict))
+    llm_perturb_calls = [c for c in calls if c.get("kind") == "llm_perturb"]
+    llm_block_info = negatives_info.get("llm_perturbation") or {}
+    llm_orphan_count = int(llm_block_info.get("orphaned_accepted_calls", 0) or 0)
     trip_src = dict(Counter(t["source_lang"] for t in triplets))
     trip_tgt = dict(Counter(t["target_lang"] for t in triplets))
     trip_role = dict(Counter(t["source_role"] for t in triplets))
@@ -2279,6 +3141,9 @@ def _write_triplet_outputs(
         "cost_basis": "standard sync Chat Completions (no Batch API; cache writes 1.25x input)",
         "anchor_improvement_only": True, "no_better_for_anchor_lang": True,
         "expected_better_docs": expected_better,
+        "stages": ["improve"] + (["llm_perturb"] if cfg["llm_perturbation"]["enabled"] and not no_llm else []),
+        "llm_perturb_requests": len(llm_perturb_calls),
+        "llm_perturb_orphaned_accepted_calls": llm_orphan_count,
     }
     config_block = {
         "backend": backend_name, "model": backend.model if backend is not None else "none",
@@ -2290,6 +3155,7 @@ def _write_triplet_outputs(
         "multi_negatives_per_positive": int(cfg["triplets"].get("multi_negatives_per_positive", 0)),
         "negative_ops": list(cfg["triplets"]["negative_ops"]),
         "multi_perturbation": copy.deepcopy(cfg["multi_perturbation"]),
+        "llm_perturbation": copy.deepcopy(cfg["llm_perturbation"]),
         "evaluation": copy.deepcopy(cfg["evaluation"]),
         "languages": langs, "anchor_lang": ANCHOR_LANG, "source_lang": ANCHOR_LANG,
         "anchor_role": "anchor", "no_better_for_en": True,
@@ -2329,8 +3195,9 @@ def _write_triplet_outputs(
                     "simply have no better row (triplets needing a better source/positive for that doc/lang are omitted).",
         },
         "prompt_versions": {
-            "improve": IMPROVE_PROMPT_VERSION, "judge": None,
-            "note": "judge prompt (judge-v1) is not part of this dataset build; blind MQM evaluation is Phase 2.",
+            "improve": IMPROVE_PROMPT_VERSION, "perturb": PERTURB_PROMPT_VERSION, "judge": None,
+            "note": "judge prompt (judge-v1) is not part of this dataset build; blind MQM evaluation is Phase 2. "
+                    "perturb is the single-edit LLM perturbation prompt/schema version used for LLM negative rows.",
         },
         "llm": llm_block,
         "label_trust": {
@@ -2346,6 +3213,11 @@ def _write_triplet_outputs(
             "gold_by_construction": "deterministic per-error-count perturbations (1..n injected errors; negatives only); "
                                     "error type/severity/span/score fixed by construction — the only rows carrying "
                                     "constructed gold MQM annotations/scores",
+            "llm_generated_pending_audit": "LLM-generated single/multi perturbations (non-English base rows only; negatives "
+                                           "only): requested LLM_OPS type/severity/weight labels with mechanically verified, "
+                                           "replayable spans/edits and computed scores, but whether the model truly introduced "
+                                           "the requested errors is pending independent audit — NOT gold_by_construction and "
+                                           "never to be reported as gold",
         },
         "license": "CC BY-SA 4.0 (Wikipedia article revisions across 8 language wikis; attribution via per-record URLs and revision ids)",
         "counts": {
@@ -2354,13 +3226,20 @@ def _write_triplet_outputs(
             "by_candidate_kind": by_kind, "by_label_status": by_status,
             "by_lang": by_lang, "by_anchor": by_anchor,
             "perturbed_total": len(pert_rows_all),
-            "by_base_tier_perturbed": by_base_tier, "by_perturbation": by_perturbation,
+            "llm_perturbed_total": len(llm_rows_all),
+            "negatives_total": len(neg_rows_all),
+            "by_base_tier_perturbed": by_base_tier,
+            "by_base_tier_llm_perturbed": by_base_tier_llm,
+            "by_base_tier_negatives": by_base_tier_neg,
+            "by_perturbation": by_perturbation,
             "by_complexity": by_complexity, "by_error_count": by_error_count,
             "by_triplet_source_lang": trip_src, "by_triplet_target_lang": trip_tgt,
             "by_source_role": trip_role, "by_positive_tier": trip_tier,
             "by_negative_op": trip_op, "by_pair": trip_pair, "by_direction": trip_dir,
             "by_triplet_negative_complexity": trip_complexity,
             "by_triplet_negative_error_count": trip_neg_error_count,
+            "by_triplet_negative_kind": trip_neg_kind,
+            "llm_negative_triplets": llm_triplet_count,
             "better_accepted_by_lang": better_accepted_by_lang,
         },
     }
@@ -2382,7 +3261,11 @@ def _write_triplet_outputs(
         "`target_url`, `target_revision_id`). Human translations are the current Wikipedia article revisions at "
         "acquisition time (plain-text extracts via the MediaWiki API), not CX raw-MT pairs. Changes: non-English human "
         "translations were minimally edited by an LLM (BETTER tier) and all candidate texts were deterministically "
-        "perturbed (negative candidates) by this pipeline.\n\n"
+        "perturbed (negative candidates) by this pipeline."
+        + (" Non-English negative candidates also include LLM-perturbed rows (label_status=llm_generated_pending_audit: "
+           "mechanically verified replayable edits/spans with requested LLM error labels, pending audit, not gold)."
+           if llm_rows_all else "")
+        + "\n\n"
         "Any redistribution of the text (including `reader.html` excerpts) must preserve attribution and the CC BY-SA 4.0 license.\n",
         encoding="utf-8",
     )
@@ -2411,6 +3294,18 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
     lines.append(f"- **English anchor:** `{manifest['anchor_lang']}` — English is the clean anchor reference (`role='anchor'`, `label_status='anchor_reference'`) and is used **only** to generate BETTER translations for the other languages. There is **no BETTER row for English**, and English only appears as source role `anchor` and positive tier `human`.")
     lines.append(f"- **Non-English source roles:** `human` or `better` (configured: {', '.join(manifest['config']['source_roles'])}); **positive tiers:** `human` or `better` (configured: {', '.join(manifest['config']['positive_tiers'])}), filtered by availability per doc/language.")
     lines.append(f"- **Anchors:** {manifest['counts']['total_anchors']} · **documents:** {manifest['counts']['total_documents']} (anchor × language) · **candidate rows:** {manifest['counts']['total_candidates']} · **triplets:** {manifest['counts']['total_triplets']}")
+    _llm_neg_info = negs.get("llm_perturbation") or {}
+    _llm_neg_total = int(_llm_neg_info.get("total_generated", 0) or 0)
+    _llm_pending_sentence = (
+        f" LLM-perturbed negatives ({_llm_neg_total} rows, label_status `llm_generated_pending_audit`) are **NOT gold**: "
+        "their requested LLM error types/spans are mechanically verified and replayable, but error type fidelity is "
+        "pending independent audit. Triplets referencing LLM negatives carry `llm_negative` with the pending label and "
+        "have **no `gold_negative`** field."
+        if _llm_neg_total else
+        " LLM-perturbed negatives are disabled/zero in this build; if enabled they are labelled "
+        "`llm_generated_pending_audit` (pending audit, NOT gold) and triplets referencing them carry `llm_negative` "
+        "instead of `gold_negative`."
+    )
     if negs.get("mode") == "counts":
         _mneg_top = negs.get("multi_perturbation") or {}
         _pn_top = _mneg_top.get("per_n") or {}
@@ -2426,6 +3321,7 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
             "Positive candidates (`human`/`better`, including the English anchor) carry `annotations.errors: []` and "
             "`annotations.scores: null`: they are assumed-clean/claimed reference texts, **not** gold MQM annotations "
             "(blind evaluation found residual background errors in every language). There is no `gold_positive` field."
+            + _llm_pending_sentence
         )
     else:
         lines.append(
@@ -2435,6 +3331,7 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
             "English anchor) carry `annotations.errors: []` and `annotations.scores: null`: they are assumed-clean/claimed reference "
             "texts, **not** gold MQM annotations (blind evaluation found residual background errors in every language). There is no "
             "`gold_positive` field."
+            + _llm_pending_sentence
         )
     lines.append(f"- License: {manifest['license']} — see `LICENSE-DATA.md` and per-record URLs/revision ids.")
     lines.append("")
@@ -2583,6 +3480,53 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
             ["config", json.dumps(mcfg, ensure_ascii=False)],
         ]))
         lines.append("")
+    lines.append("## LLM perturbation negatives (pending audit, NOT gold)")
+    lines.append("")
+    _llm_cfg_rep = _llm_neg_info.get("config") or (manifest.get("config") or {}).get("llm_perturbation") or {}
+    _llm_per_n = _llm_neg_info.get("per_n") or {}
+    lines.append("LLM perturbation negatives are an optional counts-mode tier for **non-English** base rows (`human` + `better` "
+                 "where present; English anchor rows are never LLM-perturbed): for each configured error count n, n distinct "
+                 "LLM ops from the configured ops list are applied in canonical order (unordered op-subset combinations; at most "
+                 "one row per (base, op-subset); no duplicate candidate text per base across base/deterministic/LLM rows). n=1 "
+                 "uses the single-edit prompt/schema (`perturb-v1`); n>=2 composes n sequential single edits on the same base "
+                 "text with unchanged-prefix/suffix span mapping and conflict/overlap rejection. Every row has "
+                 "`candidate_kind=\"llm_perturbed\"`, `label_status=\"llm_generated_pending_audit\"`, requested LLM_OPS "
+                 "category/severity/weights, replayable `annotations.llm.edits` (orig_start/orig_end/original_sentence/"
+                 "edited_sentence/provenance), and computed scores for the claimed errors — **these labels are pending audit, "
+                 "NEVER gold_by_construction**. `all` attempts every (base, op-subset) once (A × C(len(ops), n) combinations and "
+                 "LLM calls, which can be enormous/costly); a numeric N samples distinct valid combos seeded round-robin without "
+                 "replacement and stops at N accepted rows with honest shortfall/exhausted; 0 generates none; enabled=false or "
+                 "`--no-llm` generates no rows/calls. Accepted calls from a failed multi row's earlier steps remain billed and are "
+                 "disclosed as orphaned accepted calls. Triplets referencing LLM rows carry `llm_negative` (pending label, "
+                 "matching row annotations) and **no `gold_negative`**; deterministic negatives remain the only gold rows.")
+    lines.append("")
+    lines.append(f"- Enabled: `{_llm_cfg_rep.get('enabled')}` · no_llm build: `{_llm_neg_info.get('no_llm')}` · "
+                 f"counts: `{json.dumps(_llm_cfg_rep.get('counts') or {}, ensure_ascii=False)}` · "
+                 f"ops ({len(_llm_cfg_rep.get('ops') or [])}): `{json.dumps(_llm_cfg_rep.get('ops') or [], ensure_ascii=False)}` · "
+                 f"total generated: `{_llm_neg_info.get('total_generated', 0)}` "
+                 f"(single `{_llm_neg_info.get('total_generated_single', 0)}`, multi `{_llm_neg_info.get('total_generated_multi', 0)}`) · "
+                 f"orphaned accepted calls: `{_llm_neg_info.get('orphaned_accepted_calls', 0)}`")
+    if _llm_per_n:
+        lines.append("")
+        lines.append(_md_table(
+            ["n", "mode/value", "requested", "generated", "shortfall", "exhausted", "total combos", "combos attempted",
+             "attempts (calls)", "accepted/skipped/rejected calls", "orphaned accepted", "skips (reasons)", "bases covered",
+             "ops distribution"],
+            [[n, f"{st.get('mode')}={st.get('value')}", st.get("requested"), st.get("generated"), st.get("shortfall"),
+              st.get("exhausted"), st.get("total_possible_combinations"), st.get("combinations_attempted"),
+              st.get("attempts_total"),
+              f"{((st.get('llm_calls') or {}).get('accepted', 0))}/{(st.get('llm_calls') or {}).get('skipped', 0)}/"
+              f"{(st.get('llm_calls') or {}).get('rejected', 0)}",
+              st.get("orphaned_accepted_calls", 0), json.dumps(st.get("skip_counts") or {}), st.get("bases_covered"),
+              json.dumps(st.get("ops_distribution") or {})]
+             for n, st in sorted(_llm_per_n.items(), key=lambda kv: int(kv[0]))],
+        ))
+        lines.append("")
+    lines.append("- Pending-audit warning: all `llm_perturbed` candidate rows and `llm_negative` triplet payloads are "
+                 "**pending independent audit, not gold**; do not merge them into gold MQM statistics without stratification. "
+                 "Per-n details (per-base counts/attempts, skip reasons, combo distributions, call summary) are in "
+                 "`manifest.json` → `negatives.llm_perturbation`.")
+    lines.append("")
     lines.append("## Sampled language pairs (balanced, deterministic)")
     lines.append("")
     lines.append(f"- Total possible ordered pairs (`s≠t`): {samp['total_possible_pairs']} · sampled pairs: {samp['n_pairs_sampled']} ({samp['pairs_per_anchor']} per anchor) · seed {samp['seed']}")
@@ -2619,6 +3563,9 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
     lines.append(_md_table(["negative errors", "triplets"], [[k, v] for k, v in sorted(manifest["counts"].get("by_triplet_negative_error_count", {}).items())]))
     lines.append("")
     lines.append(f"- Negative quota: `multi_negatives_per_positive={samp.get('multi_negatives_per_positive', 0)}` · quota fallbacks: {json.dumps(samp.get('quota_fallbacks', {}))}")
+    lines.append(f"- Triplet negative kind: deterministic gold `{(manifest['counts'].get('by_triplet_negative_kind') or {}).get('deterministic_gold', 0)}` · "
+                 f"LLM pending-audit `{(manifest['counts'].get('by_triplet_negative_kind') or {}).get('llm_pending_audit', 0)}` "
+                 "(LLM-negative triplets have `llm_negative`, no `gold_negative`, and are NOT gold)")
     lines.append("")
     lines.append(_md_table(["negative_op", "triplets"], [[k, v] for k, v in sorted(manifest["counts"]["by_negative_op"].items(), key=lambda kv: (-kv[1], kv[0]))]))
     lines.append("")
@@ -2662,9 +3609,11 @@ def _excerpt(text: str, limit: int = 1100) -> str:
 
 
 def _marked_negative(row: dict[str, Any]) -> str:
-    """Escaped negative text excerpt with all gold error spans highlighted (single- and multi-error rows)."""
+    """Escaped negative text excerpt with all error spans highlighted (deterministic gold or LLM pending-audit)."""
     text = str(row.get("negative_text") or "")
-    errs = [e for e in ((row.get("gold_negative") or {}).get("errors") or []) if isinstance(e, dict)]
+    gold = row.get("gold_negative") if isinstance(row.get("gold_negative"), dict) else {}
+    llm = row.get("llm_negative") if isinstance(row.get("llm_negative"), dict) else {}
+    errs = [e for e in (gold.get("errors") or llm.get("errors") or []) if isinstance(e, dict)]
     spans: list[tuple[int, int, dict[str, Any]]] = []
     for e in errs:
         s, en = int(e.get("span_start") or 0), int(e.get("span_end") or 0)
@@ -2722,7 +3671,9 @@ def render_triplets_reader(out_dir: Path) -> Path:
         provider = ", ".join(str(x) for x in provider)
     parts.append(f"<p>BETTER backend: <b>{esc(backend)}</b> · model {esc(llm.get('model'))} · provider {esc(provider or 'n/a')} · "
                  f"requests {llm.get('requests', 0)} (accepted {llm.get('accepted', 0)}, rejected {llm.get('rejected', 0)}, cached {llm.get('cached_hits', 0)}) · "
-                 f"cost USD {llm.get('cost_usd', 0.0)} · improve prompt {esc(manifest['prompt_versions']['improve'])} · judge not run (Phase 2)</p>")
+                 f"cost USD {llm.get('cost_usd', 0.0)} · improve prompt {esc(manifest['prompt_versions']['improve'])} · "
+                 f"perturb prompt {esc(manifest['prompt_versions'].get('perturb') or 'n/a')} · "
+                 f"LLM-perturb orphaned accepted calls {llm.get('llm_perturb_orphaned_accepted_calls', 0)} · judge not run (Phase 2)</p>")
     subs = acq.get("substitutions") or []
     parts.append(f"<p>Human translations = current Wikipedia article revisions (plain-text extracts via MediaWiki API, snapshot {esc(acq.get('snapshot'))}); "
                  f"titles: {esc(', '.join(manifest['acquisition']['titles']))}"
@@ -2734,7 +3685,8 @@ def render_triplets_reader(out_dir: Path) -> Path:
                        ("candidate rows", counts["total_candidates"]), ("triplets", counts["total_triplets"]),
                        ("sampled pairs", manifest["sampling"]["n_pairs_sampled"]),
                        ("single negatives", complexity_counts.get("single", 0)),
-                       ("multi negatives", complexity_counts.get("multi", 0))):
+                       ("multi negatives", complexity_counts.get("multi", 0)),
+                       ("LLM negatives (pending audit)", counts.get("llm_perturbed_total", 0))):
         parts.append(f"<div class='stat'><div class='v'>{val}</div><div class='l'>{esc(label)}</div></div>")
     parts.append("</div>")
     neg_obj = manifest.get("negatives") or {}
@@ -2756,13 +3708,43 @@ def render_triplets_reader(out_dir: Path) -> Path:
                          f"<td>{st.get('combinations_attempted')}</td><td>{st.get('attempts_total')}</td>"
                          f"<td>{st.get('bases_covered')}</td><td>{esc(json.dumps(st.get('skip_counts') or {}, ensure_ascii=False))}</td></tr>")
         parts.append("</table>")
+    llm_neg_r = neg_obj.get("llm_perturbation") or {}
+    llm_per_n = llm_neg_r.get("per_n") or {}
+    parts.append("<h3 class='sec-title'>LLM perturbation negatives (pending audit, NOT gold)</h3>")
+    parts.append("<p class='note'><b>Pending audit:</b> LLM-perturbed negatives are labelled "
+                 "<code>llm_generated_pending_audit</code> (non-English base rows only; n distinct LLM ops in canonical order; "
+                 "n=1 single edit, n&gt;=2 sequential composition with mapped spans). Requested LLM error types/spans/scores "
+                 "are mechanically verified and replayable from <code>annotations.llm.edits</code>, but they are "
+                 "<b>not gold_by_construction</b>. Triplets referencing these rows carry <code>llm_negative</code> (pending "
+                 "label) and no <code>gold_negative</code>. <code>all</code> can be enormous (combinations × LLM calls); "
+                 "numeric N samples distinct combos seeded round-robin without replacement (honest shortfall/exhausted). "
+                 f"Enabled: <code>{esc(llm_neg_r.get('enabled'))}</code> · generated: {llm_neg_r.get('total_generated', 0)} "
+                 f"(single {llm_neg_r.get('total_generated_single', 0)}, multi {llm_neg_r.get('total_generated_multi', 0)}) · "
+                 f"orphaned accepted calls: {llm_neg_r.get('orphaned_accepted_calls', 0)}.</p>")
+    if llm_per_n:
+        parts.append("<table class='edits'><tr><th>n</th><th>mode/value</th><th>requested</th><th>generated</th><th>shortfall</th>"
+                     "<th>exhausted</th><th>total combos</th><th>combos attempted</th><th>sentence attempts</th>"
+                     "<th>accepted/skipped/rejected calls</th><th>orphaned accepted</th><th>bases covered</th><th>skip reasons</th></tr>")
+        for n_key, st in sorted(llm_per_n.items(), key=lambda kv: int(kv[0])):
+            lc = st.get("llm_calls") or {}
+            parts.append(f"<tr><td>{esc(n_key)}</td><td>{esc(st.get('mode'))}={esc(st.get('value'))}</td>"
+                         f"<td>{esc(st.get('requested'))}</td><td>{st.get('generated', 0)}</td><td>{st.get('shortfall', 0)}</td>"
+                         f"<td>{esc(st.get('exhausted'))}</td><td>{st.get('total_possible_combinations', 0)}</td>"
+                         f"<td>{st.get('combinations_attempted', 0)}</td><td>{st.get('attempts_total', 0)}</td>"
+                         f"<td>{lc.get('accepted', 0)}/{lc.get('skipped', 0)}/{lc.get('rejected', 0)}</td>"
+                         f"<td>{st.get('orphaned_accepted_calls', 0)}</td>"
+                         f"<td>{st.get('bases_covered', 0)}</td>"
+                         f"<td>{esc(json.dumps(st.get('skip_counts') or {}, ensure_ascii=False))}</td></tr>")
+        parts.append("</table>")
     parts.append("<div class='note'><b>Roles.</b> Source role <code>anchor</code> = English anchor article (only when source lang is en). "
                  "Non-English sources are <code>human</code> (Wikipedia translation) or <code>better</code> (LLM minimal-edit improvement against the English anchor). "
                  "Positive tier is the target candidate type (<code>human</code> or <code>better</code>; en target only <code>human</code>). "
                  "Positives (<code>human</code>/<code>better</code>) are assumed-clean/claimed texts with no constructed gold MQM score "
                  "(residual errors may exist). Gold MQM annotations/scores exist only on negatives: deterministic perturbations of the "
                  "same base tier, single-error and multi-error (n distinct ops in canonical order, non-overlapping gold spans; "
-                 "counts mode enumerates/samples per injected-error count), gold errors/scores by construction. English never has a BETTER candidate.</div>")
+                 "counts mode enumerates/samples per injected-error count), gold errors/scores by construction. "
+                 "LLM-perturbed negatives (<code>llm_perturbed</code> / <code>llm_negative</code>) are pending audit and are NOT gold. "
+                 "English never has a BETTER candidate.</div>")
     # counts tables
     parts.append("<h3 class='sec-title'>Counts by pair (source→target)</h3>")
     langs = manifest["languages"]
@@ -2811,15 +3793,27 @@ def render_triplets_reader(out_dir: Path) -> Path:
     for aid, items in by_anchor.items():
         parts.append(f"<h3 class='sec-title'>{esc(aid)} — {len(items)} triplets</h3>")
         for t in items:
-            e = ((t.get("gold_negative") or {}).get("errors") or [{}])[0]
-            gold = (t.get("gold_negative") or {}).get("scores") or {}
+            llm_neg = t.get("llm_negative") if isinstance(t.get("llm_negative"), dict) else None
+            if llm_neg is not None:
+                errs_src = [e for e in (llm_neg.get("errors") or []) if isinstance(e, dict)]
+                scores_src = llm_neg.get("scores") or {}
+                label_badge = "<span class='badge pe'>negative: LLM pending audit (NOT gold)</span>"
+                weight_prefix = "pending-audit penalty"
+            else:
+                errs_src = [e for e in ((t.get("gold_negative") or {}).get("errors") or []) if isinstance(e, dict)]
+                scores_src = (t.get("gold_negative") or {}).get("scores") or {}
+                label_badge = "<span class='badge'>negative: deterministic gold</span>"
+                weight_prefix = "gold penalty"
+            e = errs_src[0] if errs_src else {}
+            gold = scores_src
             parts.append("<details class='doc'><summary><span class='arrow'>▸</span>"
                          f"<code>{esc(t['triplet_id'])}</code> "
                          f"<span class='badge'>{esc(t['source_lang'])}→{esc(t['target_lang'])}</span>"
                          f"<span class='badge eng'>source: {esc(t['source_role'])}</span>"
                          f"<span class='badge pe'>positive: {esc(t['positive_tier'])}</span>"
                          f"<span class='badge'>{esc(t['negative_op'])}</span>"
-                         f"<span class='weight'>penalty {gold.get('penalty_total')} · {esc(e.get('type'))} · {esc(e.get('severity'))}</span>"
+                         f"{label_badge}"
+                         f"<span class='weight'>{weight_prefix} {gold.get('penalty_total')} · {esc(e.get('type'))} · {esc(e.get('severity'))}</span>"
                          "</summary><div class='body'>")
             parts.append(f"<div class='meta'>negative row <code>{esc(t['negative_record_id'])}</code> · error span {e.get('span_start')}:{e.get('span_end')} · weight {e.get('weight')} · "
                          f"source rev {esc(t['source_revision_id'])} · target rev {esc(t['target_revision_id'])} · "

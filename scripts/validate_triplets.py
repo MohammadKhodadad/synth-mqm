@@ -50,7 +50,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from synth_mqm.llm import load_env  # noqa: E402
+from synth_mqm.llm_perturb import (  # noqa: E402
+    LLM_OPS,
+    single_edit_region,
+    validate_llm_perturb_payload,
+)
 from synth_mqm.perturb import PERTURBATIONS, word_count  # noqa: E402
+from synth_mqm.pipeline import PERTURB_PROMPT_VERSION  # noqa: E402
 from synth_mqm.scoring import error_weight, score_errors  # noqa: E402
 
 # Load .env (if present) so the secret-leak scan below can see OPENAI_API_KEY.
@@ -313,6 +319,181 @@ def _counts_pool_sizes(
     return out
 
 
+def _check_llm_error_semantics(rid: str, raw_op: str, cand: str, err: dict[str, Any]) -> list[str]:
+    """Requested-label LLM MQM error: type/severity/weight + span shape/removed/original fields."""
+    problems: list[str] = []
+    if raw_op not in LLM_OPS:
+        return [f"{rid}: LLM error perturbation {raw_op!r} unknown in LLM_OPS"]
+    spec = LLM_OPS[raw_op]
+    if not isinstance(err, dict):
+        return [f"{rid}: LLM error is not an object"]
+    expected_pert = f"llm_{raw_op}"
+    if err.get("perturbation") != expected_pert:
+        problems.append(f"{rid}: LLM error.perturbation {err.get('perturbation')!r} != {expected_pert!r}")
+    if (err.get("category") != spec["category"] or err.get("subcategory") != spec["subcategory"]):
+        problems.append(
+            f"{rid}: LLM error category/subcategory {err.get('category')!r}/{err.get('subcategory')!r} != "
+            f"{spec['category']!r}/{spec['subcategory']!r}"
+        )
+    if err.get("type") != f"{spec['category']}/{spec['subcategory']}":
+        problems.append(f"{rid}: LLM error type mismatch")
+    if err.get("severity") != spec["severity"]:
+        problems.append(f"{rid}: LLM error severity {err.get('severity')!r} != requested {spec['severity']!r} for {raw_op}")
+    w = error_weight(str(spec["category"]), str(spec["subcategory"]), str(spec["severity"]))
+    if abs(float(err.get("weight", -1)) - float(w)) > 1e-9:
+        problems.append(f"{rid}: LLM error weight {err.get('weight')} != computed {w}")
+    s, e = err.get("span_start"), err.get("span_end")
+    if not (isinstance(s, int) and isinstance(e, int) and 0 <= s <= e <= len(cand)):
+        return problems + [f"{rid}: LLM error bad span offsets {s}:{e} for len {len(cand)}"]
+    span_text = err.get("span_text")
+    if not isinstance(span_text, str) or cand[s:e] != span_text:
+        problems.append(f"{rid}: LLM error span text mismatch at {s}:{e}")
+    orig = err.get("original_span_text")
+    removed = err.get("removed_text")
+    if orig is not None and not isinstance(orig, str):
+        problems.append(f"{rid}: LLM error original_span_text must be a string or null")
+        orig = None
+    if removed is not None and not isinstance(removed, str):
+        problems.append(f"{rid}: LLM error removed_text must be a string or null")
+        removed = None
+    if e == s:
+        if span_text != "":
+            problems.append(f"{rid}: LLM deletion span must have empty span_text")
+        if not removed:
+            problems.append(f"{rid}: LLM deletion span requires non-empty removed_text")
+        if orig not in (None, ""):
+            problems.append(f"{rid}: LLM deletion span must not carry original_span_text")
+    else:
+        if not span_text:
+            problems.append(f"{rid}: LLM non-empty span must have non-empty span_text")
+        if removed not in (None, ""):
+            problems.append(f"{rid}: LLM replacement/insertion must not carry removed_text")
+        if orig not in (None, "") and span_text == orig:
+            problems.append(f"{rid}: LLM replacement original_span_text equals span_text")
+    return problems
+
+
+def _check_llm_row_replay(
+    rid: str, base_text: str, cand_text: str, row: dict[str, Any], errors: list[Any],
+    raw_ops: list[str], pv_perturb: str,
+) -> list[str]:
+    """Independently replay annotations.llm.edits from base_text and verify edits/errors/candidate."""
+    problems: list[str] = []
+    ann = row.get("annotations") or {}
+    llm = ann.get("llm")
+    if not isinstance(llm, dict):
+        return [f"{rid}: annotations.llm missing"]
+    if not pv_perturb or llm.get("prompt_version") != pv_perturb:
+        problems.append(f"{rid}: annotations.llm.prompt_version {llm.get('prompt_version')!r} != {pv_perturb!r}")
+    edits = llm.get("edits")
+    if not isinstance(edits, list):
+        return problems + [f"{rid}: annotations.llm.edits missing"]
+    if llm.get("n_edits") != len(edits):
+        problems.append(f"{rid}: annotations.llm.n_edits != len(edits)")
+    if len(edits) != len(raw_ops):
+        problems.append(f"{rid}: annotations.llm.edits length {len(edits)} != n_injected_errors {len(raw_ops)}")
+    if len(edits) != len(errors):
+        problems.append(f"{rid}: annotations.llm.edits length {len(edits)} != errors length {len(errors)}")
+    current = base_text
+    expected_errs: list[dict[str, Any]] = []
+    for i, edit in enumerate(edits):
+        raw_op = raw_ops[i] if i < len(raw_ops) else None
+        if not isinstance(edit, dict):
+            problems.append(f"{rid}: LLM edit[{i}] is not an object")
+            break
+        if raw_op is None:
+            continue
+        if edit.get("op") != raw_op:
+            problems.append(f"{rid}: LLM edit[{i}].op {edit.get('op')!r} != {raw_op!r}")
+        full = f"llm_{raw_op}"
+        if edit.get("perturbation") != full:
+            problems.append(f"{rid}: LLM edit[{i}].perturbation {edit.get('perturbation')!r} != {full!r}")
+        orig_sent, edited_sent = edit.get("original_sentence"), edit.get("edited_sentence")
+        if not isinstance(orig_sent, str) or not isinstance(edited_sent, str):
+            problems.append(f"{rid}: LLM edit[{i}] original_sentence/edited_sentence missing")
+            break
+        s, e = edit.get("orig_start"), edit.get("orig_end")
+        if not (isinstance(s, int) and not isinstance(s, bool) and isinstance(e, int) and not isinstance(e, bool)
+                and 0 <= s < e <= len(current)):
+            problems.append(f"{rid}: LLM edit[{i}] bad orig_start/orig_end {s}:{e} for len {len(current)}")
+            break
+        if current[s:e] != orig_sent:
+            problems.append(f"{rid}: LLM edit[{i}] original_sentence does not match current text at {s}:{e}")
+            break
+        if current.count(orig_sent) != 1:
+            problems.append(f"{rid}: LLM edit[{i}] original_sentence is not unique in current text")
+        payload = {
+            "edited_sentence": edited_sent,
+            "note": edit.get("note") if isinstance(edit.get("note"), str) else None,
+            "skip": False, "reason": None,
+        }
+        ok, probs, info = validate_llm_perturb_payload(raw_op, orig_sent, payload)
+        if not ok:
+            problems.append(f"{rid}: LLM edit[{i}] is not a valid single-edit payload: {probs}")
+            break
+        if info.get("edited_sentence") != edited_sent:
+            problems.append(f"{rid}: LLM edit[{i}] edited_sentence is not normalized/stripped")
+        if edit.get("similarity") != info.get("similarity"):
+            problems.append(f"{rid}: LLM edit[{i}].similarity {edit.get('similarity')!r} != {info.get('similarity')!r}")
+        prov = edit.get("provenance")
+        if not isinstance(prov, dict) or not all(k in prov for k in ("provider", "model", "request_id", "cached")):
+            problems.append(f"{rid}: LLM edit[{i}] provenance missing required keys")
+        elif not str(prov.get("request_id") or ""):
+            problems.append(f"{rid}: LLM edit[{i}] provenance.request_id missing")
+        o_s, o_e, e_s, e_e = single_edit_region(orig_sent, edited_sent)
+        orig_mid, edit_mid = orig_sent[o_s:o_e], edited_sent[e_s:e_e]
+        ns, ne = s + e_s, s + e_e
+        delta = len(edited_sent) - len(orig_sent)
+        mapped: list[dict[str, Any]] = []
+        map_ok = True
+        for pe in expected_errs:
+            ps, pe_end = int(pe["span_start"]), int(pe["span_end"])
+            if pe_end <= s:
+                ms, me = ps, pe_end
+            elif ps >= e:
+                ms, me = ps + delta, pe_end + delta
+            else:
+                problems.append(f"{rid}: LLM edit[{i}] overlaps a previous error span")
+                map_ok = False
+                break
+            mapped.append({**pe, "span_start": ms, "span_end": me})
+        if not map_ok:
+            break
+        new_len = len(current) + delta
+        if not (0 <= ns <= ne <= new_len):
+            problems.append(f"{rid}: LLM edit[{i}] new error span {ns}:{ne} out of range for {new_len}")
+            break
+        if any(_spans_conflict(ns, ne, int(pe["span_start"]), int(pe["span_end"])) for pe in mapped):
+            problems.append(f"{rid}: LLM edit[{i}] new error span overlaps a previous error span")
+        expected_errs = [
+            *mapped,
+            {
+                "span_start": ns, "span_end": ne, "span_text": edit_mid,
+                "original_span_text": orig_mid if (edit_mid and orig_mid) else None,
+                "removed_text": orig_mid if (not edit_mid and orig_mid) else None,
+                "raw_op": raw_op,
+            },
+        ]
+        current = current[:s] + edited_sent + current[e:]
+    if current != cand_text:
+        problems.append(f"{rid}: replaying annotations.llm.edits does not reproduce candidate_text")
+    if len(expected_errs) == len(errors):
+        for i, (exp, err) in enumerate(zip(expected_errs, errors, strict=True)):
+            if not isinstance(err, dict):
+                continue
+            if (err.get("span_start"), err.get("span_end"), err.get("span_text")) != (
+                exp["span_start"], exp["span_end"], exp["span_text"]
+            ):
+                problems.append(f"{rid}: LLM error[{i}] span does not match replayed edit region")
+            if err.get("perturbation") != f"llm_{exp['raw_op']}":
+                problems.append(f"{rid}: LLM error[{i}].perturbation does not match edit op")
+            if (err.get("original_span_text") or None) != exp["original_span_text"]:
+                problems.append(f"{rid}: LLM error[{i}].original_span_text does not match replayed edit")
+            if (err.get("removed_text") or None) != exp["removed_text"]:
+                problems.append(f"{rid}: LLM error[{i}].removed_text does not match replayed edit")
+    return problems
+
+
 def validate(dataset_dir: Path) -> list[str]:
     errors: list[str] = []
     dataset_dir = Path(dataset_dir)
@@ -441,6 +622,76 @@ def validate(dataset_dir: Path) -> list[str]:
             mmax = max(mmin, 2)
         if len(mops_cfg) < mmax:
             errors.append(f"manifest config.multi_perturbation.ops has {len(mops_cfg)} ops < max_errors={mmax}")
+    # ---- LLM perturbation config (new schema; optional for backward compatibility) --------------
+    new_llm_schema = "llm_perturbation" in cfg
+    lcfg = cfg.get("llm_perturbation")
+    llm_enabled = False
+    llm_ops_cfg: list[str] = list(LLM_OPS.keys())
+    llm_counts_valid: dict[str, Any] | None = None
+    if lcfg is not None:
+        if not isinstance(lcfg, dict):
+            errors.append("manifest config.llm_perturbation must be an object")
+            lcfg = {}
+        else:
+            bad_lkeys = sorted(set(lcfg) - {"enabled", "counts", "ops", "seed"})
+            if bad_lkeys:
+                errors.append(f"manifest config.llm_perturbation has unknown key(s): {bad_lkeys}")
+            if not isinstance(lcfg.get("enabled"), bool):
+                errors.append("manifest config.llm_perturbation.enabled must be boolean")
+            llm_enabled = bool(lcfg.get("enabled")) if isinstance(lcfg.get("enabled"), bool) else False
+            lops_raw = lcfg.get("ops")
+            if not isinstance(lops_raw, list) or not lops_raw:
+                errors.append("manifest config.llm_perturbation.ops must be a non-empty list")
+            else:
+                if any(not isinstance(o, str) for o in lops_raw):
+                    errors.append("manifest config.llm_perturbation.ops entries must be strings")
+                else:
+                    llm_ops_cfg = [str(o) for o in lops_raw]
+                    if len(set(llm_ops_cfg)) != len(llm_ops_cfg):
+                        errors.append("manifest config.llm_perturbation.ops contains duplicates")
+                    for op in llm_ops_cfg:
+                        if op not in LLM_OPS:
+                            errors.append(f"manifest config.llm_perturbation.ops unknown LLM op {op!r}")
+            if lcfg.get("seed") is not None and (
+                not isinstance(lcfg.get("seed"), int) or isinstance(lcfg.get("seed"), bool)
+            ):
+                errors.append("manifest config.llm_perturbation.seed must be an integer or null")
+            lcraw = lcfg.get("counts")
+            if lcraw is None:
+                if llm_enabled:
+                    errors.append("manifest config.llm_perturbation.enabled=true requires non-empty counts")
+            elif not isinstance(lcraw, dict):
+                errors.append("manifest config.llm_perturbation.counts must be an object")
+            else:
+                if llm_enabled and not lcraw:
+                    errors.append("manifest config.llm_perturbation.enabled=true requires non-empty counts")
+                llm_counts_valid = {}
+                for lck, lcv in lcraw.items():
+                    if not isinstance(lck, str) or not lck.isdigit() or int(lck) < 1 or str(int(lck)) != lck:
+                        errors.append(f"manifest config.llm_perturbation.counts key {lck!r} invalid")
+                        continue
+                    if int(lck) > len(llm_ops_cfg):
+                        errors.append(
+                            f"manifest config.llm_perturbation.counts key {lck!r} exceeds len(ops)={len(llm_ops_cfg)}"
+                        )
+                        continue
+                    if lcv == "all":
+                        llm_counts_valid[str(int(lck))] = "all"
+                    elif isinstance(lcv, int) and not isinstance(lcv, bool) and lcv >= 0:
+                        llm_counts_valid[str(int(lck))] = int(lcv)
+                    else:
+                        errors.append(f"manifest config.llm_perturbation.counts[{lck!r}] value invalid: {lcv!r}")
+    elif new_llm_schema:
+        errors.append("manifest config.llm_perturbation must be an object")
+    pv_cfg = manifest.get("prompt_versions") or {}
+    pv_perturb = str(pv_cfg.get("perturb") or "")
+    if new_llm_schema:
+        if pv_perturb != PERTURB_PROMPT_VERSION:
+            errors.append(
+                f"manifest prompt_versions.perturb {pv_perturb!r} != {PERTURB_PROMPT_VERSION!r}"
+            )
+    elif pv_perturb and pv_perturb != PERTURB_PROMPT_VERSION:
+        errors.append(f"manifest prompt_versions.perturb {pv_perturb!r} != {PERTURB_PROMPT_VERSION!r}")
     ecfg = cfg.get("evaluation")
     if ecfg is not None:
         if not isinstance(ecfg, dict):
@@ -823,21 +1074,145 @@ def validate(dataset_dir: Path) -> list[str]:
             except (TypeError, ValueError):
                 errors.append(f"{rid}: cannot verify score penalty sum")
             errors.extend(_check_scores(rid, r, text, errs))
+        elif kind == "llm_perturbed":
+            tier = r.get("base_tier")
+            op_label = r.get("perturbation")
+            if not new_llm_schema:
+                errors.append(f"{rid}: llm_perturbed row present but manifest config has no llm_perturbation block")
+            if lg == "en":
+                errors.append(f"{rid}: English anchor rows are never LLM-perturbed")
+            if tier not in ("human", "better"):
+                errors.append(f"{rid}: llm_perturbed base_tier invalid: {tier!r}")
+                continue
+            if lg == "en" and tier == "better":
+                errors.append(f"{rid}: better-base LLM negative row must NOT exist for English")
+            if cfg.get("no_llm"):
+                errors.append(f"{rid}: llm_perturbed row present in a --no-llm build")
+            if not llm_enabled:
+                errors.append(f"{rid}: llm_perturbed row present but llm_perturbation.enabled is false")
+            if status != "llm_generated_pending_audit":
+                errors.append(f"{rid}: llm_perturbed label_status must be 'llm_generated_pending_audit', got {status!r}")
+            if r.get("role") != "perturbed":
+                errors.append(f"{rid}: llm_perturbed role must be 'perturbed'")
+            ops_field = r.get("perturbation_ops")
+            n_inj = r.get("n_injected_errors")
+            complexity = r.get("complexity")
+            raw_ops: list[str] = []
+            if not isinstance(ops_field, list) or not ops_field:
+                errors.append(f"{rid}: llm_perturbed perturbation_ops invalid: {ops_field!r}")
+                continue
+            ops_ok = True
+            for o in ops_field:
+                if not isinstance(o, str) or not o.startswith("llm_") or o[4:] not in LLM_OPS:
+                    errors.append(f"{rid}: llm_perturbed perturbation_ops has invalid full op id {o!r}")
+                    ops_ok = False
+                else:
+                    raw_ops.append(o[4:])
+            if not ops_ok:
+                continue
+            if len(set(ops_field)) != len(ops_field) or len(set(raw_ops)) != len(raw_ops):
+                errors.append(f"{rid}: llm_perturbed perturbation_ops contains duplicates/op repetition: {ops_field!r}")
+                continue
+            k = len(raw_ops)
+            if not isinstance(n_inj, int) or isinstance(n_inj, bool) or n_inj != k:
+                errors.append(f"{rid}: llm_perturbed n_injected_errors {n_inj!r} != len(perturbation_ops) {k}")
+            exp_complexity = "single" if k == 1 else "multi"
+            if complexity != exp_complexity:
+                errors.append(f"{rid}: llm_perturbed complexity must be {exp_complexity!r} for {k} ops, got {complexity!r}")
+            if llm_ops_cfg:
+                bad_ops = [o for o in raw_ops if o not in llm_ops_cfg]
+                if bad_ops:
+                    errors.append(f"{rid}: llm_perturbed ops not in configured llm_perturbation.ops: {bad_ops}")
+                else:
+                    idxs = [llm_ops_cfg.index(o) for o in raw_ops]
+                    if idxs != sorted(idxs) or len(set(idxs)) != len(idxs):
+                        errors.append(f"{rid}: llm_perturbed perturbation_ops are not in canonical llm_perturbation.ops order")
+            if llm_counts_valid is not None:
+                ckey = str(k)
+                if ckey not in llm_counts_valid:
+                    errors.append(f"{rid}: llm_perturbed error count {k} is not configured in llm_perturbation.counts")
+                elif llm_counts_valid[ckey] != "all" and int(llm_counts_valid[ckey]) == 0:
+                    errors.append(f"{rid}: llm_perturbed error count {k} present but llm_perturbation.counts[{ckey!r}] == 0")
+            if k == 1:
+                if op_label != ops_field[0]:
+                    errors.append(f"{rid}: single llm_perturbed perturbation must equal perturbation_ops[0]")
+                expected_rid = f"{aid}:{lg}:{tier}:{ops_field[0]}"
+                if rid != expected_rid:
+                    errors.append(f"{rid}: single llm_perturbed record_id must be {expected_rid!r}")
+            else:
+                if op_label != "+".join(ops_field):
+                    errors.append(f"{rid}: multi llm_perturbed perturbation must equal '+'.join(perturbation_ops)")
+                prefix = f"{aid}:{lg}:{tier}:llm_multi_"
+                if not str(rid).startswith(prefix):
+                    errors.append(f"{rid}: multi llm_perturbed record_id must start with {prefix!r}")
+                else:
+                    suffix = str(rid)[len(prefix):]
+                    seq, _, rest = suffix.partition("_")
+                    if not seq.isdigit() or int(seq) < 1 or rest != "+".join(ops_field):
+                        errors.append(
+                            f"{rid}: multi llm_perturbed record_id suffix must be 'llm_multi_<seq>_<ops>' with ops "
+                            f"{('+'.join(ops_field))!r}"
+                        )
+            # base row
+            base_rid = r.get("base_record_id")
+            base_row = row_by_id.get(str(base_rid))
+            base_text = r.get("base_text")
+            if base_row is None:
+                errors.append(f"{rid}: base_record_id {base_rid!r} not found")
+            else:
+                if base_row.get("candidate_kind") != tier or base_row.get("lang") != lg or base_row.get("anchor_id") != aid:
+                    errors.append(f"{rid}: base row {base_rid!r} kind/lang/anchor does not match base_tier {tier!r}")
+                if base_row.get("candidate_text") != base_text:
+                    errors.append(f"{rid}: base_text != base row candidate_text")
+                if base_rid != f"{aid}:{lg}:{tier}":
+                    errors.append(f"{rid}: base_record_id must be {aid}:{lg}:{tier}")
+                if base_row.get("lang") == "en":
+                    errors.append(f"{rid}: LLM-perturbed base row must not be English")
+            if not isinstance(base_text, str) or not base_text:
+                errors.append(f"{rid}: base_text missing")
+                base_text = ""
+            # errors: requested LLM labels, exact spans, non-overlap, scores
+            if len(errs) != k:
+                errors.append(f"{rid}: llm_perturbed row expected {k} errors (len(perturbation_ops)), got {len(errs)}")
+            err_perts = [e.get("perturbation") if isinstance(e, dict) else None for e in errs]
+            if err_perts != ops_field:
+                errors.append(f"{rid}: llm_perturbed error perturbations do not match perturbation_ops order/list")
+            for i, perr in enumerate(errs):
+                if not isinstance(perr, dict):
+                    errors.append(f"{rid}: LLM error is not an object")
+                    continue
+                raw_op = raw_ops[i] if i < len(raw_ops) else (str(perr.get("perturbation") or "")[4:])
+                errors.extend(_check_llm_error_semantics(rid, raw_op, text, perr))
+            errors.extend(_check_no_overlap(rid, [e for e in errs if isinstance(e, dict)]))
+            try:
+                wt_sum = float(sum(float(e.get("weight", 0)) for e in errs if isinstance(e, dict)))
+                sc_obj = (ann.get("scores") or {}) if isinstance(ann.get("scores"), dict) else {}
+                if abs(float(sc_obj.get("penalty_total", -1)) - wt_sum) > 1e-9:
+                    errors.append(f"{rid}: scores.penalty_total {sc_obj.get('penalty_total')} != sum weights {wt_sum}")
+                if sc_obj.get("error_count") != len(errs):
+                    errors.append(f"{rid}: scores.error_count {sc_obj.get('error_count')} != len(errors) {len(errs)}")
+            except (TypeError, ValueError):
+                errors.append(f"{rid}: cannot verify score penalty sum")
+            errors.extend(_check_scores(rid, r, text, errs))
+            for prob in _check_llm_row_replay(rid, base_text, text, r, errs, raw_ops, pv_perturb):
+                errors.append(prob if prob.startswith(rid) else f"{rid}: {prob}")
         else:
             errors.append(f"{rid}: unknown candidate_kind {kind!r}")
 
     for aid, lg in sorted(expected_human):
         if (aid, lg) not in seen_human:
             errors.append(f"missing human candidate row for {aid}:{lg}")
-    if counts_mode:
-        seen_base_subsets: dict[tuple[str, tuple[str, ...]], str] = {}
-        seen_base_texts: dict[str, dict[str, str]] = {}
-        for r in rows:
-            if r.get("candidate_kind") != "perturbed":
-                continue
-            rid = str(r.get("record_id"))
-            base_rid = str(r.get("base_record_id"))
-            ops_list = [str(o) for o in (r.get("perturbation_ops") or [])]
+    # Cross-kind per-base candidate_text uniqueness + op-subset uniqueness (all negative rows).
+    seen_base_subsets: dict[tuple[str, tuple[str, ...]], str] = {}
+    seen_base_texts: dict[str, dict[str, str]] = {}
+    for r in rows:
+        kind_r = r.get("candidate_kind")
+        if kind_r not in ("perturbed", "llm_perturbed"):
+            continue
+        rid = str(r.get("record_id"))
+        base_rid = str(r.get("base_record_id"))
+        ops_list = [str(o) for o in (r.get("perturbation_ops") or [])]
+        if kind_r == "perturbed" and counts_mode:
             subset_key = (base_rid, tuple(sorted(ops_list)))
             prev_rid = seen_base_subsets.get(subset_key)
             if prev_rid is not None:
@@ -846,18 +1221,27 @@ def validate(dataset_dir: Path) -> list[str]:
                 )
             else:
                 seen_base_subsets[subset_key] = rid
-            text = r.get("candidate_text")
-            if isinstance(text, str):
-                base_texts = seen_base_texts.setdefault(base_rid, {})
-                if text in base_texts:
-                    errors.append(
-                        f"{rid}: duplicate candidate_text for base {base_rid!r} (also {base_texts[text]})"
-                    )
-                else:
-                    base_texts[text] = rid
-                brow = row_by_id.get(base_rid)
-                if brow is not None and text == brow.get("candidate_text"):
-                    errors.append(f"{rid}: perturbed candidate_text is identical to base row {base_rid!r}")
+        elif kind_r == "llm_perturbed":
+            subset_key = (base_rid, tuple(ops_list))
+            prev_rid = seen_base_subsets.get(subset_key)
+            if prev_rid is not None:
+                errors.append(
+                    f"{rid}: duplicate (base, op-subset) combination with {prev_rid} for base {base_rid!r}: {subset_key[1]!r}"
+                )
+            else:
+                seen_base_subsets[subset_key] = rid
+        text = r.get("candidate_text")
+        if isinstance(text, str):
+            base_texts = seen_base_texts.setdefault(base_rid, {})
+            if text in base_texts:
+                errors.append(
+                    f"{rid}: duplicate candidate_text for base {base_rid!r} (also {base_texts[text]})"
+                )
+            else:
+                base_texts[text] = rid
+            brow = row_by_id.get(base_rid)
+            if brow is not None and text == brow.get("candidate_text"):
+                errors.append(f"{rid}: perturbed candidate_text is identical to base row {base_rid!r}")
     # ---- triplets ----------------------------------------------------------------------------
     seen_tid: set[str] = set()
     anchor_by_triplet: dict[str, str] = {}
@@ -925,9 +1309,10 @@ def validate(dataset_dir: Path) -> list[str]:
         for key, row_obj, text_key in (("source", src_row, "source_text"), ("positive", pos_row, "positive_text"), ("negative", neg_row, "negative_text")):
             if row_obj is not None and t.get(text_key) != row_obj.get("candidate_text"):
                 errors.append(f"{tid}: {text_key} does not match {key} row candidate_text")
-        # negative rules + gold
+        # negative rules + gold / pending-audit LLM negatives
         if neg_row is not None:
-            if neg_row.get("candidate_kind") != "perturbed":
+            neg_kind = neg_row.get("candidate_kind")
+            if neg_kind not in ("perturbed", "llm_perturbed"):
                 errors.append(f"{tid}: negative row is not a perturbed candidate")
             if neg_row.get("base_tier") != tier:
                 errors.append(f"{tid}: negative base_tier {neg_row.get('base_tier')!r} != positive_tier {tier!r}")
@@ -941,56 +1326,114 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append(f"{tid}: triplet negative_ops != negative row perturbation_ops")
             if t.get("negative_complexity") != neg_complexity:
                 errors.append(f"{tid}: triplet negative_complexity != negative row complexity")
+            if "negative_injected_error_count" in t:
+                if t.get("negative_injected_error_count") != neg_row.get("n_injected_errors") or t.get("negative_injected_error_count") != len(neg_ops or []):
+                    errors.append(f"{tid}: triplet negative_injected_error_count != negative row n_injected_errors/len(negative_ops)")
+            elif neg_kind == "llm_perturbed":
+                errors.append(f"{tid}: LLM negative triplet missing negative_injected_error_count")
             if neg_complexity not in ("single", "multi"):
                 errors.append(f"{tid}: negative row complexity invalid: {neg_complexity!r}")
-            elif neg_complexity == "single":
-                expected_neg_id = f"{aid}:{g}:{tier}:neg_{op}"
-                if neg_row.get("record_id") != expected_neg_id:
-                    errors.append(f"{tid}: negative_record_id does not match pattern <anchor>:<target>:<tier>:neg_<op>")
-            else:
-                nrid = str(neg_row.get("record_id") or "")
-                prefix = f"{aid}:{g}:{tier}:multi_"
-                exp_ops = "+".join(neg_ops) if isinstance(neg_ops, list) else ""
-                if not nrid.startswith(prefix):
-                    errors.append(f"{tid}: multi negative_record_id must start with {prefix!r}")
+            elif neg_kind == "perturbed":
+                if neg_complexity == "single":
+                    expected_neg_id = f"{aid}:{g}:{tier}:neg_{op}"
+                    if neg_row.get("record_id") != expected_neg_id:
+                        errors.append(f"{tid}: negative_record_id does not match pattern <anchor>:<target>:<tier>:neg_<op>")
                 else:
-                    seq, _, rest = nrid[len(prefix):].partition("_")
-                    if not seq.isdigit() or int(seq) < 1 or rest != exp_ops:
-                        errors.append(f"{tid}: multi negative_record_id suffix must be 'multi_<seq>_<ops>' with ops {exp_ops!r}")
+                    nrid = str(neg_row.get("record_id") or "")
+                    prefix = f"{aid}:{g}:{tier}:multi_"
+                    exp_ops = "+".join(neg_ops) if isinstance(neg_ops, list) else ""
+                    if not nrid.startswith(prefix):
+                        errors.append(f"{tid}: multi negative_record_id must start with {prefix!r}")
+                    else:
+                        seq, _, rest = nrid[len(prefix):].partition("_")
+                        if not seq.isdigit() or int(seq) < 1 or rest != exp_ops:
+                            errors.append(f"{tid}: multi negative_record_id suffix must be 'multi_<seq>_<ops>' with ops {exp_ops!r}")
+                    if not isinstance(neg_ops, list) or len(neg_ops) != (neg_row.get("n_injected_errors")):
+                        errors.append(f"{tid}: multi negative_ops/n_injected_errors mismatch on negative row")
+            elif neg_kind == "llm_perturbed":
+                nrid = str(neg_row.get("record_id") or "")
+                if neg_complexity == "single":
+                    expected_neg_id = f"{aid}:{g}:{tier}:{neg_ops[0] if isinstance(neg_ops, list) and neg_ops else ''}"
+                    if neg_row.get("record_id") != expected_neg_id:
+                        errors.append(f"{tid}: LLM single negative_record_id must be {expected_neg_id!r}")
+                else:
+                    prefix = f"{aid}:{g}:{tier}:llm_multi_"
+                    exp_ops = "+".join(neg_ops) if isinstance(neg_ops, list) else ""
+                    if not nrid.startswith(prefix):
+                        errors.append(f"{tid}: LLM multi negative_record_id must start with {prefix!r}")
+                    else:
+                        seq, _, rest = nrid[len(prefix):].partition("_")
+                        if not seq.isdigit() or int(seq) < 1 or rest != exp_ops:
+                            errors.append(
+                                f"{tid}: LLM multi negative_record_id suffix must be 'llm_multi_<seq>_<ops>' with ops {exp_ops!r}"
+                            )
                 if not isinstance(neg_ops, list) or len(neg_ops) != (neg_row.get("n_injected_errors")):
-                    errors.append(f"{tid}: multi negative_ops/n_injected_errors mismatch on negative row")
+                    errors.append(f"{tid}: LLM negative_ops/n_injected_errors mismatch on negative row")
             # triplet_id suffix must identify the chosen negative row suffix
             neg_suffix = str(neg_row.get("record_id") or "").rsplit(":", 1)[-1]
             if str(tid) != f"{aid}:{s}>{g}:{role}>{tier}:{neg_suffix}":
                 errors.append(f"{tid}: triplet_id must equal <anchor>:<s>>{g}:<role>><tier>:<negative_suffix> ({neg_suffix!r})")
-            gold = t.get("gold_negative")
             nann = neg_row.get("annotations") or {}
-            if not isinstance(gold, dict) or not gold:
-                errors.append(f"{tid}: triplet missing gold_negative (gold MQM annotations/scores live on negatives only)")
-                gold = {}
             if "gold_positive" in t:
                 errors.append(f"{tid}: triplet must not contain gold_positive (positives have no gold MQM score)")
-            if gold.get("errors") != nann.get("errors"):
-                errors.append(f"{tid}: gold_negative.errors != negative row annotations.errors")
-            if gold.get("scores") != nann.get("scores"):
-                errors.append(f"{tid}: gold_negative.scores != negative row annotations.scores")
-            if (gold.get("scores") or {}).get("penalty_total") != gold.get("penalty_total"):
-                errors.append(f"{tid}: gold_negative.penalty_total mismatch")
-            if gold.get("error_count") != len(gold.get("errors") or []):
-                errors.append(f"{tid}: gold_negative.error_count mismatch")
-            if gold.get("error_count") != neg_row.get("n_injected_errors") or gold.get("error_count") != len(neg_ops or []):
-                errors.append(f"{tid}: gold_negative.error_count != negative row n_injected_errors/len(negative_ops)")
-            gold_errors = gold.get("errors") or []
-            if gold_errors and isinstance(gold_errors, list):
-                errors.extend(_check_no_overlap(tid, [e for e in gold_errors if isinstance(e, dict)]))
-                for ge in gold_errors:
-                    if not isinstance(ge, dict):
-                        continue
-                    gs, gen = ge.get("span_start"), ge.get("span_end")
-                    if not (isinstance(gs, int) and isinstance(gen, int) and 0 <= gs <= gen <= len(str(t.get("negative_text") or ""))):
-                        errors.append(f"{tid}: gold_negative bad span offsets {gs}:{gen}")
-                    elif str(t.get("negative_text") or "")[gs:gen] != (ge.get("span_text") or ""):
-                        errors.append(f"{tid}: gold_negative span text mismatch at {gs}:{gen}")
+            if neg_kind == "llm_perturbed":
+                if "gold_negative" in t:
+                    errors.append(f"{tid}: LLM negative triplet must not contain gold_negative (pending audit, not gold)")
+                llm_neg = t.get("llm_negative")
+                if not isinstance(llm_neg, dict) or not llm_neg:
+                    errors.append(f"{tid}: LLM negative triplet missing llm_negative payload")
+                    llm_neg = {}
+                if llm_neg.get("label_status") != "llm_generated_pending_audit":
+                    errors.append(f"{tid}: llm_negative.label_status must be 'llm_generated_pending_audit'")
+                if llm_neg.get("errors") != nann.get("errors"):
+                    errors.append(f"{tid}: llm_negative.errors != negative row annotations.errors")
+                if llm_neg.get("scores") != nann.get("scores"):
+                    errors.append(f"{tid}: llm_negative.scores != negative row annotations.scores")
+                if (llm_neg.get("scores") or {}).get("penalty_total") != llm_neg.get("penalty_total"):
+                    errors.append(f"{tid}: llm_negative.penalty_total mismatch")
+                if llm_neg.get("error_count") != len(llm_neg.get("errors") or []):
+                    errors.append(f"{tid}: llm_negative.error_count mismatch")
+                if llm_neg.get("error_count") != neg_row.get("n_injected_errors") or llm_neg.get("error_count") != len(neg_ops or []):
+                    errors.append(f"{tid}: llm_negative.error_count != negative row n_injected_errors/len(negative_ops)")
+                llm_neg_errors = llm_neg.get("errors") or []
+                if llm_neg_errors and isinstance(llm_neg_errors, list):
+                    errors.extend(_check_no_overlap(tid, [e for e in llm_neg_errors if isinstance(e, dict)]))
+                    for ge in llm_neg_errors:
+                        if not isinstance(ge, dict):
+                            continue
+                        gs, gen = ge.get("span_start"), ge.get("span_end")
+                        if not (isinstance(gs, int) and isinstance(gen, int) and 0 <= gs <= gen <= len(str(t.get("negative_text") or ""))):
+                            errors.append(f"{tid}: llm_negative bad span offsets {gs}:{gen}")
+                        elif str(t.get("negative_text") or "")[gs:gen] != (ge.get("span_text") or ""):
+                            errors.append(f"{tid}: llm_negative span text mismatch at {gs}:{gen}")
+            else:
+                if "llm_negative" in t:
+                    errors.append(f"{tid}: deterministic-gold triplet must not contain llm_negative")
+                gold = t.get("gold_negative")
+                if not isinstance(gold, dict) or not gold:
+                    errors.append(f"{tid}: triplet missing gold_negative (gold MQM annotations/scores live on negatives only)")
+                    gold = {}
+                if gold.get("errors") != nann.get("errors"):
+                    errors.append(f"{tid}: gold_negative.errors != negative row annotations.errors")
+                if gold.get("scores") != nann.get("scores"):
+                    errors.append(f"{tid}: gold_negative.scores != negative row annotations.scores")
+                if (gold.get("scores") or {}).get("penalty_total") != gold.get("penalty_total"):
+                    errors.append(f"{tid}: gold_negative.penalty_total mismatch")
+                if gold.get("error_count") != len(gold.get("errors") or []):
+                    errors.append(f"{tid}: gold_negative.error_count mismatch")
+                if gold.get("error_count") != neg_row.get("n_injected_errors") or gold.get("error_count") != len(neg_ops or []):
+                    errors.append(f"{tid}: gold_negative.error_count != negative row n_injected_errors/len(negative_ops)")
+                gold_errors = gold.get("errors") or []
+                if gold_errors and isinstance(gold_errors, list):
+                    errors.extend(_check_no_overlap(tid, [e for e in gold_errors if isinstance(e, dict)]))
+                    for ge in gold_errors:
+                        if not isinstance(ge, dict):
+                            continue
+                        gs, gen = ge.get("span_start"), ge.get("span_end")
+                        if not (isinstance(gs, int) and isinstance(gen, int) and 0 <= gs <= gen <= len(str(t.get("negative_text") or ""))):
+                            errors.append(f"{tid}: gold_negative bad span offsets {gs}:{gen}")
+                        elif str(t.get("negative_text") or "")[gs:gen] != (ge.get("span_text") or ""):
+                            errors.append(f"{tid}: gold_negative span text mismatch at {gs}:{gen}")
         # attribution
         sdoc, tdoc = doc_by_id.get(f"{aid}:{s}"), doc_by_id.get(f"{aid}:{g}")
         if t.get("source_doc_id") != f"{aid}:{s}" or t.get("target_doc_id") != f"{aid}:{g}":
@@ -1099,18 +1542,29 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append(f"sampling pair {key} combo: negative_complexities != chosen negatives")
             if c.get("negative_error_counts") != actual_err_counts:
                 errors.append(f"sampling pair {key} combo: negative_error_counts != chosen negatives")
+            llm_full_ops = [f"llm_{o}" for o in llm_ops_cfg]
             for t in c_trips:
                 if t.get("negative_op") == "untranslated_insert":
                     errors.append(f"triplet {t.get('triplet_id')}: untranslated_insert not allowed")
                 t_cx = t.get("negative_complexity")
+                nrow_t = row_by_id.get(str(t.get("negative_record_id"))) or {}
+                is_llm_t = nrow_t.get("candidate_kind") == "llm_perturbed"
+                t_neg_ops = t.get("negative_ops") or []
                 if t_cx == "multi":
-                    t_neg_ops = t.get("negative_ops") or []
-                    op_bad = (not t_neg_ops or any(o not in mops_cfg for o in t_neg_ops)
+                    allowed_ops = llm_full_ops if is_llm_t else mops_cfg
+                    op_bad = (not t_neg_ops or any(o not in allowed_ops for o in t_neg_ops)
                               or t.get("negative_op") != "+".join(str(o) for o in t_neg_ops))
                 else:
-                    op_bad = t.get("negative_op") not in neg_ops_cfg
-                if t.get("positive_tier") != c.get("positive_tier") or op_bad:
-                    errors.append(f"triplet {t.get('triplet_id')}: tier/op mismatch with combo/config")
+                    allowed_ops = llm_full_ops if is_llm_t else neg_ops_cfg
+                    op_bad = t.get("negative_op") not in allowed_ops
+                    if is_llm_t and t_neg_ops != [t.get("negative_op")]:
+                        op_bad = True
+                kind_bad = (
+                    ("llm_negative" not in t or "gold_negative" in t) if is_llm_t
+                    else ("gold_negative" not in t or "llm_negative" in t)
+                )
+                if t.get("positive_tier") != c.get("positive_tier") or op_bad or kind_bad:
+                    errors.append(f"triplet {t.get('triplet_id')}: tier/op/negative-kind mismatch with combo/config")
             if len(c_trips) != len(neg_ids):
                 errors.append(f"sampling pair {key} combo: number of triplets != number of chosen negatives")
     # en rules at pair level: en source => only anchor, en target => only human
@@ -1142,13 +1596,23 @@ def validate(dataset_dir: Path) -> list[str]:
             for t in triplets)),
         "by_role_tier": {f"{r}|{tier}": n for (r, tier), n in sorted(Counter((t.get("source_role"), t.get("positive_tier")) for t in triplets).items())},
         "by_negative_complexity": dict(Counter(t.get("negative_complexity") for t in triplets)),
+        "by_negative_kind": dict(Counter(
+            "llm_pending_audit" if isinstance(t.get("llm_negative"), dict) else "deterministic_gold"
+            for t in triplets
+        )),
+        "llm_negative_triplets": sum(1 for t in triplets if isinstance(t.get("llm_negative"), dict)),
         "by_negative_error_count": {
             str(k): v for k, v in sorted(Counter(len(t.get("negative_ops") or [t.get("negative_op")]) for t in triplets).items())
         },
     }
-    for key, val in actual_counts.items():
-        if scounts.get(key) != val:
+    required_count_keys = [k for k in actual_counts if not k.startswith(("by_negative_kind", "llm_negative_triplets"))]
+    for key in required_count_keys:
+        if scounts.get(key) != actual_counts[key]:
             errors.append(f"manifest sampling.counts.{key} != actual triplets")
+    for key in ("by_negative_kind", "llm_negative_triplets"):
+        if key in scounts or new_llm_schema:
+            if scounts.get(key) != actual_counts[key]:
+                errors.append(f"manifest sampling.counts.{key} != actual triplets")
     if samp.get("multi_negatives_per_positive") != mnegpp:
         errors.append("manifest sampling.multi_negatives_per_positive != config.multi_negatives_per_positive")
     combos_all = [c for p in pairs for c in (p.get("combos") or [])]
@@ -1165,6 +1629,9 @@ def validate(dataset_dir: Path) -> list[str]:
 
     # ---- manifest counts ---------------------------------------------------------------------
     counts = manifest.get("counts") or {}
+    pert_rows_c = [r for r in rows if r.get("candidate_kind") == "perturbed"]
+    llm_rows_c = [r for r in rows if r.get("candidate_kind") == "llm_perturbed"]
+    neg_rows_c = [*pert_rows_c, *llm_rows_c]
     actual_c = {
         "total_anchors": len(anchors), "total_documents": len(docs),
         "total_candidates": len(rows), "total_triplets": len(triplets),
@@ -1172,12 +1639,12 @@ def validate(dataset_dir: Path) -> list[str]:
         "by_label_status": dict(Counter((r.get("annotations") or {}).get("label_status") for r in rows)),
         "by_lang": dict(Counter(r.get("lang") for r in rows)),
         "by_anchor": dict(Counter(r.get("anchor_id") for r in rows)),
-        "perturbed_total": sum(1 for r in rows if r.get("candidate_kind") == "perturbed"),
-        "by_base_tier_perturbed": dict(Counter(r.get("base_tier") for r in rows if r.get("candidate_kind") == "perturbed")),
-        "by_perturbation": dict(Counter(r.get("perturbation") for r in rows if r.get("candidate_kind") == "perturbed")),
-        "by_complexity": dict(Counter(r.get("complexity") for r in rows if r.get("candidate_kind") == "perturbed")),
+        "perturbed_total": len(pert_rows_c),
+        "by_base_tier_perturbed": dict(Counter(r.get("base_tier") for r in pert_rows_c)),
+        "by_perturbation": dict(Counter(r.get("perturbation") for r in neg_rows_c)),
+        "by_complexity": dict(Counter(r.get("complexity") for r in neg_rows_c)),
         "by_error_count": {
-            str(k): v for k, v in sorted(Counter(int(r.get("n_injected_errors", 0)) for r in rows if r.get("candidate_kind") == "perturbed").items())
+            str(k): v for k, v in sorted(Counter(int(r.get("n_injected_errors", 0)) for r in neg_rows_c).items())
         },
         "by_triplet_source_lang": actual_counts["by_source_lang"],
         "by_triplet_target_lang": actual_counts["by_target_lang"],
@@ -1189,9 +1656,21 @@ def validate(dataset_dir: Path) -> list[str]:
         "by_triplet_negative_complexity": actual_counts["by_negative_complexity"],
         "by_triplet_negative_error_count": actual_counts["by_negative_error_count"],
     }
+    new_c = {
+        "llm_perturbed_total": len(llm_rows_c),
+        "negatives_total": len(neg_rows_c),
+        "by_base_tier_llm_perturbed": dict(Counter(r.get("base_tier") for r in llm_rows_c)),
+        "by_base_tier_negatives": dict(Counter(r.get("base_tier") for r in neg_rows_c)),
+        "by_triplet_negative_kind": actual_counts["by_negative_kind"],
+        "llm_negative_triplets": actual_counts["llm_negative_triplets"],
+    }
     for key, val in actual_c.items():
         if counts.get(key) != val:
             errors.append(f"manifest counts.{key} != actual")
+    for key, val in new_c.items():
+        if key in counts or new_llm_schema:
+            if counts.get(key) != val:
+                errors.append(f"manifest counts.{key} != actual")
 
     # ---- manifest negatives block ------------------------------------------------------------
     negs = manifest.get("negatives") or {}
@@ -1442,6 +1921,219 @@ def validate(dataset_dir: Path) -> list[str]:
             if sum(int(v) for v in pba.values()) != int(mneg.get("attempts_total", -1)):
                 errors.append("manifest negatives.multi_perturbation.per_base_attempts sum != attempts_total")
 
+    # ---- LLM perturbation negatives block (new schema; absent on legacy datasets) ------------
+    lneg = negs.get("llm_perturbation")
+    eligible_bases_llm = [
+        r for r in rows if r.get("candidate_kind") in ("human", "better") and r.get("lang") != "en"
+    ]
+    llm_base_ids = [str(r.get("record_id")) for r in eligible_bases_llm]
+    llm_rows_all = [r for r in rows if r.get("candidate_kind") == "llm_perturbed"]
+    if new_llm_schema and not isinstance(lneg, dict):
+        errors.append("manifest negatives.llm_perturbation missing")
+    if isinstance(lneg, dict):
+        lcfg_v = lcfg if isinstance(lcfg, dict) else {}
+        lcounts_cfg = lcfg_v.get("counts") if isinstance(lcfg_v.get("counts"), dict) else {}
+        lops_cfg = lcfg_v.get("ops") if isinstance(lcfg_v.get("ops"), list) else llm_ops_cfg
+        if lneg.get("config") != lcfg_v:
+            errors.append("manifest negatives.llm_perturbation.config != manifest config.llm_perturbation")
+        if lneg.get("mode") != "counts":
+            errors.append("manifest negatives.llm_perturbation.mode must be 'counts'")
+        if lneg.get("enabled") != llm_enabled:
+            errors.append("manifest negatives.llm_perturbation.enabled != config.llm_perturbation.enabled")
+        if lneg.get("no_llm") != bool(cfg.get("no_llm")):
+            errors.append("manifest negatives.llm_perturbation.no_llm != config.no_llm")
+        if lneg.get("counts") != lcounts_cfg:
+            errors.append("manifest negatives.llm_perturbation.counts != config.llm_perturbation.counts")
+        if lneg.get("ops") != lops_cfg:
+            errors.append("manifest negatives.llm_perturbation.ops != config.llm_perturbation.ops")
+        if lneg.get("seed") != lcfg_v.get("seed"):
+            errors.append("manifest negatives.llm_perturbation.seed != config.llm_perturbation.seed")
+        if lneg.get("base_rows_total") != len(eligible_bases_llm):
+            errors.append("manifest negatives.llm_perturbation.base_rows_total != non-English base rows")
+        lper_n = lneg.get("per_n")
+        if not isinstance(lper_n, dict):
+            errors.append("manifest negatives.llm_perturbation.per_n missing")
+            lper_n = {}
+        elif llm_counts_valid is not None and set(lper_n) != set(llm_counts_valid):
+            errors.append("manifest negatives.llm_perturbation.per_n keys != config counts keys")
+        llm_active = llm_enabled and not bool(cfg.get("no_llm"))
+        actual_single_llm = sum(1 for r in llm_rows_all if r.get("complexity") == "single")
+        actual_multi_llm = sum(1 for r in llm_rows_all if r.get("complexity") == "multi")
+        if lneg.get("total_generated") != len(llm_rows_all):
+            errors.append("manifest negatives.llm_perturbation.total_generated != actual LLM rows")
+        if lneg.get("total_generated_single") != actual_single_llm:
+            errors.append("manifest negatives.llm_perturbation.total_generated_single != actual single LLM rows")
+        if lneg.get("total_generated_multi") != actual_multi_llm:
+            errors.append("manifest negatives.llm_perturbation.total_generated_multi != actual multi LLM rows")
+        if not llm_active:
+            if llm_rows_all:
+                errors.append(
+                    "manifest negatives.llm_perturbation: no LLM rows allowed when llm_perturbation disabled or --no-llm"
+                )
+            for n_key, st in lper_n.items():
+                if isinstance(st, dict):
+                    if st.get("generated") != 0:
+                        errors.append(f"llm per_n[{n_key}].generated must be 0 when disabled/no_llm")
+                    if st.get("attempts_total") != 0 or st.get("combinations_attempted") != 0:
+                        errors.append(f"llm per_n[{n_key}] must have no attempts/combinations when disabled/no_llm")
+                    if st.get("disabled") is not True:
+                        errors.append(f"llm per_n[{n_key}].disabled must be true when disabled/no_llm")
+        else:
+            for n_key in sorted(lper_n, key=lambda x: int(x) if str(x).isdigit() else 999):
+                st = lper_n[n_key]
+                if not isinstance(st, dict):
+                    errors.append(f"llm per_n[{n_key}] is not an object")
+                    continue
+                try:
+                    n = int(n_key)
+                except (TypeError, ValueError):
+                    errors.append(f"llm per_n key {n_key!r} invalid")
+                    continue
+                exp_val = lcounts_cfg.get(str(n), lcounts_cfg.get(n))
+                exp_mode = "all" if exp_val == "all" else "numeric"
+                if st.get("n") != n:
+                    errors.append(f"llm per_n[{n_key}].n mismatch")
+                if st.get("mode") != exp_mode:
+                    errors.append(f"llm per_n[{n_key}].mode {st.get('mode')!r} != {exp_mode!r}")
+                if st.get("value") != exp_val or st.get("requested") != exp_val:
+                    errors.append(f"llm per_n[{n_key}] value/requested != config value {exp_val!r}")
+                n_rows = [r for r in llm_rows_all if r.get("n_injected_errors") == n]
+                gen = len(n_rows)
+                if st.get("generated") != gen:
+                    errors.append(f"llm per_n[{n_key}].generated {st.get('generated')} != actual {gen} rows")
+                combos_per_base = math.comb(len(lops_cfg), n) if n <= len(lops_cfg) else 0
+                total_possible = len(eligible_bases_llm) * combos_per_base
+                if st.get("combinations_per_base") != combos_per_base:
+                    errors.append(f"llm per_n[{n_key}].combinations_per_base mismatch")
+                if st.get("total_possible_combinations") != total_possible:
+                    errors.append(f"llm per_n[{n_key}].total_possible_combinations != {total_possible}")
+                if exp_mode == "all":
+                    if st.get("shortfall") != 0:
+                        errors.append(f"llm per_n[{n_key}].shortfall must be 0 in all mode")
+                    if st.get("exhausted") is not True:
+                        errors.append(f"llm per_n[{n_key}].exhausted must be true in all mode")
+                    if st.get("combinations_attempted") != total_possible:
+                        errors.append(f"llm per_n[{n_key}] all mode must attempt every combination once")
+                    if st.get("unattempted_combinations") != 0:
+                        errors.append(f"llm per_n[{n_key}] all mode must have 0 unattempted combinations")
+                elif exp_val is not None:
+                    want = int(exp_val)
+                    if gen > want:
+                        errors.append(f"llm per_n[{n_key}] generated {gen} exceeds requested {want}")
+                    exp_short = max(0, want - gen)
+                    if st.get("shortfall") != exp_short:
+                        errors.append(f"llm per_n[{n_key}].shortfall {st.get('shortfall')} != {exp_short}")
+                    catt0 = st.get("combinations_attempted")
+                    if not isinstance(catt0, int) or isinstance(catt0, bool) or catt0 < 0 or catt0 > total_possible:
+                        errors.append(f"llm per_n[{n_key}].combinations_attempted invalid")
+                        catt0 = 0
+                    if st.get("unattempted_combinations") != total_possible - catt0:
+                        errors.append(f"llm per_n[{n_key}].unattempted_combinations mismatch")
+                    exp_exhausted = bool(exp_short > 0 or catt0 >= total_possible)
+                    if bool(st.get("exhausted")) != exp_exhausted:
+                        errors.append(f"llm per_n[{n_key}].exhausted {st.get('exhausted')} != {exp_exhausted}")
+                    if want == 0 and (gen != 0 or catt0 != 0 or st.get("attempts_total") != 0):
+                        errors.append(f"llm per_n[{n_key}] requested 0 must generate/attempt nothing")
+                catt = st.get("combinations_attempted")
+                if not isinstance(catt, int) or isinstance(catt, bool) or catt < gen or catt > total_possible:
+                    errors.append(f"llm per_n[{n_key}].combinations_attempted invalid (< generated or > possible)")
+                    catt = gen
+                attempts = st.get("attempts_total")
+                if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 0:
+                    errors.append(f"llm per_n[{n_key}].attempts_total invalid")
+                    attempts = 0
+                pbc = st.get("per_base_counts") or {}
+                pba = st.get("per_base_attempts") or {}
+                pbca = st.get("per_base_combinations_attempted") or {}
+                bc_actual = Counter(str(r.get("base_record_id")) for r in n_rows)
+                if any(int(pbc.get(bid, 0)) != int(bc_actual.get(bid, 0)) for bid in llm_base_ids):
+                    errors.append(f"llm per_n[{n_key}].per_base_counts != actual rows")
+                if sum(int(v) for v in pbc.values()) != gen:
+                    errors.append(f"llm per_n[{n_key}].per_base_counts sum != generated")
+                if st.get("bases_covered") != sum(1 for v in bc_actual.values() if v > 0):
+                    errors.append(f"llm per_n[{n_key}].bases_covered != bases with rows")
+                if sum(int(v) for v in pba.values()) != attempts:
+                    errors.append(f"llm per_n[{n_key}].per_base_attempts sum != attempts_total")
+                if sum(int(v) for v in pbca.values()) != catt:
+                    errors.append(f"llm per_n[{n_key}].per_base_combinations_attempted sum != combinations_attempted")
+                skips = st.get("skip_counts")
+                if not isinstance(skips, dict) or any(not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in skips.values()):
+                    errors.append(f"llm per_n[{n_key}].skip_counts invalid")
+                    skips = {}
+                if sum(int(v) for v in skips.values()) != catt - gen:
+                    errors.append(f"llm per_n[{n_key}] skip_counts sum != combinations_attempted - generated")
+                lcalls = st.get("llm_calls")
+                if not isinstance(lcalls, dict):
+                    errors.append(f"llm per_n[{n_key}].llm_calls missing")
+                    lcalls = {}
+                else:
+                    for ck in ("requests", "accepted", "skipped", "rejected"):
+                        if not isinstance(lcalls.get(ck), int) or isinstance(lcalls.get(ck), bool) or lcalls.get(ck, -1) < 0:
+                            errors.append(f"llm per_n[{n_key}].llm_calls.{ck} invalid")
+                    if lcalls.get("requests") != attempts:
+                        errors.append(f"llm per_n[{n_key}].llm_calls.requests != attempts_total")
+                    if sum(int(lcalls.get(ck, 0) or 0) for ck in ("accepted", "skipped", "rejected")) != lcalls.get("requests"):
+                        errors.append(f"llm per_n[{n_key}].llm_calls statuses sum != requests")
+                souts = st.get("sentence_attempt_outcomes")
+                if isinstance(souts, dict):
+                    if sum(int(v) for v in souts.values()) != attempts:
+                        errors.append(f"llm per_n[{n_key}].sentence_attempt_outcomes sum != attempts_total")
+                else:
+                    errors.append(f"llm per_n[{n_key}].sentence_attempt_outcomes missing")
+                if isinstance(lcalls, dict) and isinstance(lcalls.get("accepted"), int):
+                    exp_orph = max(0, int(lcalls.get("accepted", 0)) - n * gen)
+                    if st.get("orphaned_accepted_calls") != exp_orph:
+                        errors.append(f"llm per_n[{n_key}].orphaned_accepted_calls != accepted calls - row edits")
+                k_dist = Counter(str(int(r.get("n_injected_errors", 0))) for r in n_rows)
+                if st.get("k_distribution") != dict(sorted(k_dist.items())):
+                    errors.append(f"llm per_n[{n_key}].k_distribution != actual rows")
+                ops_dist = Counter(
+                    o[4:] for r in n_rows for o in (r.get("perturbation_ops") or []) if str(o).startswith("llm_")
+                )
+                if st.get("ops_distribution") != dict(sorted(ops_dist.items())):
+                    errors.append(f"llm per_n[{n_key}].ops_distribution != actual rows")
+                combo_cnt = Counter(
+                    "+".join(str(o)[4:] for o in (r.get("perturbation_ops") or [])) for r in n_rows
+                )
+                if st.get("ops_combo_counts") != dict(sorted(combo_cnt.items(), key=lambda kv: (-kv[1], kv[0]))):
+                    errors.append(f"llm per_n[{n_key}].ops_combo_counts != actual rows")
+                exp_pool = _counts_pool_sizes(eligible_bases_llm, languages, Counter(bc_actual))
+                if st.get("pool_sizes") != exp_pool:
+                    errors.append(f"llm per_n[{n_key}].pool_sizes != actual rows")
+                exp_by_lang: dict[str, dict[str, int]] = {}
+                for r in eligible_bases_llm:
+                    exp_by_lang.setdefault(str(r.get("lang")), {}).setdefault(str(r.get("base_tier")), 0)
+                for r in n_rows:
+                    exp_by_lang[str(r.get("lang"))][str(r.get("base_tier"))] += 1
+                if st.get("by_lang") != exp_by_lang:
+                    errors.append(f"llm per_n[{n_key}].by_lang != actual rows")
+            # rows whose n is not configured in per_n
+            for r in llm_rows_all:
+                nk = str(r.get("n_injected_errors"))
+                if nk not in lper_n:
+                    errors.append(f"{r.get('record_id')}: LLM row error count {nk} missing from llm_perturbation.per_n")
+        cs = lneg.get("call_summary")
+        if not isinstance(cs, dict):
+            errors.append("manifest negatives.llm_perturbation.call_summary missing")
+        else:
+            row_edit_count = sum(
+                len(((r.get("annotations") or {}).get("llm") or {}).get("edits") or []) for r in llm_rows_all
+            )
+            if cs.get("accepted_row_edits") != row_edit_count:
+                errors.append("manifest negatives.llm_perturbation.call_summary.accepted_row_edits != row edits")
+            if cs.get("orphaned_accepted_calls") != lneg.get("orphaned_accepted_calls"):
+                errors.append("manifest negatives.llm_perturbation orphan count mismatch with call_summary")
+            if cs.get("orphaned_request_ids") != lneg.get("orphaned_request_ids"):
+                errors.append("manifest negatives.llm_perturbation orphan request_ids mismatch with call_summary")
+    if new_llm_schema:
+        lt = manifest.get("label_trust") or {}
+        if "llm_generated_pending_audit" not in lt:
+            errors.append("manifest label_trust missing llm_generated_pending_audit")
+        else:
+            lt_txt = str(lt.get("llm_generated_pending_audit") or "").lower()
+            if "pending" not in lt_txt or "not gold" not in lt_txt:
+                errors.append("manifest label_trust.llm_generated_pending_audit must state pending audit and NOT gold")
+
     # ---- better block ------------------------------------------------------------------------
     better_rows = [r for r in rows if r.get("candidate_kind") == "better"]
     better = manifest.get("better") or {}
@@ -1466,24 +2158,142 @@ def validate(dataset_dir: Path) -> list[str]:
         errors.append("failures.jsonl != usage.json failures")
     acc_improve = [c for c in calls if c.get("kind") == "improve" and c.get("status") == "accepted"]
     rej_improve = [c for c in calls if c.get("kind") == "improve" and c.get("status") == "rejected"]
+    improve_calls_u = [c for c in calls if c.get("kind") == "improve"]
+    llm_calls_u = [c for c in calls if c.get("kind") == "llm_perturb"]
     if len(acc_improve) != len(better_rows):
         errors.append(f"usage accepted improve calls {len(acc_improve)} != better rows {len(better_rows)}")
-    if len(acc_improve) + len(rej_improve) != len(calls):
-        errors.append("usage contains non-improve calls (triplet pipeline only has improve LLM calls)")
+    for c in calls:
+        if c.get("kind") not in ("improve", "llm_perturb"):
+            errors.append(f"usage contains non-improve calls outside allowed kinds (improve/llm_perturb): kind={c.get('kind')!r}")
+    if len(acc_improve) + len(rej_improve) != len(improve_calls_u):
+        errors.append("usage improve calls must be accepted or rejected only")
+    seen_call_rids: set[str] = set()
+    for c in calls:
+        cr = str(c.get("request_id") or "")
+        if cr in seen_call_rids:
+            errors.append(f"usage duplicate call request_id {cr!r}")
+        seen_call_rids.add(cr)
     accepted_rids = {str(c.get("request_id")) for c in acc_improve}
     row_rids = {str((r.get("provenance") or {}).get("request_id")) for r in better_rows}
     if accepted_rids != row_rids:
         errors.append("accepted improve call request_ids != better row provenance.request_ids")
-    rej_fail_rids = {str(f.get("request_id")) for f in (usage.get("failures") or []) if f.get("status") == "rejected"}
+    rej_fail_rids = {str(f.get("request_id")) for f in (usage.get("failures") or [])
+                     if f.get("status") == "rejected" and f.get("kind") != "llm_perturb"}
     rej_call_rids = {str(c.get("request_id")) for c in rej_improve}
     if rej_call_rids != rej_fail_rids:
         errors.append("rejected improve calls != rejected failures request_ids")
+    if not llm_enabled and llm_calls_u:
+        errors.append("usage has llm_perturb calls but manifest config.llm_perturbation.enabled is false")
     pv = manifest.get("prompt_versions") or {}
     pv_improve = str(pv.get("improve") or "")
     if not pv_improve:
         errors.append("manifest prompt_versions.improve missing")
     if pv.get("judge") is not None:
         errors.append("manifest prompt_versions.judge should be null (MQM judge not run in Phase 1)")
+    # ---- llm_perturb calls / failures / edits / orphan accounting ----------------------------
+    for c in llm_calls_u:
+        rid = str(c.get("request_id") or "")
+        if c.get("status") not in ("accepted", "skipped", "rejected"):
+            errors.append(f"llm_perturb call {rid!r}: invalid status {c.get('status')!r}")
+        if not rid.startswith("perturb:llm:"):
+            errors.append(f"llm_perturb call {rid!r}: request_id must start with 'perturb:llm:'")
+        if pv_perturb and not rid.endswith(":" + pv_perturb):
+            errors.append(f"usage call {rid!r}: llm_perturb prompt version mismatch (expected {pv_perturb!r})")
+    usage_failures_all = usage.get("failures") or []
+    llm_fail = [f for f in usage_failures_all if f.get("kind") == "llm_perturb"]
+    call_by_rid: dict[str, dict[str, Any]] = {}
+    for c in llm_calls_u:
+        call_by_rid[str(c.get("request_id"))] = c
+    fail_by_rid: dict[str, dict[str, Any]] = {}
+    for f in llm_fail:
+        fr = str(f.get("request_id") or "")
+        if not fr:
+            errors.append("llm_perturb failure without request_id (no-call sentence skips must be manifest-only)")
+            continue
+        if not f.get("op"):
+            errors.append(f"llm_perturb failure {fr!r} missing op")
+        if f.get("status") not in ("skipped", "rejected"):
+            errors.append(f"llm_perturb failure {fr!r} invalid status {f.get('status')!r}")
+        if fr in fail_by_rid:
+            errors.append(f"llm_perturb failure duplicate request_id {fr!r}")
+        fail_by_rid[fr] = f
+        c = call_by_rid.get(fr)
+        if c is None:
+            errors.append(f"llm_perturb failure request_id {fr!r} not found in usage calls")
+        else:
+            if c.get("status") != f.get("status"):
+                errors.append(f"llm_perturb failure {fr!r}: status != call status")
+            if f.get("op") and c.get("op") != f.get("op"):
+                errors.append(f"llm_perturb failure {fr!r}: op != call op")
+    for c in llm_calls_u:
+        cr = str(c.get("request_id"))
+        if c.get("status") in ("skipped", "rejected"):
+            f = fail_by_rid.get(cr)
+            if f is None:
+                errors.append(f"llm_perturb {c.get('status')} call {cr!r} missing from failures")
+            elif f.get("op") != c.get("op"):
+                errors.append(f"llm_perturb call {cr!r}: failure op != call op")
+    edit_rids_llm: list[str] = []
+    for r in llm_rows_all:
+        llm_det = ((r.get("annotations") or {}).get("llm") or {})
+        for ed in llm_det.get("edits") or []:
+            if isinstance(ed, dict):
+                edit_rids_llm.append(str((ed.get("provenance") or {}).get("request_id") or ""))
+    if len(edit_rids_llm) != len(set(edit_rids_llm)):
+        errors.append("llm_perturbed rows have duplicate edit provenance request_ids")
+    accepted_llm_ids = [str(c.get("request_id")) for c in llm_calls_u if c.get("status") == "accepted"]
+    accepted_llm_set = set(accepted_llm_ids)
+    for erid in edit_rids_llm:
+        if not erid or erid not in accepted_llm_set:
+            errors.append(f"LLM edit request_id {erid!r} does not correspond to an accepted llm_perturb call")
+    edit_set_llm = set(edit_rids_llm)
+    orphan_ids = [rid for rid in accepted_llm_ids if rid not in edit_set_llm]
+    if isinstance(lneg, dict):
+        if lneg.get("orphaned_accepted_calls") != len(orphan_ids):
+            errors.append(
+                f"manifest negatives.llm_perturbation.orphaned_accepted_calls {lneg.get('orphaned_accepted_calls')} "
+                f"!= actual {len(orphan_ids)}"
+            )
+        if lneg.get("orphaned_request_ids") != orphan_ids:
+            errors.append("manifest negatives.llm_perturbation.orphaned_request_ids != actual accepted orphan calls")
+        cs = lneg.get("call_summary")
+        if isinstance(cs, dict):
+            exp_cs = {
+                "requests": len(llm_calls_u),
+                "accepted": sum(1 for c in llm_calls_u if c.get("status") == "accepted"),
+                "skipped": sum(1 for c in llm_calls_u if c.get("status") == "skipped"),
+                "rejected": sum(1 for c in llm_calls_u if c.get("status") == "rejected"),
+                "accepted_row_edits": len(edit_rids_llm),
+                "orphaned_accepted_calls": len(orphan_ids),
+                "orphaned_request_ids": orphan_ids,
+            }
+            for ck, cv in exp_cs.items():
+                if cs.get(ck) != cv:
+                    errors.append(f"manifest negatives.llm_perturbation.call_summary.{ck} != actual")
+        lper_n_u = lneg.get("per_n") if isinstance(lneg.get("per_n"), dict) else {}
+        for n_key, st in lper_n_u.items():
+            if not isinstance(st, dict):
+                continue
+            tag = f":n{n_key}:"
+            c_n = [c for c in llm_calls_u if tag in str(c.get("request_id") or "")]
+            lc = st.get("llm_calls") or {}
+            exp_lc = {
+                "requests": len(c_n),
+                "accepted": sum(1 for c in c_n if c.get("status") == "accepted"),
+                "skipped": sum(1 for c in c_n if c.get("status") == "skipped"),
+                "rejected": sum(1 for c in c_n if c.get("status") == "rejected"),
+            }
+            for ck, cv in exp_lc.items():
+                if lc.get(ck) != cv:
+                    errors.append(f"llm per_n[{n_key}].llm_calls.{ck} != actual usage calls")
+            try:
+                n_int = int(n_key)
+                rows_n = [r for r in llm_rows_all if r.get("n_injected_errors") == n_int]
+                exp_orph_n = max(0, exp_lc["accepted"] - n_int * len(rows_n))
+                if st.get("orphaned_accepted_calls") != exp_orph_n:
+                    errors.append(f"llm per_n[{n_key}].orphaned_accepted_calls != actual accepted calls - edits")
+            except (TypeError, ValueError):
+                pass
     for c in calls:
         rid = str(c.get("request_id") or "")
         if c.get("kind") == "improve" and pv_improve and not rid.endswith(":" + pv_improve):
@@ -1501,8 +2311,18 @@ def validate(dataset_dir: Path) -> list[str]:
             errors.append(f"manifest llm.{key} != usage summary.{key}")
     if llm_logged.get("backend") != cfg.get("backend"):
         errors.append("manifest llm.backend != config.backend")
+    if new_llm_schema:
+        if llm_logged.get("llm_perturb_orphaned_accepted_calls") != len(orphan_ids):
+            errors.append("manifest llm.llm_perturb_orphaned_accepted_calls != actual accepted orphan calls")
+        if llm_logged.get("llm_perturb_requests") != len(llm_calls_u):
+            errors.append("manifest llm.llm_perturb_requests != actual llm_perturb calls")
+        exp_stages = ["improve"] + (["llm_perturb"] if (llm_enabled and not cfg.get("no_llm")) else [])
+        if "stages" in llm_logged and llm_logged.get("stages") != exp_stages:
+            errors.append(f"manifest llm.stages != {exp_stages!r}")
     if cfg.get("no_llm") and (calls or better_rows):
         errors.append("no_llm build must have no LLM calls and no better rows")
+    if cfg.get("no_llm") and llm_rows_all:
+        errors.append("no_llm build must have no llm_perturbed rows")
     if not cfg.get("no_llm"):
         for c in calls:
             if c.get("status") == "accepted" and not (c.get("provider") and c.get("model")):

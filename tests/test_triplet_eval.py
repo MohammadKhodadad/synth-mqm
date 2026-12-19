@@ -1214,3 +1214,61 @@ def test_eval_negative_injected_error_count_breakdowns(tmp_path):
     assert md == triplet_summary_to_markdown(summary)
     usage = json.loads((out / "usage.json").read_text(encoding="utf-8"))
     assert usage["inputs"]["unique_judge_inputs"] == summary["inputs"]["unique_judge_inputs"]
+
+
+def test_eval_mixed_gold_and_llm_pending_negative_triplets(tmp_path):
+    d = _make_tiny_dataset(tmp_path)
+
+    def _read(name):
+        return [json.loads(line) for line in (d / name).open(encoding="utf-8") if line.strip()]
+
+    def _write(name, rows):
+        with (d / name).open("w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    trips = _read("triplets.jsonl")
+    rows = _read("candidates.jsonl")
+    t1 = next(t for t in trips if t["triplet_id"] == "t1")
+    gold = t1.pop("gold_negative")
+    t1["llm_negative"] = {
+        "label_status": "llm_generated_pending_audit",
+        "errors": gold["errors"], "scores": gold["scores"],
+        "penalty_total": gold["penalty_total"], "error_count": gold["error_count"],
+    }
+    neg_row = next(r for r in rows if r["record_id"] == t1["negative_record_id"])
+    neg_row["candidate_kind"] = "llm_perturbed"
+    neg_row["annotations"] = {"label_status": "llm_generated_pending_audit", "errors": gold["errors"], "scores": gold["scores"]}
+    _write("triplets.jsonl", trips)
+    _write("candidates.jsonl", rows)
+
+    out = tmp_path / "eval_mixed"
+    summary = evaluate_triplet_dataset(d, _replay_backend(tmp_path), model="replay-test", concurrency=2, out_dir=out)
+    trip_rows = [json.loads(line) for line in (out / "results" / "triplets.jsonl").open(encoding="utf-8")]
+    by_tid = {r["triplet_id"]: r for r in trip_rows}
+    assert by_tid["t1"]["label_status"] == "llm_generated_pending_audit"
+    assert by_tid["t1"]["negative_kind"] == "llm_pending_audit"
+    assert by_tid["t1"]["gold_scores"] is None and by_tid["t1"]["gold_errors"] == []
+    assert by_tid["t1"]["gold_penalty_total"] is None and by_tid["t1"]["gold_error_count"] is None
+    assert by_tid["t1b"]["label_status"] == "gold_by_construction"
+    assert by_tid["t1b"]["negative_kind"] == "deterministic_gold"
+    tr = summary["triplets"]
+    assert tr["rows"] == 8 and tr["judged"] == 8
+    assert tr["pending_audit_negatives"]["n"] == 1 and tr["pending_audit_negatives"]["judged"] == 1
+    g = tr["gold_agreement"]
+    assert g["n_pending_audit_excluded"] == 1 and g["excluded_pending_audit_negatives"] == 1
+    # construction-gold agreement only over the 7 deterministic-gold triplets (no zip misalignment)
+    assert g["n_occurrences"] == 7 and g["n_judged"] == 7
+    assert g["overall"]["n_gold_error"] == 7
+    assert sum(r["n"] for r in tr["by_negative_op"]) == 8
+    assert sum(r["n_gold_error"] for r in g["by_negative_op"]) == 7
+    assert sum(r["n_gold_error"] for r in g["by_negative_complexity"]) == 7
+    assert sum(r["n_gold_error"] for r in g["by_negative_injected_error_count"]) == 7
+    assert sum(r["n_gold_error"] for r in g["by_target_lang"]) == 7
+    md = (out / "summary_tables.md").read_text(encoding="utf-8")
+    assert "Pending-audit LLM negatives" in md and "llm_generated_pending_audit" in md
+    # judged-pairs export still works on the mixed dataset/evaluation
+    judged, stats = build_judged_pairs(d, out)
+    assert stats["triplets"] == 8 and stats["total_occurrences"] == 24
+    assert judged and stats["direct_usages"] == 8
+    assert all(row["judge_key"] and row["judge_score"] for row in judged)

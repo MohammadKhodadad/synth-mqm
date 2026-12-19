@@ -58,6 +58,31 @@
     ],
     "seed": 13
   },
+  "llm_perturbation": {
+    "enabled": false,
+    "counts": {"1": 0, "2": 0},
+    "ops": [
+      "negation",
+      "antonym",
+      "hypernym",
+      "gender_pronoun",
+      "tense",
+      "aspect",
+      "case",
+      "preposition_article",
+      "pos_shift",
+      "interrogative",
+      "omit_conjunction",
+      "omit_subject",
+      "omit_ne",
+      "plausible_insert",
+      "mask_infill",
+      "unit_substitution",
+      "terminology_substitution",
+      "modality_change"
+    ],
+    "seed": 13
+  },
   "triplets": {
     "source_roles": ["human", "better"],
     "positive_tiers": ["human", "better"],

@@ -177,6 +177,8 @@ def _triplet_negative_complexity(t: dict[str, Any]) -> str:
 def _triplet_negative_error_count(t: dict[str, Any]) -> int:
     if isinstance(t.get("n_injected_errors"), int) and not isinstance(t.get("n_injected_errors"), bool):
         return int(t["n_injected_errors"])
+    if isinstance(t.get("negative_injected_error_count"), int) and not isinstance(t.get("negative_injected_error_count"), bool):
+        return int(t["negative_injected_error_count"])
     ops = t.get("negative_ops")
     if isinstance(ops, list) and ops:
         return len(ops)
@@ -881,6 +883,8 @@ def summarize_direct_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
 def _negative_gold_records(trip_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for r in trip_rows:
+        if r.get("label_status") != "gold_by_construction":
+            continue
         out.append({
             "record_id": r["triplet_id"],
             "judged": bool(r.get("negative_judged")) and r.get("negative_judge_score") is not None,
@@ -893,32 +897,40 @@ def _negative_gold_records(trip_rows: list[dict[str, Any]]) -> list[dict[str, An
 
 
 def triplet_gold_agreement(trip_rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Judge vs construction-gold agreement on perturbed negatives (overall + by op + by target lang)."""
-    negs = _negative_gold_records(trip_rows)
+    """Judge vs construction-gold agreement on deterministic perturbed negatives only.
+
+    LLM-negative triplets (label_status='llm_generated_pending_audit') are pending audit, never
+    gold_by_construction, and are excluded from all gold-agreement groupings (their count is reported).
+    """
+    gold_rows = [r for r in trip_rows if r.get("label_status") == "gold_by_construction"]
+    pending_rows = [r for r in trip_rows if r.get("label_status") == "llm_generated_pending_audit"]
+    negs = _negative_gold_records(gold_rows)
     overall = gold_agreement(negs)
     by_op = []
-    for op in sorted({str(r.get("negative_op")) for r in trip_rows if r.get("negative_op")}):
+    for op in sorted({str(r.get("negative_op")) for r in gold_rows if r.get("negative_op")}):
         by_op.append({"negative_op": op, **gold_agreement([
-            n for n, r in zip(negs, trip_rows, strict=True) if r.get("negative_op") == op
+            n for n, r in zip(negs, gold_rows, strict=True) if r.get("negative_op") == op
         ])})
     by_lang = []
-    for lg in sorted({str(r.get("target_lang")) for r in trip_rows if r.get("target_lang")}):
+    for lg in sorted({str(r.get("target_lang")) for r in gold_rows if r.get("target_lang")}):
         by_lang.append({"target_lang": lg, **gold_agreement([
-            n for n, r in zip(negs, trip_rows, strict=True) if r.get("target_lang") == lg
+            n for n, r in zip(negs, gold_rows, strict=True) if r.get("target_lang") == lg
         ])})
     by_cx = []
-    for cx in sorted({str(r.get("negative_complexity") or "single") for r in trip_rows}):
+    for cx in sorted({str(r.get("negative_complexity") or "single") for r in gold_rows}):
         by_cx.append({"negative_complexity": cx, **gold_agreement([
-            n for n, r in zip(negs, trip_rows, strict=True) if str(r.get("negative_complexity") or "single") == cx
+            n for n, r in zip(negs, gold_rows, strict=True) if str(r.get("negative_complexity") or "single") == cx
         ])})
     by_ec = []
-    for ec in sorted({int(r.get("negative_injected_error_count") or 1) for r in trip_rows}):
+    for ec in sorted({int(r.get("negative_injected_error_count") or 1) for r in gold_rows}):
         by_ec.append({"negative_injected_error_count": ec, **gold_agreement([
-            n for n, r in zip(negs, trip_rows, strict=True) if int(r.get("negative_injected_error_count") or 1) == ec
+            n for n, r in zip(negs, gold_rows, strict=True) if int(r.get("negative_injected_error_count") or 1) == ec
         ])})
     return {"overall": overall, "by_negative_op": by_op, "by_negative_complexity": by_cx,
             "by_negative_injected_error_count": by_ec, "by_target_lang": by_lang,
-            "n_occurrences": len(negs), "n_judged": sum(1 for n in negs if n["judged"])}
+            "n_occurrences": len(negs), "n_judged": sum(1 for n in negs if n["judged"]),
+            "n_pending_audit_excluded": len(pending_rows),
+            "excluded_pending_audit_negatives": len(pending_rows)}
 
 
 # -------------------------------------------------------------------------------------------------
@@ -1008,11 +1020,20 @@ def evaluate_triplet_dataset(
             outcome = "positive_win" if pos_pen < neg_pen else ("tie" if pos_pen == neg_pen else "positive_worse")
         else:
             outcome = None
-        gold = t.get("gold_negative") if isinstance(t.get("gold_negative"), dict) else {}
-        gscores = gold.get("scores") if isinstance(gold.get("scores"), dict) else {}
-        gerrs = gold.get("errors") if isinstance(gold.get("errors"), list) else []
-        gsevs = [str(e.get("severity")) for e in gerrs if isinstance(e, dict) and e.get("severity")]
-        gmax = max(gsevs, key=lambda s: SEVERITY_ORDER.get(s, 0)) if gsevs else None
+        if isinstance(t.get("llm_negative"), dict):
+            gscores: dict[str, Any] = {}
+            gerrs: list[Any] = []
+            gmax = None
+            label_status = "llm_generated_pending_audit"
+            negative_kind = "llm_pending_audit"
+        else:
+            gold = t.get("gold_negative") if isinstance(t.get("gold_negative"), dict) else {}
+            gscores = gold.get("scores") if isinstance(gold.get("scores"), dict) else {}
+            gerrs = gold.get("errors") if isinstance(gold.get("errors"), list) else []
+            gsevs = [str(e.get("severity")) for e in gerrs if isinstance(e, dict) and e.get("severity")]
+            gmax = max(gsevs, key=lambda s: SEVERITY_ORDER.get(s, 0)) if gsevs else None
+            label_status = "gold_by_construction"
+            negative_kind = "deterministic_gold"
         trip_rows.append({
             "triplet_id": tid, "anchor_id": t.get("anchor_id"), "topic": t.get("topic"),
             "source_lang": t.get("source_lang"), "target_lang": t.get("target_lang"),
@@ -1041,7 +1062,8 @@ def evaluate_triplet_dataset(
             "positive_provenance": pos["provenance"], "negative_provenance": neg["provenance"],
             "gold_scores": gscores or None, "gold_penalty_total": float(gscores["penalty_total"]) if "penalty_total" in gscores else None,
             "gold_error_count": int(gscores["error_count"]) if "error_count" in gscores else (len(gerrs) if gerrs else None),
-            "gold_max_severity": gmax, "gold_errors": gerrs, "label_status": "gold_by_construction",
+            "gold_max_severity": gmax, "gold_errors": gerrs, "label_status": label_status,
+            "negative_kind": negative_kind,
             "evaluation_sampling": _result_sampling_block(evaluation_sampling["triplets"], ecfg),
         })
 
@@ -1164,6 +1186,14 @@ def evaluate_triplet_dataset(
         direct_by_anchor.append({"anchor_id": aid, **summarize_direct_rows([r for r in direct_rows if r["anchor_id"] == aid])})
 
     gold_neg = triplet_gold_agreement(trip_rows)
+    pending_neg_rows = [r for r in trip_rows if r.get("label_status") == "llm_generated_pending_audit"]
+    pending_audit_negatives = {
+        "n": len(pending_neg_rows),
+        "judged": sum(1 for r in pending_neg_rows if r.get("negative_judged")),
+        "pending_audit": True,
+        "note": "LLM-negative triplets are labelled llm_generated_pending_audit, never gold_by_construction, and are "
+                "excluded from construction-gold judge agreement/groupings.",
+    }
     pos_judged = [r for r in trip_rows if r["positive_judged"]]
     pos_flagged = sum(1 for r in pos_judged if r["positive_flagged"])
     positive_clean = {
@@ -1220,6 +1250,7 @@ def evaluate_triplet_dataset(
             "human_positive_vs_all": _by_tier_pick(by_tier, "human"),
             "better_positive_vs_all": _by_tier_pick(by_tier, "better"),
             "gold_agreement": gold_neg,
+            "pending_audit_negatives": pending_audit_negatives,
             "positive_clean_fpr": positive_clean,
         },
         "human_vs_better": {
@@ -1235,7 +1266,7 @@ def evaluate_triplet_dataset(
             "The judge model (gpt-6-luna) is the same model family that generated the BETTER translations: self-preference and self-consistency bias are possible.",
             "Whole-document judging on very long articles (up to ~184k chars per prompt): localized errors in long texts can be under-detected; no segment alignment or sentence-level FSP loop.",
             "Human translations are current Wikipedia article revisions (plain-text extracts), not CX raw-MT pairs, and are assumed clean seeds ('clean_seed_assumed'); the MQM judge nevertheless finds real errors in them.",
-            "No human audit of judge errors or of BETTER rows; construction-gold negatives are deterministic per-error-count perturbations (single- and multi-error, n distinct ops with non-overlapping mapped spans), not independent human MQM labels.",
+            "No human audit of judge errors or of BETTER rows; construction-gold negatives are deterministic per-error-count perturbations (single- and multi-error, n distinct ops with non-overlapping mapped spans), not independent human MQM labels. LLM-perturbed negatives (if present) are pending-audit (label_status=llm_generated_pending_audit), never gold_by_construction, and are excluded from construction-gold agreement.",
             "Evaluation may use a seeded stratified subset (evaluation.sample_triplets / sample_direct_pairs) instead of all triplets/direct docs; metrics cover only sampled rows and are not a full-dataset census (total/selected/excluded counts and selected ids are recorded in evaluation_sampling).",
             "CJK length normalisation counts CJK characters individually via perturb.word_count; penalties are raw additive weighted counts, so length affects per-1k metrics more than raw penalty totals.",
             "5 accepted BETTER docs claimed 0 edits (identical text to the human translation): their direct human-vs-BETTER judge inputs collapse to one deduplicated call and are ties by construction.",
@@ -1760,7 +1791,7 @@ def triplet_summary_to_markdown(summary: dict[str, Any]) -> str:
         ["mean negative penalty", o["mean_negative_penalty_total"]], ["median negative penalty", o["median_negative_penalty_total"]],
         ["mean margin (negative − positive)", o["mean_margin"]], ["median margin", o["median_margin"]],
         ["mean positive errors", o["mean_positive_error_count"]], ["mean negative errors", o["mean_negative_error_count"]],
-        ["positive flagged % (clean FPR)", o["positive_flagged_pct"]], ["negative gold detection rate %", o["negative_detection_rate_pct"]],
+        ["positive flagged % (clean FPR)", o["positive_flagged_pct"]], ["negative flagged rate %", o["negative_detection_rate_pct"]],
     ]))
     lines.append("")
     lines.append("### By source role")
@@ -1840,6 +1871,12 @@ def triplet_summary_to_markdown(summary: dict[str, Any]) -> str:
     lines.append("## Judge vs construction gold on perturbed negatives")
     lines.append("")
     g = tr["gold_agreement"]
+    pend = tr.get("pending_audit_negatives") or {}
+    if pend.get("n") or g.get("n_pending_audit_excluded"):
+        lines.append(f"- Pending-audit LLM negatives (labelled `llm_generated_pending_audit`, never gold_by_construction, "
+                     f"excluded from construction-gold agreement): {pend.get('n', g.get('n_pending_audit_excluded', 0))} "
+                     f"triplets ({pend.get('judged', 0)} judged).")
+        lines.append("")
     lines.append(_gold_table([g["overall"]], [], []))
     lines.append("")
     lines.append("### By negative op")
