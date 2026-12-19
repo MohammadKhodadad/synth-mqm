@@ -108,6 +108,12 @@ from .pipeline import (
     sha256_file,
     utc_now_iso,
 )
+from .rtt_perturb import (
+    DEFAULT_RTT_CONFIG,
+    RTT_LABEL_STATUS,
+    build_rtt_rows,
+    validate_rtt_config,
+)
 from .scoring import make_error, score_errors
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -122,7 +128,7 @@ DEFAULT_NEGATIVE_OPS = [
     "unrelated_insert",
 ]
 EXCLUDED_NEGATIVE_OPS = {"untranslated_insert": "source-language-specific across arbitrary language pairs; not supported in the triplet pipeline"}
-KIND_ORDER = {"human": 0, "better": 1, "perturbed": 2, "llm_perturbed": 3, "mt_perturbed": 4}
+KIND_ORDER = {"human": 0, "better": 1, "perturbed": 2, "llm_perturbed": 3, "rtt_perturbed": 4}
 ALLOWED_EVAL_STRATA = (
     "source_role", "positive_tier", "negative_complexity", "source_lang", "target_lang", "negative_op", "anchor_id",
     "direction",
@@ -135,28 +141,30 @@ CANDIDATE_LABEL_STATUS = {
     "human": "clean_seed_assumed",
     "better": "agent_claimed_improvement",
     "perturbed": "gold_by_construction",
+    "llm_perturbed": "llm_generated_pending_audit",
+    "rtt_perturbed": "rtt_generated_pending_audit",
 }
-# Canonical HF subset / candidate groups in stable order. `negative_translation_model` is a
-# reserved, currently empty group for future translation-model-based negatives (e.g. mt_perturbed).
+# Canonical HF subset / candidate groups in stable order. `negative_rtt` is the local
+# round-trip-translation negative group (pending audit; no typed gold labels).
 CANDIDATE_GROUPS = (
     "positive",
     "better",
     "negative_rule_based",
     "negative_llm",
-    "negative_translation_model",
+    "negative_rtt",
 )
 CANDIDATE_GROUP_BY_KIND = {
     "human": "positive",
     "better": "better",
     "perturbed": "negative_rule_based",
     "llm_perturbed": "negative_llm",
-    "mt_perturbed": "negative_translation_model",
+    "rtt_perturbed": "negative_rtt",
 }
-NEGATIVE_GROUPS = ("negative_rule_based", "negative_llm", "negative_translation_model")
+NEGATIVE_GROUPS = ("negative_rule_based", "negative_llm", "negative_rtt")
 NEGATIVE_FAMILY_BY_GROUP = {
     "negative_rule_based": "rule_based",
     "negative_llm": "llm",
-    "negative_translation_model": "translation_model",
+    "negative_rtt": "rtt",
 }
 GROUP_DEFINITIONS: dict[str, dict[str, Any]] = {
     "positive": {
@@ -181,11 +189,12 @@ GROUP_DEFINITIONS: dict[str, dict[str, Any]] = {
         "description": "LLM single/multi perturbations with MetaDocEval-inspired QC and optional verifier "
                        "(candidate_kind='llm_perturbed'); pending audit, never gold_by_construction.",
     },
-    "negative_translation_model": {
-        "candidate_kinds": ["mt_perturbed"], "negative_family": "translation_model", "role": "negative",
-        "reserved": True,
-        "description": "Reserved group for future translation-model-based negatives (e.g. mt_perturbed, "
-                       "negative_family='translation_model'); 0 rows in this build.",
+    "negative_rtt": {
+        "candidate_kinds": ["rtt_perturbed"], "negative_family": "rtt", "role": "negative",
+        "label_status": "rtt_generated_pending_audit", "gold": False,
+        "description": "Local Argos round-trip-translation negatives (target sentence -> pivot -> target; "
+                       "candidate_kind='rtt_perturbed'): pending audit, no typed MQM error labels or scores, "
+                       "never gold_by_construction.",
     },
 }
 SUBSET_DIR = "subsets"
@@ -240,6 +249,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "verify": True,
         "base_tier": "better",
     },
+    "rtt_perturbation": copy.deepcopy(DEFAULT_RTT_CONFIG),
     "triplets": {
         "source_roles": ["human", "better"],
         "positive_tiers": ["human", "better"],
@@ -248,6 +258,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Number of multi-error negatives selected from the n>=2 pool per (pair, source_role, positive_tier) combo
         # (0 = all single negatives; backward compatible).
         "multi_negatives_per_positive": 0,
+        # Number of round-trip-translation negatives selected from the RTT pool per combo (0 = none).
+        "rtt_negatives_per_positive": 0,
         "negative_ops": list(DEFAULT_NEGATIVE_OPS),
     },
     "evaluation": {
@@ -406,6 +418,15 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
             f"triplets.multi_negatives_per_positive={mnegpp} cannot exceed negatives_per_positive={negpp}"
         )
     tcfg["multi_negatives_per_positive"] = int(mnegpp)
+    rttnegpp = tcfg.get("rtt_negatives_per_positive", 0)
+    if not _is_int(rttnegpp) or int(rttnegpp) < 0:
+        raise ValueError("triplets.rtt_negatives_per_positive must be an integer >= 0")
+    if int(mnegpp) + int(rttnegpp) > int(negpp):
+        raise ValueError(
+            f"triplets.multi_negatives_per_positive ({mnegpp}) + rtt_negatives_per_positive ({rttnegpp}) "
+            f"cannot exceed negatives_per_positive={negpp}"
+        )
+    tcfg["rtt_negatives_per_positive"] = int(rttnegpp)
 
     # -- deterministic negatives config (legacy count/min/max OR per-error counts) -------------
     mcfg = cfg["multi_perturbation"]
@@ -592,6 +613,10 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
         "verify": lverify,
         "base_tier": lbase_tier,
     }
+
+    # -- round-trip-translation (RTT) config (optional; disabled/zero by default) --------------
+    rtt_raw = raw.get("rtt_perturbation", DEFAULT_RTT_CONFIG)
+    cfg["rtt_perturbation"] = validate_rtt_config(rtt_raw, config_seed=int(cfg["seed"]))
 
     # -- evaluation subset sampling -----------------------------------------------------------
     ecfg = cfg["evaluation"]
@@ -2759,6 +2784,7 @@ def build_triplets(
     trip_cfg = cfg["triplets"]
     negpp = int(trip_cfg["negatives_per_positive"])
     multi_negpp = int(trip_cfg.get("multi_negatives_per_positive", 0))
+    rtt_negpp = int(trip_cfg.get("rtt_negatives_per_positive", 0))
     anchor_by_id = {a["anchor_id"]: a for a in anchors}
     doc_index = {(a["anchor_id"], lg): a["docs"][lg] for a in anchors for lg in langs}
     neg_by_key: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
@@ -2798,45 +2824,86 @@ def build_triplets(
                 combo_key = {"anchor_id": aid, "source_lang": s, "target_lang": t, "source_role": role, "positive_tier": tier}
                 pool = sorted(neg_by_key.get((aid, t, tier), []), key=lambda r: r["record_id"])
                 multi_pool = [r for r in pool if r.get("complexity") == "multi"]
+                rtt_pool = [r for r in pool if r.get("complexity") == "rtt"]
                 single_pool = [r for r in pool if r.get("complexity", "single") == "single"]
                 quota_multi = min(multi_negpp, negpp)
-                quota_single = negpp - quota_multi
+                quota_rtt = min(rtt_negpp, max(0, negpp - quota_multi))
+                quota_single = negpp - quota_multi - quota_rtt
                 rng = random.Random(f"{seed}:triplet:{aid}:{s}:{t}:{role}:{tier}")
-                # deterministic seeded shuffles of each pool (empty shuffles consume no RNG, so the
-                # all-single path is byte-identical to the historical single-pool shuffle)
+                # deterministic seeded shuffles of each pool (empty/no-quota shuffles consume no RNG,
+                # so the rtt=0 multi+single path is byte-identical to the historical behavior)
                 multi_shuffled = list(multi_pool)
                 rng.shuffle(multi_shuffled)
                 single_shuffled = list(single_pool)
                 rng.shuffle(single_shuffled)
-                multi_base = multi_shuffled[:quota_multi]
-                single_base = single_shuffled[:quota_single]
-                deficit_multi = quota_multi - len(multi_base)
-                deficit_single = quota_single - len(single_base)
-                extra_single = single_shuffled[quota_single:quota_single + deficit_multi]
-                extra_multi = multi_shuffled[quota_multi:quota_multi + deficit_single]
-                multi_chosen = [*multi_base, *extra_multi]
-                single_chosen = [*single_base, *extra_single]
-                chosen = [*multi_chosen, *single_chosen]
-                fallback_single_for_multi = len(extra_single)
-                fallback_multi_for_single = len(extra_multi)
+                rtt_shuffled = list(rtt_pool)
+                if rtt_negpp > 0:
+                    rng.shuffle(rtt_shuffled)
+                else:
+                    rtt_shuffled = []
+                quotas = {"multi": quota_multi, "single": quota_single, "rtt": quota_rtt}
+                shuffled_by = {"multi": multi_shuffled, "single": single_shuffled, "rtt": rtt_shuffled}
+                selected_by: dict[str, list[dict[str, Any]]] = {
+                    "multi": list(multi_shuffled[:quota_multi]),
+                    "single": list(single_shuffled[:quota_single]),
+                    "rtt": list(rtt_shuffled[:quota_rtt]),
+                }
+                consumed = {k: len(selected_by[k]) for k in ("multi", "single", "rtt")}
+                fallback_counts = {
+                    f"fallback_{donor}_for_{target}": 0
+                    for target in ("multi", "single", "rtt")
+                    for donor in ("single", "multi", "rtt") if donor != target
+                }
+                donor_priority = {
+                    "multi": ["single", "rtt"],
+                    "single": ["multi", "rtt"],
+                    "rtt": ["single", "multi"],
+                }
+                # Generalized quota fill: fill each pool's deficit deterministically from the
+                # other pools' remaining shuffled rows (single/multi fill each other first, then rtt).
+                for target_pool in ("multi", "single", "rtt"):
+                    deficit = quotas[target_pool] - len(selected_by[target_pool])
+                    if deficit <= 0:
+                        continue
+                    for donor in donor_priority[target_pool]:
+                        if deficit <= 0:
+                            break
+                        avail = len(shuffled_by[donor]) - consumed[donor]
+                        if avail <= 0:
+                            continue
+                        take = min(deficit, avail)
+                        selected_by[donor].extend(
+                            shuffled_by[donor][consumed[donor]:consumed[donor] + take]
+                        )
+                        consumed[donor] += take
+                        deficit -= take
+                        fallback_counts[f"fallback_{donor}_for_{target_pool}"] += take
+                chosen = [*selected_by["multi"], *selected_by["single"], *selected_by["rtt"]]
+                quota_meta = {"multi": quota_multi, "single": quota_single, "rtt": quota_rtt}
+                available_meta = {
+                    "multi": len(multi_pool), "single": len(single_pool), "rtt": len(rtt_pool),
+                }
+                selected_meta = {k: len(selected_by[k]) for k in ("multi", "single", "rtt")}
                 if len(chosen) < negpp:
                     skipped_combos.append({**combo_key, "reason": "insufficient_negative_pool", "available": len(pool), "required": negpp})
                     combos_meta.append({
                         **combo_key, "source_record_id": src_row["record_id"], "positive_record_id": pos_row["record_id"],
                         "negative_record_ids": [], "negative_complexities": [], "negative_error_counts": [],
                         "n_triplets": 0, "skipped": True,
-                        "quota": {"multi": quota_multi, "single": quota_single},
-                        "available": {"multi": len(multi_pool), "single": len(single_pool)},
-                        "selected": {"multi": 0, "single": 0},
-                        "fallback_single_for_multi": 0, "fallback_multi_for_single": 0,
+                        "quota": quota_meta,
+                        "available": available_meta,
+                        "selected": {"multi": 0, "single": 0, "rtt": 0},
+                        **fallback_counts,
                     })
                     continue
                 for neg in chosen:
                     sdoc = doc_index[(aid, s)]
                     tdoc = doc_index[(aid, t)]
-                    neg_scores = neg["annotations"]["scores"]
+                    neg_scores = neg["annotations"].get("scores")
                     neg_suffix = neg["record_id"].rsplit(":", 1)[-1]
-                    neg_is_llm = neg.get("candidate_kind") == "llm_perturbed"
+                    neg_kind = neg.get("candidate_kind")
+                    neg_is_llm = neg_kind == "llm_perturbed"
+                    neg_is_rtt = neg_kind == "rtt_perturbed"
                     triplet_row = {
                         "triplet_id": triplet_id_for(aid, s, t, role, tier, neg_suffix),
                         "anchor_id": aid, "topic": a["topic"],
@@ -2848,8 +2915,10 @@ def build_triplets(
                         "negative_op": neg["perturbation"],
                         "negative_ops": list(neg.get("perturbation_ops") or [neg["perturbation"]]),
                         "negative_complexity": neg.get("complexity", "single"),
-                        "negative_group": neg.get("group") or candidate_group_for_kind(neg.get("candidate_kind")),
-                        "negative_injected_error_count": int(neg.get("n_injected_errors", 1)),
+                        "negative_group": neg.get("group") or candidate_group_for_kind(neg_kind),
+                        "negative_injected_error_count": (
+                            None if neg_is_rtt else int(neg.get("n_injected_errors", 1))
+                        ),
                         "source_text": src_row["candidate_text"],
                         "positive_text": pos_row["candidate_text"],
                         "negative_text": neg["candidate_text"],
@@ -2870,6 +2939,13 @@ def build_triplets(
                             "note": "LLM-generated negative (requested LLM_OPS labels mechanically validated, pending "
                                     "independent audit); NOT gold_by_construction. No gold_negative field.",
                         }
+                    elif neg_is_rtt:
+                        triplet_row["rtt_negative"] = {
+                            "label_status": RTT_LABEL_STATUS,
+                            "errors": neg["annotations"]["errors"],
+                            "scores": neg_scores,
+                            "pivot": (neg["annotations"].get("rtt") or {}).get("pivot"),
+                        }
                     else:
                         triplet_row["gold_negative"] = {
                             "penalty_total": neg_scores["penalty_total"],
@@ -2883,13 +2959,12 @@ def build_triplets(
                     **combo_key, "source_record_id": src_row["record_id"], "positive_record_id": pos_row["record_id"],
                     "negative_record_ids": [r["record_id"] for r in chosen],
                     "negative_complexities": [r.get("complexity", "single") for r in chosen],
-                    "negative_error_counts": [int(r.get("n_injected_errors", 1)) for r in chosen],
+                    "negative_error_counts": [r.get("n_injected_errors") for r in chosen],
                     "n_triplets": len(chosen),
-                    "quota": {"multi": quota_multi, "single": quota_single},
-                    "available": {"multi": len(multi_pool), "single": len(single_pool)},
-                    "selected": {"multi": len(multi_chosen), "single": len(single_chosen)},
-                    "fallback_single_for_multi": fallback_single_for_multi,
-                    "fallback_multi_for_single": fallback_multi_for_single,
+                    "quota": quota_meta,
+                    "available": available_meta,
+                    "selected": selected_meta,
+                    **fallback_counts,
                 })
         pairs_meta.append({**sp, "source_roles": src_roles, "positive_tiers": pos_tiers, "combos": combos_meta, "n_triplets": pair_n})
     return triplets, pairs_meta, skipped_combos
@@ -2913,6 +2988,10 @@ def build_sampling_manifest(
         for c in p["combos"]:
             fallbacks["single_filling_multi_quota"] += int(c.get("fallback_single_for_multi", 0))
             fallbacks["multi_filling_single_quota"] += int(c.get("fallback_multi_for_single", 0))
+            fallbacks["rtt_filling_multi_quota"] += int(c.get("fallback_rtt_for_multi", 0))
+            fallbacks["rtt_filling_single_quota"] += int(c.get("fallback_rtt_for_single", 0))
+            fallbacks["single_filling_rtt_quota"] += int(c.get("fallback_single_for_rtt", 0))
+            fallbacks["multi_filling_rtt_quota"] += int(c.get("fallback_multi_for_rtt", 0))
     return {
         "seed": seed,
         "rule": "For each anchor, ordered pairs (s,t), s!=t, are sampled greedily: prefer source/target not yet used in "
@@ -2920,15 +2999,17 @@ def build_sampling_manifest(
                 "(random.Random(f'{seed}:triplet_pair_sampling')). Per pair: source roles = ['anchor'] if s=='en' else "
                 "configured source_roles filtered by availability; positive tiers = ['human'] if t=='en' else configured "
                 "positive_tiers filtered by availability. Per (pair, source_role, positive_tier) combo, negatives of the "
-                "target base tier (= positive tier) are split into single- and multi-error pools sorted by record_id and "
-                "shuffled with random.Random(f'{seed}:triplet:{anchor}:{s}:{t}:{role}:{tier}'): up to "
-                "multi_negatives_per_positive multi negatives are chosen first, the remaining quota from single negatives; "
-                "if one pool is short the other fills the gap (recorded as quota_fallbacks), and a combo is skipped only if "
-                "the combined pool has fewer than negatives_per_positive rows.",
+                "target base tier (= positive tier) are split into single-, multi-error and RTT pools sorted by record_id "
+                "and shuffled with random.Random(f'{seed}:triplet:{anchor}:{s}:{t}:{role}:{tier}'): up to "
+                "multi_negatives_per_positive multi negatives, rtt_negatives_per_positive RTT negatives and the remainder "
+                "single negatives are chosen first; if a pool is short the remaining pools fill the gap deterministically "
+                "(recorded per combo and in quota_fallbacks); a combo is skipped only if the combined pools have fewer "
+                "than negatives_per_positive rows.",
         "total_possible_pairs": total_possible,
         "pairs_per_anchor": int(tcfg["pairs_per_anchor"]),
         "negatives_per_positive": int(tcfg["negatives_per_positive"]),
         "multi_negatives_per_positive": int(tcfg.get("multi_negatives_per_positive", 0)),
+        "rtt_negatives_per_positive": int(tcfg.get("rtt_negatives_per_positive", 0)),
         "source_roles_config": list(tcfg["source_roles"]),
         "positive_tiers_config": list(tcfg["positive_tiers"]),
         "negative_ops_config": list(tcfg["negative_ops"]),
@@ -2940,6 +3021,10 @@ def build_sampling_manifest(
         "quota_fallbacks": {
             "single_filling_multi_quota": fallbacks.get("single_filling_multi_quota", 0),
             "multi_filling_single_quota": fallbacks.get("multi_filling_single_quota", 0),
+            "rtt_filling_multi_quota": fallbacks.get("rtt_filling_multi_quota", 0),
+            "rtt_filling_single_quota": fallbacks.get("rtt_filling_single_quota", 0),
+            "single_filling_rtt_quota": fallbacks.get("single_filling_rtt_quota", 0),
+            "multi_filling_rtt_quota": fallbacks.get("multi_filling_rtt_quota", 0),
         },
         "skipped_combos": skipped_combos,
         "counts": {
@@ -2949,12 +3034,18 @@ def build_sampling_manifest(
             "by_negative_op": dict(Counter(t["negative_op"] for t in triplets)),
             "by_negative_complexity": dict(Counter(t.get("negative_complexity", "single") for t in triplets)),
             "by_negative_kind": dict(Counter(
-                "llm_pending_audit" if isinstance(t.get("llm_negative"), dict) else "deterministic_gold"
+                "llm_pending_audit" if isinstance(t.get("llm_negative"), dict)
+                else ("rtt_pending_audit" if isinstance(t.get("rtt_negative"), dict) else "deterministic_gold")
                 for t in triplets
             )),
             "llm_negative_triplets": sum(1 for t in triplets if isinstance(t.get("llm_negative"), dict)),
+            "rtt_negative_triplets": sum(1 for t in triplets if isinstance(t.get("rtt_negative"), dict)),
             "by_negative_error_count": {
-                str(k): v for k, v in sorted(Counter(len(t.get("negative_ops") or [t.get("negative_op")]) for t in triplets).items())
+                str(k): v for k, v in sorted(Counter(
+                    t.get("negative_injected_error_count") for t in triplets
+                    if isinstance(t.get("negative_injected_error_count"), int)
+                    and not isinstance(t.get("negative_injected_error_count"), bool)
+                ).items())
             },
             "by_source_lang": dict(Counter(t["source_lang"] for t in triplets)),
             "by_target_lang": dict(Counter(t["target_lang"] for t in triplets)),
@@ -3114,6 +3205,7 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
               f"min single pool per base={pool_min}; ops={len(cfg['triplets']['negative_ops'])})", flush=True)
 
     # -- 3b. LLM perturbations (optional counts mode; single + multi) ---------------------------
+    det_neg_rows = list(neg_rows)
     llm_neg_rows, llm_info = build_llm_perturb_rows(
         None if no_llm else backend, anchors, base_rows, langs, cfg, seed,
         deterministic_neg_rows=neg_rows, calls=calls, failures=failures,
@@ -3138,6 +3230,32 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
               f"ops={len(cfg['llm_perturbation']['ops'])}; {llm_summary}; "
               f"orphaned accepted calls={llm_info.get('orphaned_accepted_calls')})", flush=True)
 
+    # -- 3c. Round-trip-translation negatives (local Argos; NOT disabled by --no-llm) ---------
+    rtt_neg_rows, rtt_info = build_rtt_rows(
+        anchors, base_rows, langs, cfg, seed,
+        deterministic_neg_rows=det_neg_rows, llm_neg_rows=llm_neg_rows,
+        cache_dir=data_dir / "cache" / "rtt",
+        argos_packages_dir=data_dir / "cache" / "argos" / "packages",
+    )
+    negatives_info["rtt_perturbation"] = rtt_info
+    if rtt_neg_rows:
+        neg_rows = [*neg_rows, *rtt_neg_rows]
+    if not cfg["rtt_perturbation"]["enabled"]:
+        print("[negatives] rtt_perturbation disabled (enabled=false): 0 RTT rows", flush=True)
+    elif int(cfg["rtt_perturbation"]["count"]) == 0:
+        print("[negatives] rtt_perturbation count=0: 0 RTT rows", flush=True)
+    else:
+        rtt_cache = rtt_info.get("cache") or {}
+        print(
+            f"[negatives] {len(rtt_neg_rows)} RTT perturbed rows (pending audit) = "
+            f"{rtt_info.get('total_generated')}/{rtt_info.get('total_requested')} requested "
+            f"(shortfall {rtt_info.get('total_shortfall')}, base_tier={rtt_info.get('base_tier')}, "
+            f"pivots={rtt_info.get('pivots')}, attempts={rtt_info.get('attempts_total')}, "
+            f"cache hits/misses={rtt_cache.get('hits')}/{rtt_cache.get('misses')}, "
+            f"models={len(rtt_info.get('model_versions') or {})})",
+            flush=True,
+        )
+
     # -- 4. sample pairs + triplets ------------------------------------------------------------
     sampled_pairs = sample_pairs(anchors, langs, int(cfg["triplets"]["pairs_per_anchor"]), seed)
     triplets, pairs_meta, skipped_combos = build_triplets(
@@ -3152,14 +3270,15 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
     anchor_order = {a["anchor_id"]: i for i, a in enumerate(anchors)}
     op_order = {op: i for i, op in enumerate(cfg["triplets"]["negative_ops"])}
     tier_order = {"human": 0, "better": 1}
-    complexity_order = {"single": 0, "multi": 1}
+    complexity_order = {"single": 0, "multi": 1, "rtt": 2}
 
     def cand_sort_key(r: dict[str, Any]) -> tuple[Any, ...]:
         return (
             anchor_order.get(r.get("anchor_id"), 9999),
             lang_order.get(r.get("lang"), 99),
             KIND_ORDER.get(r.get("candidate_kind"), 99),
-            tier_order.get(r.get("base_tier"), 9) if r.get("candidate_kind") == "perturbed" else 0,
+            tier_order.get(r.get("base_tier"), 9)
+            if r.get("candidate_kind") in ("perturbed", "llm_perturbed", "rtt_perturbed") else 0,
             complexity_order.get(r.get("complexity"), 0),
             op_order.get(r.get("perturbation"), 99),
             str(r.get("record_id") or ""),
@@ -3423,19 +3542,31 @@ def _write_triplet_outputs(
     by_anchor = dict(Counter(r.get("anchor_id") for r in rows))
     pert_rows_all = [r for r in rows if r.get("candidate_kind") == "perturbed"]
     llm_rows_all = [r for r in rows if r.get("candidate_kind") == "llm_perturbed"]
-    neg_rows_all = [*pert_rows_all, *llm_rows_all]
+    rtt_rows_all = [r for r in rows if r.get("candidate_kind") == "rtt_perturbed"]
+    neg_rows_all = [*pert_rows_all, *llm_rows_all, *rtt_rows_all]
     by_base_tier = dict(Counter(r.get("base_tier") for r in pert_rows_all))
     by_base_tier_llm = dict(Counter(r.get("base_tier") for r in llm_rows_all))
+    by_base_tier_rtt = dict(Counter(r.get("base_tier") for r in rtt_rows_all))
     by_base_tier_neg = dict(Counter(r.get("base_tier") for r in neg_rows_all))
     by_perturbation = dict(Counter(r.get("perturbation") for r in neg_rows_all))
     by_complexity = dict(Counter(r.get("complexity", "single") for r in neg_rows_all))
-    by_error_count = {str(k): v for k, v in sorted(Counter(int(r.get("n_injected_errors", 1)) for r in neg_rows_all).items())}
+    by_error_count = {
+        str(k): v for k, v in sorted(Counter(
+            int(r["n_injected_errors"]) for r in neg_rows_all
+            if isinstance(r.get("n_injected_errors"), int) and not isinstance(r.get("n_injected_errors"), bool)
+        ).items())
+    }
     trip_complexity = dict(Counter(t.get("negative_complexity", "single") for t in triplets))
     trip_neg_error_count = {
-        str(k): v for k, v in sorted(Counter(len(t.get("negative_ops") or [t.get("negative_op")]) for t in triplets).items())
+        str(k): v for k, v in sorted(Counter(
+            int(t["negative_injected_error_count"]) for t in triplets
+            if isinstance(t.get("negative_injected_error_count"), int)
+            and not isinstance(t.get("negative_injected_error_count"), bool)
+        ).items())
     }
     trip_neg_kind = dict(Counter(
-        "llm_pending_audit" if isinstance(t.get("llm_negative"), dict) else "deterministic_gold"
+        "llm_pending_audit" if isinstance(t.get("llm_negative"), dict)
+        else ("rtt_pending_audit" if isinstance(t.get("rtt_negative"), dict) else "deterministic_gold")
         for t in triplets
     ))
     trip_neg_group = dict(Counter(t.get("negative_group") for t in triplets))
@@ -3448,14 +3579,16 @@ def _write_triplet_outputs(
         "per_doc_count_stats": {g: _count_stats(per_doc_counts[g]) for g in CANDIDATE_GROUPS},
         "subset_files": dict(subset_files_written),
         "document_groups_file": DOCUMENT_GROUPS_FILE,
-        "reserved_empty_groups": [g for g in CANDIDATE_GROUPS if int(group_counts.get(g, 0)) == 0],
+        "empty_groups": [g for g in CANDIDATE_GROUPS if int(group_counts.get(g, 0)) == 0],
         "note": "Each non-empty group is a Hugging Face subset file (subsets/<group>.jsonl) and an exact "
                 "deterministic-order partition of candidates.jsonl. subsets/document_groups.jsonl has one row per "
                 "document with group_counts and group_record_ids. better excludes English (0 rows per English doc); "
-                "English documents can have negative_llm items from LLM perturbations of their human/anchor base row; "
-                "negative_translation_model is reserved for future translation-model negatives and is empty here.",
+                "English documents can have negative_llm and negative_rtt items from perturbations of their "
+                "human/anchor base rows. negative_rtt is the local Argos round-trip-translation negative group "
+                "(pending audit; no typed gold labels).",
     }
     llm_triplet_count = sum(1 for t in triplets if isinstance(t.get("llm_negative"), dict))
+    rtt_triplet_count = sum(1 for t in triplets if isinstance(t.get("rtt_negative"), dict))
     llm_perturb_calls = [c for c in calls if c.get("kind") == "llm_perturb"]
     llm_perturb_verify_calls = [c for c in calls if c.get("kind") == "llm_perturb_verify"]
     llm_block_info = negatives_info.get("llm_perturbation") or {}
@@ -3514,9 +3647,11 @@ def _write_triplet_outputs(
         "pairs_per_anchor": int(cfg["triplets"]["pairs_per_anchor"]),
         "negatives_per_positive": int(cfg["triplets"]["negatives_per_positive"]),
         "multi_negatives_per_positive": int(cfg["triplets"].get("multi_negatives_per_positive", 0)),
+        "rtt_negatives_per_positive": int(cfg["triplets"].get("rtt_negatives_per_positive", 0)),
         "negative_ops": list(cfg["triplets"]["negative_ops"]),
         "multi_perturbation": copy.deepcopy(cfg["multi_perturbation"]),
         "llm_perturbation": copy.deepcopy(cfg["llm_perturbation"]),
+        "rtt_perturbation": copy.deepcopy(cfg["rtt_perturbation"]),
         "evaluation": copy.deepcopy(cfg["evaluation"]),
         "languages": langs, "anchor_lang": ANCHOR_LANG, "source_lang": ANCHOR_LANG,
         "anchor_role": "anchor", "no_better_for_en": True,
@@ -3588,6 +3723,13 @@ def _write_triplet_outputs(
                                            "spans/edits and computed scores, but whether the model truly introduced the "
                                            "requested errors is still pending independent audit — NOT gold_by_construction "
                                            "and never to be reported as gold",
+            "rtt_generated_pending_audit": "Local Argos round-trip-translation negatives (target sentence -> pivot -> "
+                                           "target; eligible base rows per rtt_perturbation.base_tier, including English "
+                                           "human/anchor rows; negatives only): exact deterministic segment replay from "
+                                           "base_text with recorded pivot text, model versions and Levenshtein/word-length "
+                                           "filters, but NO typed MQM error labels or scores (errors=[], scores=null); "
+                                           "pending independent audit — NOT gold_by_construction and never to be reported "
+                                           "as gold",
         },
         "license": "CC BY-SA 4.0 (Wikipedia article revisions across 8 language wikis; attribution via per-record URLs and revision ids)",
         "counts": {
@@ -3600,9 +3742,11 @@ def _write_triplet_outputs(
             "by_triplet_negative_group": trip_neg_group,
             "perturbed_total": len(pert_rows_all),
             "llm_perturbed_total": len(llm_rows_all),
+            "rtt_perturbed_total": len(rtt_rows_all),
             "negatives_total": len(neg_rows_all),
             "by_base_tier_perturbed": by_base_tier,
             "by_base_tier_llm_perturbed": by_base_tier_llm,
+            "by_base_tier_rtt_perturbed": by_base_tier_rtt,
             "by_base_tier_negatives": by_base_tier_neg,
             "by_perturbation": by_perturbation,
             "by_complexity": by_complexity, "by_error_count": by_error_count,
@@ -3613,6 +3757,7 @@ def _write_triplet_outputs(
             "by_triplet_negative_error_count": trip_neg_error_count,
             "by_triplet_negative_kind": trip_neg_kind,
             "llm_negative_triplets": llm_triplet_count,
+            "rtt_negative_triplets": rtt_triplet_count,
             "better_accepted_by_lang": better_accepted_by_lang,
         },
     }
@@ -3644,6 +3789,11 @@ def _write_triplet_outputs(
            "mechanically verified replayable edits/spans with requested LLM error labels, pending audit, not gold; "
            "base rows selected by llm_perturbation.base_tier, including English human/anchor rows)."
            if llm_rows_all else "")
+        + (" Negative candidates also include local Argos round-trip-translation rows "
+           "(candidate_kind=rtt_perturbed, label_status=rtt_generated_pending_audit: exact replayable target->pivot->target "
+           "segment replacements with no typed MQM error labels/scores, pending audit, not gold; base rows selected by "
+           "rtt_perturbation.base_tier, including English human/anchor rows)."
+           if rtt_rows_all else "")
         + "\n\n"
         "Any redistribution of the text (including `reader.html` excerpts) must preserve attribution and the CC BY-SA 4.0 license.\n",
         encoding="utf-8",
@@ -3688,8 +3838,8 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
             + ". Each non-empty group is a HF subset and exact partition of `candidates.jsonl`; "
             "`subsets/document_groups.jsonl` gives per-document metadata, `group_counts`, and `group_record_ids`. "
             "English documents have 0 `better` items (`better` is non-English only); English documents can have "
-            "`negative_llm` items from LLM perturbations of their human/anchor base row; `negative_translation_model` "
-            "is reserved and empty in this build."
+            "`negative_llm` items (LLM perturbations of their human/anchor base row) and `negative_rtt` items "
+            "(local Argos round-trip-translation negatives, pending audit, no typed gold labels)."
         )
         lines.append("")
         lines.append(_md_table(
@@ -3703,6 +3853,8 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
         lines.append("")
     _llm_neg_info = negs.get("llm_perturbation") or {}
     _llm_neg_total = int(_llm_neg_info.get("total_generated", 0) or 0)
+    _rtt_neg_info = negs.get("rtt_perturbation") or {}
+    _rtt_neg_total = int(_rtt_neg_info.get("total_generated", 0) or 0)
     _llm_pending_sentence = (
         f" LLM-perturbed negatives ({_llm_neg_total} rows, label_status `llm_generated_pending_audit`) are **NOT gold**: "
         "their requested LLM error types/spans are mechanically verified and replayable, but error type fidelity is "
@@ -3712,6 +3864,16 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
         " LLM-perturbed negatives are disabled/zero in this build; if enabled they are labelled "
         "`llm_generated_pending_audit` (pending audit, NOT gold) and triplets referencing them carry `llm_negative` "
         "instead of `gold_negative`."
+    )
+    _rtt_pending_sentence = (
+        f" Round-trip-translation negatives ({_rtt_neg_total} rows, candidate_kind `rtt_perturbed`, label_status "
+        "`rtt_generated_pending_audit`) are **NOT gold**: they have exact replayable target->pivot->target segment "
+        "replacements and deterministic ratio/word-length filters, but NO typed MQM error labels or scores "
+        "(`errors=[]`, `scores=null`); triplets referencing them carry `rtt_negative` and have **no `gold_negative`** "
+        "and **no `llm_negative`**."
+        if _rtt_neg_total else
+        " Round-trip-translation negatives are disabled/zero in this build; if enabled they are labelled "
+        "`rtt_generated_pending_audit` (pending audit, NOT gold) with no typed error labels/scores."
     )
     if negs.get("mode") == "counts":
         _mneg_top = negs.get("multi_perturbation") or {}
@@ -3728,7 +3890,7 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
             "Positive candidates (`human`/`better`, including the English anchor) carry `annotations.errors: []` and "
             "`annotations.scores: null`: they are assumed-clean/claimed reference texts, **not** gold MQM annotations "
             "(blind evaluation found residual background errors in every language). There is no `gold_positive` field."
-            + _llm_pending_sentence
+            + _llm_pending_sentence + _rtt_pending_sentence
         )
     else:
         lines.append(
@@ -3738,7 +3900,7 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
             "English anchor) carry `annotations.errors: []` and `annotations.scores: null`: they are assumed-clean/claimed reference "
             "texts, **not** gold MQM annotations (blind evaluation found residual background errors in every language). There is no "
             "`gold_positive` field."
-            + _llm_pending_sentence
+            + _llm_pending_sentence + _rtt_pending_sentence
         )
     lines.append(f"- License: {manifest['license']} — see `LICENSE-DATA.md` and per-record URLs/revision ids.")
     lines.append("")
@@ -3952,6 +4114,50 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
                  "attempts, skip reasons, combo distributions, generation/verification call summaries, orphans) are in "
                  "`manifest.json` → `negatives.llm_perturbation`.")
     lines.append("")
+    lines.append("## Round-trip-translation (RTT) negatives (pending audit, NOT gold)")
+    lines.append("")
+    _rtt_cfg_rep = _rtt_neg_info.get("config") or (manifest.get("config") or {}).get("rtt_perturbation") or {}
+    _rtt_per_doc = _rtt_neg_info.get("per_doc") or {}
+    lines.append("Round-trip-translation negatives are generated with the local Argos Translate provider (no API cost; "
+                 "NOT disabled by `--no-llm`): for each target document, eligible base rows follow `rtt_perturbation.base_tier` "
+                 "(`better` = better row when available else human, so English uses its human/anchor row; `human` = human rows "
+                 "only; `both` = human and better rows with the per-document budget allocated round-robin). Up to `count` rows "
+                 "per document are generated: a deterministic unique prose-like sentence (10-40 words) is translated "
+                 "target->pivot->target through a deterministic pivot that differs from the target language, filtered for "
+                 "single-line non-empty output, non-noop back-translation, configured Levenshtein/word-length bounds, script "
+                 "sanity and per-base candidate-text uniqueness. Every row has `candidate_kind=\"rtt_perturbed\"`, "
+                 "`group=\"negative_rtt\"`, `negative_family=\"rtt\"`, `complexity=\"rtt\"`, `perturbation=\"rtt_<pivot>\"`, "
+                 "`n_injected_errors=null`, `annotations.label_status=\"rtt_generated_pending_audit\"`, `annotations.errors=[]`, "
+                 "`annotations.scores=null`, and `annotations.rtt` with source sentence, pivot text, back-translated sentence, "
+                 "segment offsets, pivot/provider/models, ratios and attempt/cache info. Labels are pending audit, never gold. "
+                 "Triplets referencing RTT rows carry `rtt_negative` (pending label, no typed errors/scores) and no `gold_negative` "
+                 "or `llm_negative`.")
+    lines.append("")
+    lines.append(f"- Enabled: `{_rtt_cfg_rep.get('enabled')}` · provider: `{_rtt_cfg_rep.get('provider')}` · "
+                 f"base_tier: `{_rtt_cfg_rep.get('base_tier')}` · count/doc: `{_rtt_cfg_rep.get('count')}` · "
+                 f"pivots: `{json.dumps(_rtt_cfg_rep.get('pivots') or [], ensure_ascii=False)}` · "
+                 f"generated: `{_rtt_neg_info.get('total_generated', 0)}` / requested `{_rtt_neg_info.get('total_requested', 0)}` "
+                 f"(shortfall `{_rtt_neg_info.get('total_shortfall', 0)}`) · docs covered: `{_rtt_neg_info.get('docs_covered', 0)}`/"
+                 f"`{_rtt_neg_info.get('docs_total', 0)}` · attempts: `{_rtt_neg_info.get('attempts_total', 0)}` · "
+                 f"cache hits/misses: `{( _rtt_neg_info.get('cache') or {}).get('hits', 0)}`/"
+                 f"`{( _rtt_neg_info.get('cache') or {}).get('misses', 0)}` · skips: `{json.dumps(_rtt_neg_info.get('skip_counts') or {})}`")
+    lines.append(f"- Model versions ({len(_rtt_neg_info.get('model_versions') or {})} direction(s)): "
+                 f"`{json.dumps(_rtt_neg_info.get('model_versions') or {}, ensure_ascii=False)}` · by pivot: "
+                 f"`{json.dumps(_rtt_neg_info.get('by_pivot') or {})}` · by base tier: `{json.dumps(_rtt_neg_info.get('by_base_tier') or {})}`")
+    if _rtt_per_doc:
+        lines.append("")
+        lines.append(_md_table(
+            ["doc_id", "lang", "requested", "generated", "shortfall", "attempts", "skip reasons", "pivots", "record ids"],
+            [[did, st.get("lang"), st.get("requested"), st.get("generated"), st.get("shortfall"), st.get("attempts_total"),
+              json.dumps(st.get("skip_counts") or {}), json.dumps(st.get("pivot_counts") or {}), ", ".join(st.get("record_ids") or [])]
+             for did, st in sorted(_rtt_per_doc.items())],
+        ))
+        lines.append("")
+    lines.append("- Pending-audit warning: all `rtt_perturbed` rows and `rtt_negative` triplet payloads are **pending "
+                 "independent audit, not gold**, with no typed MQM error labels or scores; never merge them into gold MQM "
+                 "statistics without stratification. Per-document stats/attempt skip reasons/model versions are in "
+                 "`manifest.json` → `negatives.rtt_perturbation`.")
+    lines.append("")
     lines.append("## Sampled language pairs (balanced, deterministic)")
     lines.append("")
     lines.append(f"- Total possible ordered pairs (`s≠t`): {samp['total_possible_pairs']} · sampled pairs: {samp['n_pairs_sampled']} ({samp['pairs_per_anchor']} per anchor) · seed {samp['seed']}")
@@ -3987,10 +4193,12 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
     lines.append("")
     lines.append(_md_table(["negative errors", "triplets"], [[k, v] for k, v in sorted(manifest["counts"].get("by_triplet_negative_error_count", {}).items())]))
     lines.append("")
-    lines.append(f"- Negative quota: `multi_negatives_per_positive={samp.get('multi_negatives_per_positive', 0)}` · quota fallbacks: {json.dumps(samp.get('quota_fallbacks', {}))}")
-    lines.append(f"- Triplet negative kind: deterministic gold `{(manifest['counts'].get('by_triplet_negative_kind') or {}).get('deterministic_gold', 0)}` · "
-                 f"LLM pending-audit `{(manifest['counts'].get('by_triplet_negative_kind') or {}).get('llm_pending_audit', 0)}` "
-                 "(LLM-negative triplets have `llm_negative`, no `gold_negative`, and are NOT gold)")
+    lines.append(f"- Negative quota: `negatives_per_positive={samp.get('negatives_per_positive', 0)}` · `multi_negatives_per_positive={samp.get('multi_negatives_per_positive', 0)}` · `rtt_negatives_per_positive={samp.get('rtt_negatives_per_positive', 0)}` · quota fallbacks: {json.dumps(samp.get('quota_fallbacks', {}))}")
+    _tk = manifest['counts'].get('by_triplet_negative_kind') or {}
+    lines.append(f"- Triplet negative kind: deterministic gold `{_tk.get('deterministic_gold', 0)}` · "
+                 f"LLM pending-audit `{_tk.get('llm_pending_audit', 0)}` · RTT pending-audit `{_tk.get('rtt_pending_audit', 0)}` "
+                 "(LLM-negative triplets have `llm_negative`; RTT-negative triplets have `rtt_negative`; neither has "
+                 "`gold_negative` and neither is gold)")
     lines.append("")
     lines.append(_md_table(["negative_op", "triplets"], [[k, v] for k, v in sorted(manifest["counts"]["by_negative_op"].items(), key=lambda kv: (-kv[1], kv[0]))]))
     lines.append("")
@@ -4114,7 +4322,8 @@ def render_triplets_reader(out_dir: Path) -> Path:
                        ("sampled pairs", manifest["sampling"]["n_pairs_sampled"]),
                        ("single negatives", complexity_counts.get("single", 0)),
                        ("multi negatives", complexity_counts.get("multi", 0)),
-                       ("LLM negatives (pending audit)", counts.get("llm_perturbed_total", 0))):
+                       ("LLM negatives (pending audit)", counts.get("llm_perturbed_total", 0)),
+                       ("RTT negatives (pending audit)", counts.get("rtt_perturbed_total", 0))):
         parts.append(f"<div class='stat'><div class='v'>{val}</div><div class='l'>{esc(label)}</div></div>")
     parts.append("</div>")
     neg_obj = manifest.get("negatives") or {}
@@ -4128,8 +4337,9 @@ def render_triplets_reader(out_dir: Path) -> Path:
                      "partition of <code>candidates.jsonl</code>; <code>subsets/document_groups.jsonl</code> records "
                      "per-document metadata, <code>group_counts</code> and <code>group_record_ids</code>. English "
                      "documents have 0 <code>better</code> items (<code>better</code> is non-English only) but can have "
-                     "<code>negative_llm</code> items from LLM perturbations of their human/anchor base row; "
-                     "<code>negative_translation_model</code> is reserved and empty in this build. "
+                     "<code>negative_llm</code> items from LLM perturbations of their human/anchor base row and "
+                     "<code>negative_rtt</code> items from local Argos round-trip-translation negatives (pending audit, "
+                     "no typed gold labels). "
                      "Per-document count stats (min/median/max): "
                      + esc(", ".join(
                          f"{g}={ (groups_rd.get('per_doc_count_stats') or {}).get(g, {}).get('min', 0) }/"
@@ -4200,6 +4410,35 @@ def render_triplets_reader(out_dir: Path) -> Path:
                          f"<td>{st.get('bases_covered', 0)}</td>"
                          f"<td>{esc(json.dumps(st.get('skip_counts') or {}, ensure_ascii=False))}</td></tr>")
         parts.append("</table>")
+    rtt_neg_r = neg_obj.get("rtt_perturbation") or {}
+    rtt_per_doc = rtt_neg_r.get("per_doc") or {}
+    parts.append("<h3 class='sec-title'>Round-trip-translation (RTT) negatives (pending audit, NOT gold)</h3>")
+    parts.append("<p class='note'><b>Pending audit:</b> local Argos round-trip-translation negatives "
+                 "(<code>candidate_kind=rtt_perturbed</code>, <code>group=negative_rtt</code>, "
+                 "<code>label_status=rtt_generated_pending_audit</code>) translate a deterministic prose sentence "
+                 "target → pivot → target with exact replayable segment offsets in <code>base_text</code>, ratio/"
+                 "word-length filters, script sanity and per-base uniqueness. They carry <b>no typed MQM error labels or "
+                 "scores</b> (<code>errors=[]</code>, <code>scores=null</code>) and are <b>not gold_by_construction</b>. "
+                 "Triplets referencing them carry <code>rtt_negative</code> (pending label) and no <code>gold_negative</code>. "
+                 f"Enabled: <code>{esc(rtt_neg_r.get('enabled'))}</code> · provider: <code>{esc(rtt_neg_r.get('provider'))}</code> · "
+                 f"base_tier: <code>{esc(rtt_neg_r.get('base_tier'))}</code> · count/doc: <code>{esc(rtt_neg_r.get('count'))}</code> · "
+                 f"pivots: <code>{esc(json.dumps(rtt_neg_r.get('pivots') or [], ensure_ascii=False))}</code> · "
+                 f"generated: {rtt_neg_r.get('total_generated', 0)}/{rtt_neg_r.get('total_requested', 0)} "
+                 f"(shortfall {rtt_neg_r.get('total_shortfall', 0)}) · docs covered: {rtt_neg_r.get('docs_covered', 0)}/"
+                 f"{rtt_neg_r.get('docs_total', 0)} · attempts: {rtt_neg_r.get('attempts_total', 0)} · "
+                 f"cache hits/misses: {(rtt_neg_r.get('cache') or {}).get('hits', 0)}/{(rtt_neg_r.get('cache') or {}).get('misses', 0)} · "
+                 f"model versions: <code>{esc(json.dumps(rtt_neg_r.get('model_versions') or {}, ensure_ascii=False))}</code>.</p>")
+    if rtt_per_doc:
+        parts.append("<table class='edits'><tr><th>doc_id</th><th>lang</th><th>requested</th><th>generated</th>"
+                     "<th>shortfall</th><th>attempts</th><th>skip reasons</th><th>pivots</th><th>record ids</th></tr>")
+        for did, st in sorted(rtt_per_doc.items()):
+            parts.append(f"<tr><td><code>{esc(did)}</code></td><td>{esc(st.get('lang'))}</td>"
+                         f"<td>{st.get('requested', 0)}</td><td>{st.get('generated', 0)}</td>"
+                         f"<td>{st.get('shortfall', 0)}</td><td>{st.get('attempts_total', 0)}</td>"
+                         f"<td>{esc(json.dumps(st.get('skip_counts') or {}, ensure_ascii=False))}</td>"
+                         f"<td>{esc(json.dumps(st.get('pivot_counts') or {}, ensure_ascii=False))}</td>"
+                         f"<td>{esc(', '.join(st.get('record_ids') or []))}</td></tr>")
+        parts.append("</table>")
     parts.append("<div class='note'><b>Roles.</b> Source role <code>anchor</code> = English anchor article (only when source lang is en). "
                  "Non-English sources are <code>human</code> (Wikipedia translation) or <code>better</code> (LLM minimal-edit improvement against the English anchor). "
                  "Positive tier is the target candidate type (<code>human</code> or <code>better</code>; en target only <code>human</code>). "
@@ -4208,7 +4447,8 @@ def render_triplets_reader(out_dir: Path) -> Path:
                  "same base tier, single-error and multi-error (n distinct ops in canonical order, non-overlapping gold spans; "
                  "counts mode enumerates/samples per injected-error count), gold errors/scores by construction. "
                  "LLM-perturbed negatives (<code>llm_perturbed</code> / <code>llm_negative</code>) are pending audit and are NOT gold. "
-                 "English never has a BETTER candidate.</div>")
+                 "Round-trip-translation negatives (<code>rtt_perturbed</code> / <code>rtt_negative</code>) are pending audit, "
+                 "have no typed MQM errors/scores, and are NOT gold. English never has a BETTER candidate.</div>")
     # counts tables
     parts.append("<h3 class='sec-title'>Counts by pair (source→target)</h3>")
     langs = manifest["languages"]
@@ -4258,11 +4498,17 @@ def render_triplets_reader(out_dir: Path) -> Path:
         parts.append(f"<h3 class='sec-title'>{esc(aid)} — {len(items)} triplets</h3>")
         for t in items:
             llm_neg = t.get("llm_negative") if isinstance(t.get("llm_negative"), dict) else None
+            rtt_neg = t.get("rtt_negative") if isinstance(t.get("rtt_negative"), dict) else None
             if llm_neg is not None:
                 errs_src = [e for e in (llm_neg.get("errors") or []) if isinstance(e, dict)]
                 scores_src = llm_neg.get("scores") or {}
                 label_badge = "<span class='badge pe'>negative: LLM pending audit (NOT gold)</span>"
                 weight_prefix = "pending-audit penalty"
+            elif rtt_neg is not None:
+                errs_src = []
+                scores_src = {}
+                label_badge = "<span class='badge pe'>negative: RTT pending audit (NOT gold)</span>"
+                weight_prefix = "RTT pivot"
             else:
                 errs_src = [e for e in ((t.get("gold_negative") or {}).get("errors") or []) if isinstance(e, dict)]
                 scores_src = (t.get("gold_negative") or {}).get("scores") or {}
@@ -4270,6 +4516,14 @@ def render_triplets_reader(out_dir: Path) -> Path:
                 weight_prefix = "gold penalty"
             e = errs_src[0] if errs_src else {}
             gold = scores_src
+            if rtt_neg is not None:
+                weight_txt = f"RTT pivot {esc(rtt_neg.get('pivot'))} · pending audit (no typed MQM errors/scores)"
+                meta_txt = (f"negative row <code>{esc(t['negative_record_id'])}</code> · RTT pending-audit negative "
+                            f"(no typed error span/weight) · ")
+            else:
+                weight_txt = f"{weight_prefix} {gold.get('penalty_total')} · {esc(e.get('type'))} · {esc(e.get('severity'))}"
+                meta_txt = (f"negative row <code>{esc(t['negative_record_id'])}</code> · error span "
+                            f"{e.get('span_start')}:{e.get('span_end')} · weight {e.get('weight')} · ")
             parts.append("<details class='doc'><summary><span class='arrow'>▸</span>"
                          f"<code>{esc(t['triplet_id'])}</code> "
                          f"<span class='badge'>{esc(t['source_lang'])}→{esc(t['target_lang'])}</span>"
@@ -4277,9 +4531,9 @@ def render_triplets_reader(out_dir: Path) -> Path:
                          f"<span class='badge pe'>positive: {esc(t['positive_tier'])}</span>"
                          f"<span class='badge'>{esc(t['negative_op'])}</span>"
                          f"{label_badge}"
-                         f"<span class='weight'>{weight_prefix} {gold.get('penalty_total')} · {esc(e.get('type'))} · {esc(e.get('severity'))}</span>"
+                         f"<span class='weight'>{weight_txt}</span>"
                          "</summary><div class='body'>")
-            parts.append(f"<div class='meta'>negative row <code>{esc(t['negative_record_id'])}</code> · error span {e.get('span_start')}:{e.get('span_end')} · weight {e.get('weight')} · "
+            parts.append(f"<div class='meta'>{meta_txt}"
                          f"source rev {esc(t['source_revision_id'])} · target rev {esc(t['target_revision_id'])} · "
                          f"<a href='{esc(t['source_url'])}' target='_blank' rel='noopener'>source article</a> · <a href='{esc(t['target_url'])}' target='_blank' rel='noopener'>target article</a></div>")
             parts.append("<div class='tri'>")

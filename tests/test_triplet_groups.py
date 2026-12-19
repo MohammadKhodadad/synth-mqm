@@ -54,19 +54,21 @@ def test_grouped_subsets_document_groups_and_partitions(tmp_path, monkeypatch):
         else:
             assert "negative_family" not in r
     assert all(r["group"] != "better" for r in rows if r["lang"] == "en")
-    assert not any(r["group"] == "negative_translation_model" for r in rows)
+    assert not any(r["group"] == "negative_rtt" for r in rows)  # RTT disabled in this toy build
 
     # groups block and counts
     gb = manifest["groups"]
-    assert gb["order"] == expected_groups
+    assert gb["order"] == expected_groups == [
+        "positive", "better", "negative_rule_based", "negative_llm", "negative_rtt",
+    ]
     assert set(gb["definitions"]) == set(expected_groups)
-    assert gb["definitions"]["negative_translation_model"]["reserved"] is True
-    assert gb["definitions"]["negative_translation_model"]["negative_family"] == "translation_model"
+    assert gb["definitions"]["negative_rtt"]["negative_family"] == "rtt"
+    assert gb["definitions"]["negative_rtt"]["candidate_kinds"] == ["rtt_perturbed"]
     counts = {g: sum(1 for r in rows if r["group"] == g) for g in expected_groups}
     assert gb["counts"] == counts
     assert counts["positive"] == 2 * len(LANGS) == 16
     assert counts["better"] == 2 * (len(LANGS) - 2) == 12  # ja BETTER rejected in toy fixture
-    assert counts["negative_translation_model"] == 0
+    assert counts["negative_rtt"] == 0
     assert manifest["counts"]["by_group"] == counts
     assert manifest["counts"]["by_triplet_negative_group"] == {
         g: sum(1 for t in trips if t["negative_group"] == g)
@@ -75,8 +77,8 @@ def test_grouped_subsets_document_groups_and_partitions(tmp_path, monkeypatch):
     assert gb["subset_files"] == {
         g: f"subsets/{g}.jsonl" for g in expected_groups if counts[g] > 0
     }
-    assert "negative_translation_model" in gb["reserved_empty_groups"]
-    assert not (out / "subsets" / "negative_translation_model.jsonl").exists()
+    assert "negative_rtt" in gb["empty_groups"]
+    assert not (out / "subsets" / "negative_rtt.jsonl").exists()
     assert gb["document_groups_file"] == "subsets/document_groups.jsonl"
 
     # exact deterministic-order partitions of candidates.jsonl
@@ -98,7 +100,7 @@ def test_grouped_subsets_document_groups_and_partitions(tmp_path, monkeypatch):
             assert d["group_counts"]["better"] == 0
         else:
             assert d["group_counts"]["better"] == 1
-        assert d["group_counts"]["negative_translation_model"] == 0
+        assert d["group_counts"]["negative_rtt"] == 0
         for g in expected_groups:
             assert d["group_counts"][g] == sum(
                 1 for r in rows if r["doc_id"] == d["doc_id"] and r["group"] == g
@@ -180,9 +182,10 @@ def test_validator_group_subset_and_document_group_tamper_cases(tmp_path, monkey
     assert any("missing group subset file: subsets/positive.jsonl" in e for e in errs), errs[:5]
 
     d = _copy("grp_subset_extra")
-    shutil.copyfile(d / "subsets" / "positive.jsonl", d / "subsets" / "negative_translation_model.jsonl")
+    shutil.copyfile(d / "subsets" / "positive.jsonl", d / "subsets" / "negative_rtt.jsonl")
     errs = validator.validate(d)
     assert any("unexpected group subset jsonl file" in e for e in errs), errs[:5]
+    assert any("unexpected group subset jsonl file" in e and "negative_rtt.jsonl" in e for e in errs), errs[:5]
 
     d = _copy("grp_subset_tampered")
     rows = _jsonl(d / "subsets" / "negative_rule_based.jsonl")

@@ -29,15 +29,20 @@ Checks:
 - candidate groups / HF subsets (grouped schema): every candidate has canonical `group` (and negatives
   `negative_family`), triplets have matching `negative_group`, documents carry `group_counts`,
   `subsets/<group>.jsonl` are exact deterministic-order partitions of `candidates.jsonl` with hashes/
-  rows/bytes in `manifest.files`, `subsets/document_groups.jsonl` matches documents/rows, English docs
-  have 0 `better` items, `negative_translation_model` is reserved/empty; pre-group datasets remain valid
+  rows/bytes in `manifest.files`, `subsets/document_groups.jsonl` matches documents/rows; canonical
+  groups: positive, better, negative_rule_based, negative_llm, negative_rtt (English docs have 0
+  `better` but can have `negative_llm`/`negative_rtt`); pre-group datasets remain valid
+- round-trip-translation (RTT) rows: strict `rtt_perturbation` config (base_tier better/human/both,
+  pivots, ratio bounds, count), eligible base selection, pending-audit label, no typed errors/scores,
+  exact structural replay from base_text (segment/source/pivot/back-translated sentence), ratio and
+  word-length recomputation/filter bounds, unique per-base candidate text, record-id pattern
 - triplets: s != t; refs exist; texts match referenced rows; role/tier rules (en only anchor/human;
   no better for en); negative base_tier == positive tier; negative_group matches negative row
-  (grouped schema); op/perturbation_ops/complexity match; `gold_negative` present and matches the
-  negative row (errors/scores/penalty/count); NO `gold_positive` field anywhere; attribution
-  URLs/revision ids match documents; unique triplet_id
-- sampling counts / pairs / combo quota+selected+fallbacks / negatives match manifest; multi
-  perturbation stats in manifest match actual multi rows
+  (grouped schema); op/perturbation_ops/complexity match; deterministic `gold_negative`, LLM
+  `llm_negative`, or RTT `rtt_negative` (RTT has no typed error count and no gold/llm payload);
+  NO `gold_positive` field anywhere; attribution URLs/revision ids match documents; unique triplet_id
+- sampling counts / pairs / combo quota+selected+fallbacks (multi/single/RTT) / negatives match
+  manifest; multi perturbation stats in manifest match actual multi rows; RTT per-doc stats match rows
 - usage/failures/manifest consistency; prompt versions; batch == false
 - secret scan with current OPENAI_API_KEY (never printed)
 Returns exit code 0 when everything passes.
@@ -46,6 +51,7 @@ Returns exit code 0 when everything passes.
 from __future__ import annotations
 
 import argparse
+import difflib
 import hashlib
 import json
 import math
@@ -59,6 +65,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from synth_mqm.anchored import _is_prose_like  # noqa: E402
 from synth_mqm.llm import load_env  # noqa: E402
 from synth_mqm.llm_perturb import (  # noqa: E402
     LLM_OPS,
@@ -67,6 +74,7 @@ from synth_mqm.llm_perturb import (  # noqa: E402
     single_edit_region,
     validate_llm_perturb_payload,
 )
+from synth_mqm.llm_perturb import levenshtein_ratio as llm_levenshtein_ratio  # noqa: E402
 from synth_mqm.perturb import PERTURBATIONS, word_count  # noqa: E402
 from synth_mqm.pipeline import PERTURB_PROMPT_VERSION  # noqa: E402
 from synth_mqm.scoring import error_weight, score_errors  # noqa: E402
@@ -94,19 +102,25 @@ CANDIDATE_GROUPS = (
     "better",
     "negative_rule_based",
     "negative_llm",
-    "negative_translation_model",
+    "negative_rtt",
 )
 CANDIDATE_GROUP_BY_KIND = {
     "human": "positive",
     "better": "better",
     "perturbed": "negative_rule_based",
     "llm_perturbed": "negative_llm",
-    "mt_perturbed": "negative_translation_model",
+    "rtt_perturbed": "negative_rtt",
 }
 NEGATIVE_FAMILY_BY_GROUP = {
     "negative_rule_based": "rule_based",
     "negative_llm": "llm",
-    "negative_translation_model": "translation_model",
+    "negative_rtt": "rtt",
+}
+RTT_SUPPORTED_LANGS = ("en", "fr", "de", "pt", "es", "zh", "ja", "ru")
+RTT_BASE_TIERS = ("better", "human", "both")
+RTT_CONFIG_KEYS = {
+    "enabled", "count", "base_tier", "provider", "pivots", "min_levenshtein_ratio",
+    "max_levenshtein_ratio", "min_word_length_ratio", "max_word_length_ratio", "seed",
 }
 DOCUMENT_GROUPS_FILE = "subsets/document_groups.jsonl"
 
@@ -733,8 +747,17 @@ def validate(dataset_dir: Path) -> list[str]:
     if not isinstance(mnegpp, int) or isinstance(mnegpp, bool) or mnegpp < 0:
         errors.append(f"manifest config.multi_negatives_per_positive invalid: {mnegpp!r}")
         mnegpp = 0
-    if mnegpp > negpp:
+    if int(mnegpp) > int(negpp):
         errors.append(f"manifest config.multi_negatives_per_positive={mnegpp} exceeds negatives_per_positive={negpp}")
+    rttnegpp_cfg = cfg.get("rtt_negatives_per_positive", 0)
+    if not isinstance(rttnegpp_cfg, int) or isinstance(rttnegpp_cfg, bool) or rttnegpp_cfg < 0:
+        errors.append(f"manifest config.rtt_negatives_per_positive invalid: {rttnegpp_cfg!r}")
+        rttnegpp_cfg = 0
+    elif mnegpp + rttnegpp_cfg > negpp:
+        errors.append(
+            f"manifest config.multi_negatives_per_positive ({mnegpp}) + rtt_negatives_per_positive "
+            f"({rttnegpp_cfg}) exceeds negatives_per_positive={negpp}"
+        )
     mcfg = cfg.get("multi_perturbation") or {}
     if not isinstance(mcfg, dict):
         errors.append("manifest config.multi_perturbation must be an object")
@@ -894,6 +917,82 @@ def validate(dataset_dir: Path) -> list[str]:
     llm_legacy_eligibility = (
         lcfg is not None and not llm_base_tier_explicit and not grouped_schema
     )
+    # ---- RTT perturbation config (optional for older datasets: absent = disabled/zero) ------
+    rtt_cfg_present = "rtt_perturbation" in cfg
+    rcfg = cfg.get("rtt_perturbation")
+    rtt_enabled = False
+    rtt_count = 0
+    rtt_base_tier = "better"
+    rtt_pivots = ["en", "fr"]
+    rtt_min_lev = 0.01
+    rtt_max_lev = 0.35
+    rtt_min_wl = 0.6
+    rtt_max_wl = 1.7
+    if rtt_cfg_present:
+        if not isinstance(rcfg, dict):
+            errors.append("manifest config.rtt_perturbation must be an object")
+            rcfg = {}
+        else:
+            bad_rkeys = sorted(set(rcfg) - RTT_CONFIG_KEYS)
+            if bad_rkeys:
+                errors.append(f"manifest config.rtt_perturbation has unknown key(s): {bad_rkeys}")
+            if not isinstance(rcfg.get("enabled"), bool):
+                errors.append("manifest config.rtt_perturbation.enabled must be boolean")
+            rtt_enabled = rcfg.get("enabled") is True
+            rc = rcfg.get("count")
+            if not isinstance(rc, int) or isinstance(rc, bool) or rc < 0:
+                errors.append(f"manifest config.rtt_perturbation.count invalid: {rc!r}")
+                rtt_count = 0
+            else:
+                rtt_count = rc
+            rbt = rcfg.get("base_tier")
+            if rbt not in RTT_BASE_TIERS:
+                errors.append(
+                    f"manifest config.rtt_perturbation.base_tier invalid: {rbt!r} (allowed: 'better', 'human', 'both')"
+                )
+            else:
+                rtt_base_tier = str(rbt)
+            if rcfg.get("provider") != "argos":
+                errors.append(f"manifest config.rtt_perturbation.provider must be 'argos', got {rcfg.get('provider')!r}")
+            rp_raw = rcfg.get("pivots")
+            if not isinstance(rp_raw, list) or not rp_raw:
+                errors.append("manifest config.rtt_perturbation.pivots must be a non-empty list")
+            else:
+                rp = []
+                rp_ok = True
+                for p in rp_raw:
+                    if not isinstance(p, str) or p not in RTT_SUPPORTED_LANGS:
+                        errors.append(f"manifest config.rtt_perturbation.pivots invalid entry {p!r}")
+                        rp_ok = False
+                    else:
+                        rp.append(p)
+                if rp_ok and len(set(rp)) != len(rp):
+                    errors.append("manifest config.rtt_perturbation.pivots contains duplicates")
+                if rp_ok:
+                    rtt_pivots = rp
+
+            def _rtt_num(key: str, default: float) -> float:
+                val = rcfg.get(key, default)
+                if not isinstance(val, (int, float)) or isinstance(val, bool):
+                    errors.append(f"manifest config.rtt_perturbation.{key} must be a number")
+                    return float(default)
+                return float(val)
+
+            rtt_min_lev = _rtt_num("min_levenshtein_ratio", 0.01)
+            rtt_max_lev = _rtt_num("max_levenshtein_ratio", 0.35)
+            if not (0.0 <= rtt_min_lev <= 1.0) or not (0.0 <= rtt_max_lev <= 1.0):
+                errors.append("manifest config.rtt_perturbation Levenshtein ratios must be in [0, 1]")
+            if rtt_min_lev > rtt_max_lev:
+                errors.append("manifest config.rtt_perturbation min_levenshtein_ratio must be <= max_levenshtein_ratio")
+            rtt_min_wl = _rtt_num("min_word_length_ratio", 0.6)
+            rtt_max_wl = _rtt_num("max_word_length_ratio", 1.7)
+            if rtt_min_wl <= 0.0 or rtt_max_wl <= 0.0:
+                errors.append("manifest config.rtt_perturbation word-length ratios must be positive")
+            if rtt_min_wl > rtt_max_wl:
+                errors.append("manifest config.rtt_perturbation min_word_length_ratio must be <= max_word_length_ratio")
+            rs = rcfg.get("seed")
+            if rs is not None and (not isinstance(rs, int) or isinstance(rs, bool)):
+                errors.append("manifest config.rtt_perturbation.seed must be an integer or null")
     pv_cfg = manifest.get("prompt_versions") or {}
     pv_perturb = str(pv_cfg.get("perturb") or "")
     pv_perturb_verify = str(pv_cfg.get("perturb_verify") or "")
@@ -1072,6 +1171,23 @@ def validate(dataset_dir: Path) -> list[str]:
         did: {str(b.get("record_id")) for b in bases}
         for did, bases in expected_llm_bases_by_doc.items()
     }
+    # Eligible RTT base rows per rtt_perturbation.base_tier (better/human/both; all languages incl. English).
+    _better_by_doc_rtt = {str(r.get("doc_id")): r for r in _better_rows_llm}
+    if rtt_base_tier == "human":
+        eligible_bases_rtt = list(_human_rows_llm)
+    elif rtt_base_tier == "both":
+        eligible_bases_rtt = [*_human_rows_llm, *_better_rows_llm]
+    else:
+        eligible_bases_rtt = [
+            _better_by_doc_rtt.get(str(h.get("doc_id")), h) for h in _human_rows_llm
+        ]
+    expected_rtt_bases_by_doc: dict[str, list[dict[str, Any]]] = {}
+    for _b in eligible_bases_rtt:
+        expected_rtt_bases_by_doc.setdefault(str(_b.get("doc_id")), []).append(_b)
+    expected_rtt_base_ids_by_doc = {
+        did: {str(b.get("record_id")) for b in bases}
+        for did, bases in expected_rtt_bases_by_doc.items()
+    }
     for i, r in enumerate(rows):
         rid = r.get("record_id", f"row[{i}]")
         if rid in row_by_id:
@@ -1131,8 +1247,6 @@ def validate(dataset_dir: Path) -> list[str]:
                         )
                 elif r.get("negative_family") is not None:
                     errors.append(f"{rid}: positive row must not carry negative_family {r.get('negative_family')!r}")
-                if r.get("group") == "negative_translation_model":
-                    errors.append(f"{rid}: reserved group 'negative_translation_model' must have 0 rows in this build")
 
         if kind == "human":
             expected_rid = f"{aid}:{lg}:human"
@@ -1495,6 +1609,165 @@ def validate(dataset_dir: Path) -> list[str]:
                 pv_perturb_verify=pv_perturb_verify,
             ):
                 errors.append(prob if prob.startswith(rid) else f"{rid}: {prob}")
+        elif kind == "rtt_perturbed":
+            if not rtt_cfg_present:
+                errors.append(f"{rid}: rtt_perturbed row present but manifest config has no rtt_perturbation block")
+            if not rtt_enabled:
+                errors.append(f"{rid}: rtt_perturbed row present but rtt_perturbation.enabled is false")
+            if status != "rtt_generated_pending_audit":
+                errors.append(f"{rid}: rtt_perturbed label_status must be 'rtt_generated_pending_audit', got {status!r}")
+            if r.get("role") != "perturbed":
+                errors.append(f"{rid}: rtt_perturbed role must be 'perturbed'")
+            if errs:
+                errors.append(f"{rid}: rtt_perturbed annotations.errors must be [] (no typed MQM gold errors)")
+            if ann.get("scores") is not None:
+                errors.append(f"{rid}: rtt_perturbed annotations.scores must be null (no typed MQM gold scores)")
+            for forbidden in ("gold_negative", "gold_positive", "gold_scores"):
+                if forbidden in r or forbidden in ann:
+                    errors.append(f"{rid}: rtt_perturbed row must not contain {forbidden}")
+            if r.get("group") is not None and r.get("group") != "negative_rtt":
+                errors.append(f"{rid}: rtt_perturbed group must be 'negative_rtt'")
+            if r.get("negative_family") is not None and r.get("negative_family") != "rtt":
+                errors.append(f"{rid}: rtt_perturbed negative_family must be 'rtt'")
+            tier = r.get("base_tier")
+            if tier not in ("human", "better"):
+                errors.append(f"{rid}: rtt_perturbed base_tier invalid: {tier!r}")
+                continue
+            if lg == "en" and tier == "better":
+                errors.append(f"{rid}: better-base RTT negative row must NOT exist for English")
+            _doc_id_rtt = str(r.get("doc_id"))
+            _allowed_rtt = expected_rtt_bases_by_doc.get(_doc_id_rtt)
+            if not _allowed_rtt:
+                errors.append(
+                    f"{rid}: rtt_perturbed row has no eligible base under rtt_perturbation.base_tier={rtt_base_tier!r}"
+                )
+            else:
+                _allowed_rtt_ids = expected_rtt_base_ids_by_doc.get(_doc_id_rtt, set())
+                _allowed_rtt_tiers = {str(b.get("base_tier")) for b in _allowed_rtt}
+                if r.get("base_record_id") not in _allowed_rtt_ids or tier not in _allowed_rtt_tiers:
+                    _allowed_rtt_desc = sorted(
+                        f"{b.get('base_tier')}/{b.get('record_id')}" for b in _allowed_rtt
+                    )
+                    errors.append(
+                        f"{rid}: rtt_perturbed base_tier {tier!r}/base {r.get('base_record_id')!r} ineligible under "
+                        f"rtt_perturbation.base_tier={rtt_base_tier!r}; allowed for doc {_doc_id_rtt}: "
+                        f"{_allowed_rtt_desc}"
+                    )
+            if r.get("complexity") != "rtt":
+                errors.append(f"{rid}: rtt_perturbed complexity must be 'rtt', got {r.get('complexity')!r}")
+            if r.get("n_injected_errors") is not None:
+                errors.append(f"{rid}: rtt_perturbed n_injected_errors must be null (no typed error count)")
+            base_rid = r.get("base_record_id")
+            base_row = row_by_id.get(str(base_rid))
+            base_text = r.get("base_text")
+            if base_row is None:
+                errors.append(f"{rid}: base_record_id {base_rid!r} not found")
+            else:
+                if base_row.get("candidate_kind") != tier or base_row.get("lang") != lg or base_row.get("anchor_id") != aid:
+                    errors.append(f"{rid}: base row {base_rid!r} kind/lang/anchor does not match base_tier {tier!r}")
+                if base_row.get("candidate_text") != base_text:
+                    errors.append(f"{rid}: base_text != base row candidate_text")
+                if base_rid != f"{aid}:{lg}:{tier}":
+                    errors.append(f"{rid}: base_record_id must be {aid}:{lg}:{tier}")
+            if not isinstance(base_text, str) or not base_text:
+                errors.append(f"{rid}: base_text missing")
+                base_text = ""
+            rtt_blk = ann.get("rtt")
+            if not isinstance(rtt_blk, dict):
+                errors.append(f"{rid}: rtt_perturbed annotations.rtt missing/invalid")
+                rtt_blk = {}
+            src_sent = rtt_blk.get("source_sentence")
+            pivot_text = rtt_blk.get("pivot_text")
+            back = rtt_blk.get("back_translated_sentence")
+            pivot = rtt_blk.get("pivot")
+            seg_s, seg_e = rtt_blk.get("segment_start"), rtt_blk.get("segment_end")
+            if not isinstance(src_sent, str) or not src_sent or "\n" in src_sent or "\r" in src_sent:
+                errors.append(f"{rid}: RTT source_sentence missing/invalid")
+                src_sent = ""
+            if not isinstance(pivot_text, str) or not pivot_text or "\n" in pivot_text or "\r" in pivot_text:
+                errors.append(f"{rid}: RTT pivot_text missing/invalid")
+            if not isinstance(back, str) or not back or "\n" in back or "\r" in back:
+                errors.append(f"{rid}: RTT back_translated_sentence missing/invalid")
+                back = ""
+            if not isinstance(pivot, str) or pivot not in rtt_pivots or pivot == lg:
+                errors.append(f"{rid}: RTT pivot {pivot!r} invalid or not in configured rtt_perturbation.pivots")
+            if rtt_blk.get("provider") != "argos":
+                errors.append(f"{rid}: RTT provider must be 'argos'")
+            rtt_models = rtt_blk.get("models")
+            if not isinstance(rtt_models, dict):
+                errors.append(f"{rid}: RTT models must be an object")
+            elif isinstance(pivot, str) and pivot:
+                for dir_key in (f"{lg}->{pivot}", f"{pivot}->{lg}"):
+                    if not isinstance(rtt_models.get(dir_key), str) or not rtt_models.get(dir_key):
+                        errors.append(f"{rid}: RTT models missing version for {dir_key!r}")
+            exp_pert = f"rtt_{pivot}" if isinstance(pivot, str) else None
+            if r.get("perturbation") != exp_pert:
+                errors.append(f"{rid}: rtt_perturbed perturbation {r.get('perturbation')!r} != {exp_pert!r}")
+            if r.get("perturbation_ops") != [exp_pert]:
+                errors.append(f"{rid}: rtt_perturbed perturbation_ops must be [{exp_pert!r}]")
+            nrid = str(rid)
+            if isinstance(pivot, str) and tier and lang_set:
+                prefix = f"{aid}:{lg}:{tier}:rtt_"
+                if not nrid.startswith(prefix):
+                    errors.append(f"{rid}: rtt_perturbed record_id must start with {prefix!r}")
+                else:
+                    seq, _, rest = nrid[len(prefix):].partition("_")
+                    if not seq.isdigit() or int(seq) < 1 or rest != pivot:
+                        errors.append(f"{rid}: rtt_perturbed record_id suffix must be 'rtt_<seq>_<pivot>' with pivot {pivot!r}")
+            if not (isinstance(seg_s, int) and not isinstance(seg_s, bool)
+                    and isinstance(seg_e, int) and not isinstance(seg_e, bool)
+                    and 0 <= seg_s < seg_e <= len(base_text)):
+                errors.append(f"{rid}: RTT bad segment_start/segment_end {seg_s}:{seg_e} for base_text len {len(base_text)}")
+            else:
+                if base_text[seg_s:seg_e] != src_sent:
+                    errors.append(f"{rid}: base_text[segment_start:segment_end] != source_sentence")
+                exp_cand = base_text[:seg_s] + back + base_text[seg_e:]
+                if text != exp_cand:
+                    errors.append(
+                        f"{rid}: candidate_text != base_text[:segment_start] + back_translated_sentence + base_text[segment_end:]"
+                    )
+            if src_sent:
+                if src_sent == back:
+                    errors.append(f"{rid}: RTT back_translated_sentence must differ from source_sentence (no-op)")
+                if base_text.count(src_sent) != 1:
+                    errors.append(f"{rid}: RTT source_sentence is not unique in base_text")
+                if not _is_prose_like(src_sent):
+                    errors.append(f"{rid}: RTT source_sentence is not prose-like")
+                wc_src = word_count(src_sent)
+                if not (10 <= wc_src <= 40):
+                    errors.append(f"{rid}: RTT source_sentence word count {wc_src} not in [10, 40]")
+                if not any(ch.isalpha() for ch in back):
+                    errors.append(f"{rid}: RTT back_translated_sentence has no letters")
+                ratio_exp = round(float(llm_levenshtein_ratio(src_sent, back)), 6)
+                if rtt_blk.get("levenshtein_ratio") != ratio_exp:
+                    errors.append(f"{rid}: RTT levenshtein_ratio {rtt_blk.get('levenshtein_ratio')!r} != recomputed {ratio_exp}")
+                if not (rtt_min_lev <= ratio_exp <= rtt_max_lev):
+                    errors.append(
+                        f"{rid}: RTT levenshtein_ratio {ratio_exp} outside configured [{rtt_min_lev}, {rtt_max_lev}]"
+                    )
+                sim_exp = round(difflib.SequenceMatcher(None, src_sent, back, autojunk=False).ratio(), 4)
+                if rtt_blk.get("similarity") != sim_exp:
+                    errors.append(f"{rid}: RTT similarity {rtt_blk.get('similarity')!r} != recomputed {sim_exp}")
+                in_w_exp = max(1, int(word_count(src_sent)))
+                out_w_exp = max(1, int(word_count(back)))
+                wlr_exp = round(out_w_exp / in_w_exp, 6)
+                if rtt_blk.get("input_words") != in_w_exp or rtt_blk.get("output_words") != out_w_exp:
+                    errors.append(f"{rid}: RTT input_words/output_words != recomputed {in_w_exp}/{out_w_exp}")
+                if rtt_blk.get("word_length_ratio") != wlr_exp:
+                    errors.append(f"{rid}: RTT word_length_ratio {rtt_blk.get('word_length_ratio')!r} != recomputed {wlr_exp}")
+                if not (rtt_min_wl <= wlr_exp <= rtt_max_wl):
+                    errors.append(
+                        f"{rid}: RTT word_length_ratio {wlr_exp} outside configured [{rtt_min_wl}, {rtt_max_wl}]"
+                    )
+                if not isinstance(rtt_blk.get("attempt"), int) or isinstance(rtt_blk.get("attempt"), bool) or rtt_blk.get("attempt") < 0:
+                    errors.append(f"{rid}: RTT attempt must be a non-negative integer")
+                prov_rtt = r.get("provenance") or {}
+                if prov_rtt.get("generator") != "rtt" or prov_rtt.get("provider") != "argos":
+                    errors.append(f"{rid}: RTT provenance generator/provider must be 'rtt'/'argos'")
+                if prov_rtt.get("base_record_id") != base_rid:
+                    errors.append(f"{rid}: RTT provenance.base_record_id mismatch")
+                if prov_rtt.get("models") != rtt_models:
+                    errors.append(f"{rid}: RTT provenance.models != annotations.rtt.models")
         else:
             errors.append(f"{rid}: unknown candidate_kind {kind!r}")
 
@@ -1506,7 +1779,7 @@ def validate(dataset_dir: Path) -> list[str]:
     seen_base_texts: dict[str, dict[str, str]] = {}
     for r in rows:
         kind_r = r.get("candidate_kind")
-        if kind_r not in ("perturbed", "llm_perturbed"):
+        if kind_r not in ("perturbed", "llm_perturbed", "rtt_perturbed"):
             continue
         rid = str(r.get("record_id"))
         base_rid = str(r.get("base_record_id"))
@@ -1603,10 +1876,10 @@ def validate(dataset_dir: Path) -> list[str]:
             if "llm_perturbed" not in (defs.get("negative_llm", {}).get("candidate_kinds") or []) \
                     or defs.get("negative_llm", {}).get("negative_family") != "llm":
                 errors.append("manifest.groups.definitions.negative_llm mapping invalid")
-            ntm = defs.get("negative_translation_model") or {}
-            if "mt_perturbed" not in (ntm.get("candidate_kinds") or []) \
-                    or ntm.get("negative_family") != "translation_model" or ntm.get("reserved") is not True:
-                errors.append("manifest.groups.definitions.negative_translation_model reserved mapping invalid")
+            nrt = defs.get("negative_rtt") or {}
+            if "rtt_perturbed" not in (nrt.get("candidate_kinds") or []) \
+                    or nrt.get("negative_family") != "rtt":
+                errors.append("manifest.groups.definitions.negative_rtt mapping invalid")
         if groups_block.get("counts") != actual_group_counts:
             errors.append(
                 f"manifest.groups.counts {groups_block.get('counts')!r} != actual {actual_group_counts!r}"
@@ -1626,8 +1899,6 @@ def validate(dataset_dir: Path) -> list[str]:
         }
         if groups_block.get("per_doc_count_stats") != exp_stats:
             errors.append("manifest.groups.per_doc_count_stats != actual per-document group counts")
-        if actual_group_counts["negative_translation_model"] != 0:
-            errors.append("reserved group negative_translation_model must have 0 rows in this build")
         exp_subset_files = {
             g: f"subsets/{g}.jsonl" for g in CANDIDATE_GROUPS if actual_group_counts[g] > 0
         }
@@ -1637,8 +1908,10 @@ def validate(dataset_dir: Path) -> list[str]:
             )
         if groups_block.get("document_groups_file") != DOCUMENT_GROUPS_FILE:
             errors.append(f"manifest.groups.document_groups_file must be {DOCUMENT_GROUPS_FILE!r}")
-        exp_reserved_empty = [g for g in CANDIDATE_GROUPS if actual_group_counts[g] == 0]
-        if "reserved_empty_groups" in groups_block and groups_block.get("reserved_empty_groups") != exp_reserved_empty:
+        exp_empty = [g for g in CANDIDATE_GROUPS if actual_group_counts[g] == 0]
+        if "empty_groups" in groups_block and groups_block.get("empty_groups") != exp_empty:
+            errors.append("manifest.groups.empty_groups != actual empty groups")
+        if "reserved_empty_groups" in groups_block and groups_block.get("reserved_empty_groups") != exp_empty:
             errors.append("manifest.groups.reserved_empty_groups != actual empty groups")
         # manifest.files must cover every written subset + document_groups.jsonl
         expected_rel_files = set(exp_subset_files.values()) | {DOCUMENT_GROUPS_FILE}
@@ -1774,7 +2047,7 @@ def validate(dataset_dir: Path) -> list[str]:
         # negative rules + gold / pending-audit LLM negatives
         if neg_row is not None:
             neg_kind = neg_row.get("candidate_kind")
-            if neg_kind not in ("perturbed", "llm_perturbed"):
+            if neg_kind not in ("perturbed", "llm_perturbed", "rtt_perturbed"):
                 errors.append(f"{tid}: negative row is not a perturbed candidate")
             if neg_row.get("base_tier") != tier:
                 errors.append(f"{tid}: negative base_tier {neg_row.get('base_tier')!r} != positive_tier {tier!r}")
@@ -1788,12 +2061,16 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append(f"{tid}: triplet negative_ops != negative row perturbation_ops")
             if t.get("negative_complexity") != neg_complexity:
                 errors.append(f"{tid}: triplet negative_complexity != negative row complexity")
-            if "negative_injected_error_count" in t:
+            if neg_kind == "rtt_perturbed":
+                if "negative_injected_error_count" not in t or t.get("negative_injected_error_count") is not None:
+                    errors.append(f"{tid}: RTT negative triplet negative_injected_error_count must be null")
+            elif "negative_injected_error_count" in t:
                 if t.get("negative_injected_error_count") != neg_row.get("n_injected_errors") or t.get("negative_injected_error_count") != len(neg_ops or []):
                     errors.append(f"{tid}: triplet negative_injected_error_count != negative row n_injected_errors/len(negative_ops)")
             elif neg_kind == "llm_perturbed":
                 errors.append(f"{tid}: LLM negative triplet missing negative_injected_error_count")
-            if neg_complexity not in ("single", "multi"):
+            allowed_cx = ("rtt",) if neg_kind == "rtt_perturbed" else ("single", "multi")
+            if neg_complexity not in allowed_cx:
                 errors.append(f"{tid}: negative row complexity invalid: {neg_complexity!r}")
             elif neg_kind == "perturbed":
                 if neg_complexity == "single":
@@ -1831,6 +2108,21 @@ def validate(dataset_dir: Path) -> list[str]:
                             )
                 if not isinstance(neg_ops, list) or len(neg_ops) != (neg_row.get("n_injected_errors")):
                     errors.append(f"{tid}: LLM negative_ops/n_injected_errors mismatch on negative row")
+            elif neg_kind == "rtt_perturbed":
+                nrid = str(neg_row.get("record_id") or "")
+                rtt_neg_row_blk = (neg_row.get("annotations") or {}).get("rtt") or {}
+                exp_pivot = str(rtt_neg_row_blk.get("pivot") or "")
+                prefix = f"{aid}:{g}:{tier}:rtt_"
+                if not nrid.startswith(prefix):
+                    errors.append(f"{tid}: RTT negative_record_id must start with {prefix!r}")
+                else:
+                    seq, _, rest = nrid[len(prefix):].partition("_")
+                    if not seq.isdigit() or int(seq) < 1 or rest != exp_pivot:
+                        errors.append(
+                            f"{tid}: RTT negative_record_id suffix must be 'rtt_<seq>_<pivot>' with pivot {exp_pivot!r}"
+                        )
+                if neg_ops != [f"rtt_{exp_pivot}"] or op != f"rtt_{exp_pivot}":
+                    errors.append(f"{tid}: RTT negative_op/negative_ops must be ['rtt_{exp_pivot}']")
             # triplet_id suffix must identify the chosen negative row suffix
             if grouped_schema or "negative_group" in t:
                 expected_neg_group = neg_row.get("group") or CANDIDATE_GROUP_BY_KIND.get(str(neg_kind))
@@ -1875,9 +2167,33 @@ def validate(dataset_dir: Path) -> list[str]:
                             errors.append(f"{tid}: llm_negative bad span offsets {gs}:{gen}")
                         elif str(t.get("negative_text") or "")[gs:gen] != (ge.get("span_text") or ""):
                             errors.append(f"{tid}: llm_negative span text mismatch at {gs}:{gen}")
+            elif neg_kind == "rtt_perturbed":
+                if "gold_negative" in t:
+                    errors.append(f"{tid}: RTT negative triplet must not contain gold_negative (pending audit, not gold)")
+                if "llm_negative" in t:
+                    errors.append(f"{tid}: RTT negative triplet must not contain llm_negative")
+                rtt_neg = t.get("rtt_negative")
+                if not isinstance(rtt_neg, dict) or not rtt_neg:
+                    errors.append(f"{tid}: RTT negative triplet missing rtt_negative payload")
+                    rtt_neg = {}
+                if rtt_neg.get("label_status") != "rtt_generated_pending_audit":
+                    errors.append(f"{tid}: rtt_negative.label_status must be 'rtt_generated_pending_audit'")
+                if rtt_neg.get("errors") != [] or rtt_neg.get("errors") != nann.get("errors"):
+                    errors.append(f"{tid}: rtt_negative.errors must be [] and match negative row annotations.errors")
+                if rtt_neg.get("scores") is not None or nann.get("scores") is not None:
+                    errors.append(f"{tid}: rtt_negative.scores must be null (no typed MQM gold scores)")
+                exp_pivot = str((nann.get("rtt") or {}).get("pivot") or "")
+                if rtt_neg.get("pivot") != exp_pivot:
+                    errors.append(f"{tid}: rtt_negative.pivot {rtt_neg.get('pivot')!r} != negative row RTT pivot {exp_pivot!r}")
+                if set(rtt_neg) != {"label_status", "errors", "scores", "pivot"}:
+                    errors.append(
+                        f"{tid}: rtt_negative keys {sorted(rtt_neg)} != ['errors', 'label_status', 'pivot', 'scores']"
+                    )
             else:
                 if "llm_negative" in t:
                     errors.append(f"{tid}: deterministic-gold triplet must not contain llm_negative")
+                if "rtt_negative" in t:
+                    errors.append(f"{tid}: deterministic-gold triplet must not contain rtt_negative")
                 gold = t.get("gold_negative")
                 if not isinstance(gold, dict) or not gold:
                     errors.append(f"{tid}: triplet missing gold_negative (gold MQM annotations/scores live on negatives only)")
@@ -1980,27 +2296,80 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append(f"sampling pair {key} combo {c.get('source_role')}/{c.get('positive_tier')}: missing quota/selected/available metadata")
             else:
                 try:
+                    new_quota_schema = "rtt" in quota
                     qm, qs = int(quota.get("multi")), int(quota.get("single"))
                     sm, ss = int(selected.get("multi")), int(selected.get("single"))
                     am, asg = int(available.get("multi")), int(available.get("single"))
-                    if qm < 0 or qs < 0 or qm + qs != negpp:
-                        errors.append(f"sampling pair {key} combo: quota multi+single {qm}+{qs} != negatives_per_positive {negpp}")
-                    if sm + ss != negpp or sm < 0 or ss < 0:
-                        errors.append(f"sampling pair {key} combo: selected multi+single {sm}+{ss} != {negpp}")
-                    if qm != min(mnegpp, negpp):
-                        errors.append(f"sampling pair {key} combo: quota.multi {qm} != min(multi_negatives_per_positive={mnegpp}, negpp)")
-                    if am < sm or asg < ss:
-                        errors.append(f"sampling pair {key} combo: selected exceeds available pool sizes")
-                    # expected selection: fill quota from each pool, then fall back to the other pool
-                    exp_m = min(qm, am) + max(0, min(qs - asg, am - min(qm, am)))
-                    exp_s = min(qs, asg) + max(0, min(qm - am, asg - min(qs, asg)))
-                    exp_s = negpp - exp_m
-                    if sm != exp_m or ss != exp_s:
-                        errors.append(f"sampling pair {key} combo: selected {sm}/{ss} != quota-fill expectation {exp_m}/{exp_s} from available {am}/{asg}")
-                    fb_s = max(0, qm - am)
-                    fb_m = max(0, qs - asg)
-                    if c.get("fallback_single_for_multi") != fb_s or c.get("fallback_multi_for_single") != fb_m:
-                        errors.append(f"sampling pair {key} combo: fallback metadata mismatch")
+                    if new_quota_schema:
+                        qr = int(quota.get("rtt"))
+                        sr = int(selected.get("rtt"))
+                        ar = int(available.get("rtt"))
+                        if qm < 0 or qs < 0 or qr < 0 or qm + qs + qr != negpp:
+                            errors.append(
+                                f"sampling pair {key} combo: quota multi+single+rtt {qm}+{qs}+{qr} != negatives_per_positive {negpp}"
+                            )
+                        if sm + ss + sr != negpp or sm < 0 or ss < 0 or sr < 0:
+                            errors.append(f"sampling pair {key} combo: selected multi+single+rtt {sm}+{ss}+{sr} != {negpp}")
+                        if qm != min(mnegpp, negpp):
+                            errors.append(f"sampling pair {key} combo: quota.multi {qm} != min(multi_negatives_per_positive={mnegpp}, negpp)")
+                        if qr != min(rttnegpp_cfg, max(0, negpp - qm)):
+                            errors.append(
+                                f"sampling pair {key} combo: quota.rtt {qr} != min(rtt_negatives_per_positive={rttnegpp_cfg}, "
+                                f"negpp-quota.multi)"
+                            )
+                        if am < sm or asg < ss or ar < sr:
+                            errors.append(f"sampling pair {key} combo: selected exceeds available pool sizes")
+                        quotas_d = {"multi": qm, "single": qs, "rtt": qr}
+                        avail_d = {"multi": am, "single": asg, "rtt": ar}
+                        exp_sel = {k: min(quotas_d[k], avail_d[k]) for k in ("multi", "single", "rtt")}
+                        consumed = dict(exp_sel)
+                        remaining = {k: avail_d[k] - consumed[k] for k in ("multi", "single", "rtt")}
+                        donor_priority = {
+                            "multi": ["single", "rtt"],
+                            "single": ["multi", "rtt"],
+                            "rtt": ["single", "multi"],
+                        }
+                        exp_fb = {f"fallback_{d}_for_{t}": 0 for t in ("multi", "single", "rtt") for d in ("single", "multi", "rtt") if d != t}
+                        for target_pool in ("multi", "single", "rtt"):
+                            deficit = quotas_d[target_pool] - exp_sel[target_pool]
+                            if deficit <= 0:
+                                continue
+                            for donor in donor_priority[target_pool]:
+                                if deficit <= 0:
+                                    break
+                                take = min(deficit, remaining[donor])
+                                if take > 0:
+                                    exp_sel[donor] += take
+                                    consumed[donor] += take
+                                    remaining[donor] -= take
+                                    deficit -= take
+                                    exp_fb[f"fallback_{donor}_for_{target_pool}"] += take
+                        if (sm, ss, sr) != (exp_sel["multi"], exp_sel["single"], exp_sel["rtt"]):
+                            errors.append(
+                                f"sampling pair {key} combo: selected {sm}/{ss}/{sr} != quota-fill expectation "
+                                f"{exp_sel['multi']}/{exp_sel['single']}/{exp_sel['rtt']} from available {am}/{asg}/{ar}"
+                            )
+                        for fk, fv in exp_fb.items():
+                            if c.get(fk) != fv:
+                                errors.append(f"sampling pair {key} combo: fallback metadata mismatch for {fk}")
+                    else:
+                        if qm < 0 or qs < 0 or qm + qs != negpp:
+                            errors.append(f"sampling pair {key} combo: quota multi+single {qm}+{qs} != negatives_per_positive {negpp}")
+                        if sm + ss != negpp or sm < 0 or ss < 0:
+                            errors.append(f"sampling pair {key} combo: selected multi+single {sm}+{ss} != {negpp}")
+                        if qm != min(mnegpp, negpp):
+                            errors.append(f"sampling pair {key} combo: quota.multi {qm} != min(multi_negatives_per_positive={mnegpp}, negpp)")
+                        if am < sm or asg < ss:
+                            errors.append(f"sampling pair {key} combo: selected exceeds available pool sizes")
+                        # Legacy two-pool quota fill (backward-compatible with old quota metadata lacking rtt).
+                        exp_m = min(qm, am) + max(0, min(qs - asg, am - min(qm, am)))
+                        exp_s = negpp - exp_m
+                        if sm != exp_m or ss != exp_s:
+                            errors.append(f"sampling pair {key} combo: selected {sm}/{ss} != quota-fill expectation {exp_m}/{exp_s} from available {am}/{asg}")
+                        fb_s = max(0, qm - am)
+                        fb_m = max(0, qs - asg)
+                        if c.get("fallback_single_for_multi") != fb_s or c.get("fallback_multi_for_single") != fb_m:
+                            errors.append(f"sampling pair {key} combo: fallback metadata mismatch")
                 except (TypeError, ValueError):
                     errors.append(f"sampling pair {key} combo: invalid quota/selected/available values")
             neg_rows_c = [row_by_id.get(str(nid)) for nid in neg_ids]
@@ -2018,20 +2387,35 @@ def validate(dataset_dir: Path) -> list[str]:
                 t_cx = t.get("negative_complexity")
                 nrow_t = row_by_id.get(str(t.get("negative_record_id"))) or {}
                 is_llm_t = nrow_t.get("candidate_kind") == "llm_perturbed"
+                is_rtt_t = nrow_t.get("candidate_kind") == "rtt_perturbed"
                 t_neg_ops = t.get("negative_ops") or []
-                if t_cx == "multi":
+                if is_rtt_t:
+                    rtt_blk_t = (nrow_t.get("annotations") or {}).get("rtt") or {}
+                    exp_rtt_op = f"rtt_{rtt_blk_t.get('pivot')}"
+                    op_bad = (
+                        t_cx != "rtt" or t.get("negative_op") != exp_rtt_op or t_neg_ops != [exp_rtt_op]
+                        or t.get("negative_injected_error_count") is not None
+                    )
+                    kind_bad = (
+                        "rtt_negative" not in t or "gold_negative" in t or "llm_negative" in t
+                    )
+                elif t_cx == "multi":
                     allowed_ops = llm_full_ops if is_llm_t else mops_cfg
                     op_bad = (not t_neg_ops or any(o not in allowed_ops for o in t_neg_ops)
                               or t.get("negative_op") != "+".join(str(o) for o in t_neg_ops))
+                    kind_bad = (
+                        ("llm_negative" not in t or "gold_negative" in t or "rtt_negative" in t) if is_llm_t
+                        else ("gold_negative" not in t or "llm_negative" in t or "rtt_negative" in t)
+                    )
                 else:
                     allowed_ops = llm_full_ops if is_llm_t else neg_ops_cfg
                     op_bad = t.get("negative_op") not in allowed_ops
                     if is_llm_t and t_neg_ops != [t.get("negative_op")]:
                         op_bad = True
-                kind_bad = (
-                    ("llm_negative" not in t or "gold_negative" in t) if is_llm_t
-                    else ("gold_negative" not in t or "llm_negative" in t)
-                )
+                    kind_bad = (
+                        ("llm_negative" not in t or "gold_negative" in t or "rtt_negative" in t) if is_llm_t
+                        else ("gold_negative" not in t or "llm_negative" in t or "rtt_negative" in t)
+                    )
                 if t.get("positive_tier") != c.get("positive_tier") or op_bad or kind_bad:
                     errors.append(f"triplet {t.get('triplet_id')}: tier/op/negative-kind mismatch with combo/config")
             if len(c_trips) != len(neg_ids):
@@ -2066,15 +2450,24 @@ def validate(dataset_dir: Path) -> list[str]:
         "by_role_tier": {f"{r}|{tier}": n for (r, tier), n in sorted(Counter((t.get("source_role"), t.get("positive_tier")) for t in triplets).items())},
         "by_negative_complexity": dict(Counter(t.get("negative_complexity") for t in triplets)),
         "by_negative_kind": dict(Counter(
-            "llm_pending_audit" if isinstance(t.get("llm_negative"), dict) else "deterministic_gold"
+            "llm_pending_audit" if isinstance(t.get("llm_negative"), dict)
+            else ("rtt_pending_audit" if isinstance(t.get("rtt_negative"), dict) else "deterministic_gold")
             for t in triplets
         )),
         "llm_negative_triplets": sum(1 for t in triplets if isinstance(t.get("llm_negative"), dict)),
+        "rtt_negative_triplets": sum(1 for t in triplets if isinstance(t.get("rtt_negative"), dict)),
         "by_negative_error_count": {
-            str(k): v for k, v in sorted(Counter(len(t.get("negative_ops") or [t.get("negative_op")]) for t in triplets).items())
+            str(k): v for k, v in sorted(Counter(
+                int(t["negative_injected_error_count"]) for t in triplets
+                if isinstance(t.get("negative_injected_error_count"), int)
+                and not isinstance(t.get("negative_injected_error_count"), bool)
+            ).items())
         },
     }
-    required_count_keys = [k for k in actual_counts if not k.startswith(("by_negative_kind", "llm_negative_triplets"))]
+    required_count_keys = [
+        k for k in actual_counts
+        if not k.startswith(("by_negative_kind", "llm_negative_triplets", "rtt_negative_triplets"))
+    ]
     for key in required_count_keys:
         if scounts.get(key) != actual_counts[key]:
             errors.append(f"manifest sampling.counts.{key} != actual triplets")
@@ -2082,13 +2475,27 @@ def validate(dataset_dir: Path) -> list[str]:
         if key in scounts or new_llm_schema:
             if scounts.get(key) != actual_counts[key]:
                 errors.append(f"manifest sampling.counts.{key} != actual triplets")
+    if "rtt_negative_triplets" in scounts or rtt_cfg_present:
+        if scounts.get("rtt_negative_triplets") != actual_counts["rtt_negative_triplets"]:
+            errors.append("manifest sampling.counts.rtt_negative_triplets != actual triplets")
     if samp.get("multi_negatives_per_positive") != mnegpp:
         errors.append("manifest sampling.multi_negatives_per_positive != config.multi_negatives_per_positive")
+    if "rtt_negatives_per_positive" in samp or rtt_cfg_present:
+        if samp.get("rtt_negatives_per_positive") != rttnegpp_cfg:
+            errors.append("manifest sampling.rtt_negatives_per_positive != config.rtt_negatives_per_positive")
     combos_all = [c for p in pairs for c in (p.get("combos") or [])]
+    new_fallback_schema = bool(combos_all and any("rtt" in (c.get("quota") or {}) for c in combos_all))
     exp_fallbacks = {
         "single_filling_multi_quota": sum(int(c.get("fallback_single_for_multi") or 0) for c in combos_all),
         "multi_filling_single_quota": sum(int(c.get("fallback_multi_for_single") or 0) for c in combos_all),
     }
+    if new_fallback_schema:
+        exp_fallbacks.update({
+            "rtt_filling_multi_quota": sum(int(c.get("fallback_rtt_for_multi") or 0) for c in combos_all),
+            "rtt_filling_single_quota": sum(int(c.get("fallback_rtt_for_single") or 0) for c in combos_all),
+            "single_filling_rtt_quota": sum(int(c.get("fallback_single_for_rtt") or 0) for c in combos_all),
+            "multi_filling_rtt_quota": sum(int(c.get("fallback_multi_for_rtt") or 0) for c in combos_all),
+        })
     if samp.get("quota_fallbacks") != exp_fallbacks:
         errors.append(f"manifest sampling.quota_fallbacks != sum of combo fallbacks ({exp_fallbacks})")
     if samp.get("source_pair_counts") != {lg: sum(1 for p in pairs if p.get("source_lang") == lg) for lg in languages}:
@@ -2100,7 +2507,8 @@ def validate(dataset_dir: Path) -> list[str]:
     counts = manifest.get("counts") or {}
     pert_rows_c = [r for r in rows if r.get("candidate_kind") == "perturbed"]
     llm_rows_c = [r for r in rows if r.get("candidate_kind") == "llm_perturbed"]
-    neg_rows_c = [*pert_rows_c, *llm_rows_c]
+    rtt_rows_c = [r for r in rows if r.get("candidate_kind") == "rtt_perturbed"]
+    neg_rows_c = [*pert_rows_c, *llm_rows_c, *rtt_rows_c]
     actual_c = {
         "total_anchors": len(anchors), "total_documents": len(docs),
         "total_candidates": len(rows), "total_triplets": len(triplets),
@@ -2113,7 +2521,10 @@ def validate(dataset_dir: Path) -> list[str]:
         "by_perturbation": dict(Counter(r.get("perturbation") for r in neg_rows_c)),
         "by_complexity": dict(Counter(r.get("complexity") for r in neg_rows_c)),
         "by_error_count": {
-            str(k): v for k, v in sorted(Counter(int(r.get("n_injected_errors", 0)) for r in neg_rows_c).items())
+            str(k): v for k, v in sorted(Counter(
+                int(r["n_injected_errors"]) for r in neg_rows_c
+                if isinstance(r.get("n_injected_errors"), int) and not isinstance(r.get("n_injected_errors"), bool)
+            ).items())
         },
         "by_triplet_source_lang": actual_counts["by_source_lang"],
         "by_triplet_target_lang": actual_counts["by_target_lang"],
@@ -2132,6 +2543,9 @@ def validate(dataset_dir: Path) -> list[str]:
         "by_base_tier_negatives": dict(Counter(r.get("base_tier") for r in neg_rows_c)),
         "by_triplet_negative_kind": actual_counts["by_negative_kind"],
         "llm_negative_triplets": actual_counts["llm_negative_triplets"],
+        "rtt_perturbed_total": len(rtt_rows_c),
+        "by_base_tier_rtt_perturbed": dict(Counter(r.get("base_tier") for r in rtt_rows_c)),
+        "rtt_negative_triplets": actual_counts["rtt_negative_triplets"],
         "by_group": dict(actual_group_counts),
         "by_triplet_negative_group": dict(Counter(t.get("negative_group") for t in triplets)),
         "by_negative_family": dict(Counter(r.get("negative_family") for r in rows if r.get("negative_family"))),
@@ -2140,10 +2554,13 @@ def validate(dataset_dir: Path) -> list[str]:
         if counts.get(key) != val:
             errors.append(f"manifest counts.{key} != actual")
     group_count_keys = {"by_group", "by_triplet_negative_group", "by_negative_family"}
+    rtt_count_keys = {"rtt_perturbed_total", "by_base_tier_rtt_perturbed", "rtt_negative_triplets"}
     for key, val in new_c.items():
         if key in group_count_keys:
             # Group count keys exist only in grouped datasets; pre-group LLM datasets must still validate.
             required = grouped_schema or key in counts
+        elif key in rtt_count_keys:
+            required = key in counts or rtt_cfg_present
         else:
             required = key in counts or new_llm_schema
         if required and counts.get(key) != val:
@@ -2689,6 +3106,125 @@ def validate(dataset_dir: Path) -> list[str]:
                         errors.append(
                             "manifest negatives.llm_perturbation.call_summary.verification.accepted_row_verifications != row verifications"
                         )
+    # ---- RTT perturbation negatives block ----------------------------------------------------
+    rtt_neg_info = negs.get("rtt_perturbation")
+    if rtt_cfg_present and not isinstance(rtt_neg_info, dict):
+        errors.append("manifest negatives.rtt_perturbation missing")
+    if isinstance(rtt_neg_info, dict):
+        if rtt_cfg_present:
+            if rtt_neg_info.get("config") != rcfg:
+                errors.append("manifest negatives.rtt_perturbation.config != manifest config.rtt_perturbation")
+            if rtt_neg_info.get("enabled") != rtt_enabled:
+                errors.append("manifest negatives.rtt_perturbation.enabled != config.rtt_perturbation.enabled")
+            if rtt_neg_info.get("count") != rtt_count:
+                errors.append("manifest negatives.rtt_perturbation.count != config.rtt_perturbation.count")
+            if rtt_neg_info.get("base_tier") != rtt_base_tier:
+                errors.append("manifest negatives.rtt_perturbation.base_tier != config.rtt_perturbation.base_tier")
+            if rtt_neg_info.get("provider") != "argos":
+                errors.append("manifest negatives.rtt_perturbation.provider must be 'argos'")
+            if rtt_neg_info.get("pivots") != rtt_pivots:
+                errors.append("manifest negatives.rtt_perturbation.pivots != config.rtt_perturbation.pivots")
+        active_rtt = rtt_enabled and rtt_count > 0
+        if rtt_neg_info.get("total_generated") != len(rtt_rows_c):
+            errors.append("manifest negatives.rtt_perturbation.total_generated != actual RTT rows")
+        exp_total_requested = rtt_count * len(docs) if active_rtt else 0
+        if rtt_neg_info.get("total_requested") != exp_total_requested:
+            errors.append(
+                f"manifest negatives.rtt_perturbation.total_requested {rtt_neg_info.get('total_requested')!r} "
+                f"!= {exp_total_requested}"
+            )
+        if rtt_neg_info.get("total_shortfall") != max(0, exp_total_requested - len(rtt_rows_c)):
+            errors.append("manifest negatives.rtt_perturbation.total_shortfall != requested - generated")
+        if rtt_neg_info.get("docs_total") != len(docs):
+            errors.append("manifest negatives.rtt_perturbation.docs_total != document count")
+        if rtt_neg_info.get("docs_covered") != len({str(r.get("doc_id")) for r in rtt_rows_c}):
+            errors.append("manifest negatives.rtt_perturbation.docs_covered != docs with RTT rows")
+        exp_by_pivot = dict(sorted(Counter(str(r.get("perturbation", ""))[4:] for r in rtt_rows_c).items()))
+        exp_by_lang = dict(sorted(Counter(str(r.get("lang")) for r in rtt_rows_c).items()))
+        exp_by_tier = dict(sorted(Counter(str(r.get("base_tier")) for r in rtt_rows_c).items()))
+        if rtt_neg_info.get("by_pivot") != exp_by_pivot:
+            errors.append("manifest negatives.rtt_perturbation.by_pivot != actual RTT rows")
+        if rtt_neg_info.get("by_lang") != exp_by_lang:
+            errors.append("manifest negatives.rtt_perturbation.by_lang != actual RTT rows")
+        if rtt_neg_info.get("by_base_tier") != exp_by_tier:
+            errors.append("manifest negatives.rtt_perturbation.by_base_tier != actual RTT rows")
+        mv = rtt_neg_info.get("model_versions")
+        if not isinstance(mv, dict):
+            errors.append("manifest negatives.rtt_perturbation.model_versions must be an object")
+            mv = {}
+        for r in rtt_rows_c:
+            rmodels = ((r.get("annotations") or {}).get("rtt") or {}).get("models") or {}
+            for dkey, dver in rmodels.items():
+                if mv.get(dkey) != dver:
+                    errors.append(
+                        f"{r.get('record_id')}: RTT model version for {dkey!r} {dver!r} != manifest model_versions {mv.get(dkey)!r}"
+                    )
+        cache_info = rtt_neg_info.get("cache")
+        if not isinstance(cache_info, dict) or any(
+            not isinstance(cache_info.get(k), int) or isinstance(cache_info.get(k), bool) or cache_info.get(k) < 0
+            for k in ("hits", "misses")
+        ):
+            errors.append("manifest negatives.rtt_perturbation.cache hits/misses invalid")
+        rtt_per_doc = rtt_neg_info.get("per_doc")
+        if active_rtt:
+            if not isinstance(rtt_per_doc, dict):
+                errors.append("manifest negatives.rtt_perturbation.per_doc missing")
+                rtt_per_doc = {}
+            if set(rtt_per_doc) != set(doc_by_id):
+                errors.append("manifest negatives.rtt_perturbation.per_doc keys != documents")
+            agg_attempts_check = 0
+            agg_skips_check: Counter = Counter()
+            for did, _d in doc_by_id.items():
+                st = rtt_per_doc.get(did)
+                if not isinstance(st, dict):
+                    errors.append(f"rtt per_doc[{did}]: missing/invalid stats object")
+                    continue
+                rows_doc = [r for r in rtt_rows_c if str(r.get("doc_id")) == did]
+                req = rtt_count
+                gen = len(rows_doc)
+                if st.get("requested") != req:
+                    errors.append(f"rtt per_doc[{did}].requested {st.get('requested')!r} != {req}")
+                if st.get("generated") != gen:
+                    errors.append(f"rtt per_doc[{did}].generated {st.get('generated')!r} != actual {gen}")
+                if st.get("shortfall") != max(0, req - gen):
+                    errors.append(f"rtt per_doc[{did}].shortfall != requested - generated")
+                if st.get("shortfall") != req - gen:
+                    errors.append(f"rtt per_doc[{did}].shortfall negative/invalid")
+                att = st.get("attempts_total")
+                if not isinstance(att, int) or isinstance(att, bool) or att < gen:
+                    errors.append(f"rtt per_doc[{did}].attempts_total invalid (< generated)")
+                    att = gen
+                skips = st.get("skip_counts")
+                if not isinstance(skips, dict) or any(
+                    not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in skips.values()
+                ):
+                    errors.append(f"rtt per_doc[{did}].skip_counts invalid")
+                    skips = {}
+                if sum(int(v) for v in skips.values()) != att - gen:
+                    errors.append(f"rtt per_doc[{did}]: sum(skip_counts) != attempts_total - generated")
+                if sorted(st.get("record_ids") or []) != sorted(str(r.get("record_id")) for r in rows_doc):
+                    errors.append(f"rtt per_doc[{did}].record_ids != actual RTT rows")
+                if not isinstance(st.get("base_record_ids"), list) or not st.get("base_record_ids"):
+                    errors.append(f"rtt per_doc[{did}].base_record_ids missing")
+                agg_attempts_check += att
+                agg_skips_check.update({str(k): int(v) for k, v in skips.items()})
+            if rtt_neg_info.get("attempts_total") != agg_attempts_check:
+                errors.append("manifest negatives.rtt_perturbation.attempts_total != sum(per_doc.attempts_total)")
+            if rtt_neg_info.get("skip_counts") != dict(sorted(agg_skips_check.items())):
+                errors.append("manifest negatives.rtt_perturbation.skip_counts != sum(per_doc.skip_counts)")
+        else:
+            if rtt_rows_c:
+                errors.append("RTT rows present but rtt_perturbation disabled/count=0")
+            if rtt_neg_info.get("per_doc") not in (None, {}):
+                errors.append("rtt per_doc must be empty when disabled/count=0")
+    if rtt_cfg_present:
+        lt = manifest.get("label_trust") or {}
+        if "rtt_generated_pending_audit" not in lt:
+            errors.append("manifest label_trust missing rtt_generated_pending_audit")
+        else:
+            lt_txt = str(lt.get("rtt_generated_pending_audit") or "").lower()
+            if "pending" not in lt_txt or "not gold" not in lt_txt:
+                errors.append("manifest label_trust.rtt_generated_pending_audit must state pending audit and NOT gold")
     if new_llm_schema:
         lt = manifest.get("label_trust") or {}
         if "llm_generated_pending_audit" not in lt:

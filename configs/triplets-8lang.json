@@ -88,12 +88,25 @@
     "seed": 13,
     "verify": true
   },
+  "rtt_perturbation": {
+    "enabled": true,
+    "count": 2,
+    "base_tier": "better",
+    "provider": "argos",
+    "pivots": ["en", "fr"],
+    "min_levenshtein_ratio": 0.01,
+    "max_levenshtein_ratio": 0.35,
+    "min_word_length_ratio": 0.6,
+    "max_word_length_ratio": 1.7,
+    "seed": 13
+  },
   "triplets": {
     "source_roles": ["human", "better"],
     "positive_tiers": ["human", "better"],
     "pairs_per_anchor": 4,
-    "negatives_per_positive": 2,
+    "negatives_per_positive": 3,
     "multi_negatives_per_positive": 1,
+    "rtt_negatives_per_positive": 1,
     "negative_ops": [
       "char_typo",
       "word_drop",

@@ -298,7 +298,9 @@ def test_triplets_config_file_and_validation(tmp_path):
     assert cfg["triplets"]["source_roles"] == ["human", "better"]
     assert cfg["triplets"]["positive_tiers"] == ["human", "better"]
     assert cfg["triplets"]["pairs_per_anchor"] == 4
-    assert cfg["triplets"]["negatives_per_positive"] == 2
+    assert cfg["triplets"]["negatives_per_positive"] == 3
+    assert cfg["triplets"]["multi_negatives_per_positive"] == 1
+    assert cfg["triplets"]["rtt_negatives_per_positive"] == 1
     assert "untranslated_insert" not in cfg["triplets"]["negative_ops"]
     assert set(cfg["triplets"]["negative_ops"]) <= set(triplets.PERTURBATIONS)
     assert cfg["llm"]["backend"] == "openai"
@@ -307,6 +309,16 @@ def test_triplets_config_file_and_validation(tmp_path):
     assert cfg["llm"]["improve_max_output_tokens"] == 8000
     assert cfg["llm"]["max_semantic_retries"] == 2
     assert cfg["output"]["out_dir"] is None
+    assert cfg["llm_perturbation"]["enabled"] is True
+    assert cfg["llm_perturbation"]["counts"] == {"1": 140, "2": 70}
+    assert cfg["llm_perturbation"]["base_tier"] == "better"
+    assert cfg["llm_perturbation"]["verify"] is True
+    assert len(cfg["llm_perturbation"]["ops"]) == 21
+    assert cfg["rtt_perturbation"] == {
+        "enabled": True, "count": 2, "base_tier": "better", "provider": "argos",
+        "pivots": ["en", "fr"], "min_levenshtein_ratio": 0.01, "max_levenshtein_ratio": 0.35,
+        "min_word_length_ratio": 0.6, "max_word_length_ratio": 1.7, "seed": 13,
+    }
 
     def _bad(**mut):
         base = {
@@ -357,6 +369,40 @@ def test_triplets_config_file_and_validation(tmp_path):
         triplets.load_triplets_config(_bad(**{"llm.improve_max_output_tokens": 0}))
     with pytest.raises(ValueError, match="max_words"):
         triplets.load_triplets_config(_bad(**{"acquisition.min_words": 500, "acquisition.max_words": 100}))
+    # RTT config + quota validation
+    default_rtt = triplets.load_triplets_config(_bad())["rtt_perturbation"]
+    assert default_rtt["enabled"] is False and default_rtt["count"] == 0
+    assert default_rtt["base_tier"] == "better" and default_rtt["provider"] == "argos"
+    assert default_rtt["pivots"] == ["en", "fr"]
+    assert triplets.load_triplets_config(_bad())["triplets"]["rtt_negatives_per_positive"] == 0
+    rtt_bad = [
+        ({"bogus": 1}, "unknown rtt_perturbation config key"),
+        ({"enabled": "yes"}, "enabled must be a boolean"),
+        ({"count": -1}, "count must be an integer >= 0"),
+        ({"count": True}, "count must be an integer >= 0"),
+        ({"base_tier": "all"}, "base_tier must be one of"),
+        ({"provider": "google"}, "provider must be 'argos'"),
+        ({"pivots": []}, "pivots must be a non-empty list"),
+        ({"pivots": ["en", "en"]}, "pivots contains duplicates"),
+        ({"pivots": ["en", "xx"]}, "unknown rtt_perturbation pivot"),
+        ({"min_levenshtein_ratio": -0.1}, "min_levenshtein_ratio must be a number in \\[0, 1\\]"),
+        ({"max_levenshtein_ratio": 1.2}, "max_levenshtein_ratio must be a number in \\[0, 1\\]"),
+        ({"min_levenshtein_ratio": 0.5, "max_levenshtein_ratio": 0.4}, "min_levenshtein_ratio must be <= max_levenshtein_ratio"),
+        ({"min_word_length_ratio": 0}, "min_word_length_ratio must be a positive number"),
+        ({"max_word_length_ratio": -1}, "max_word_length_ratio must be a positive number"),
+        ({"min_word_length_ratio": 2.0, "max_word_length_ratio": 1.0}, "min_word_length_ratio must be <= max_word_length_ratio"),
+        ({"seed": "13"}, "seed must be an integer or null"),
+    ]
+    for patch, match in rtt_bad:
+        with pytest.raises(ValueError, match=match):
+            triplets.load_triplets_config(_bad(rtt_perturbation=patch))
+    with pytest.raises(ValueError, match="rtt_negatives_per_positive"):
+        triplets.load_triplets_config(_bad(**{"triplets.rtt_negatives_per_positive": -1}))
+    with pytest.raises(ValueError, match="cannot exceed negatives_per_positive"):
+        triplets.load_triplets_config(_bad(**{
+            "triplets.negatives_per_positive": 2, "triplets.multi_negatives_per_positive": 2,
+            "triplets.rtt_negatives_per_positive": 1,
+        }))
 
     # improve system prompts carry the language names for all 8 languages
     for code, name in (("fr", "French"), ("de", "German"), ("pt", "Portuguese"), ("es", "Spanish"),
@@ -1314,13 +1360,14 @@ def test_triplet_negative_quota_and_fallbacks():
     fr_pair = next(pm for pm in pairs_meta if pm["target_lang"] == "fr")
     human_combo = next(c for c in fr_pair["combos"] if c["positive_tier"] == "human")
     better_combo = next(c for c in fr_pair["combos"] if c["positive_tier"] == "better")
-    assert human_combo["quota"] == {"multi": 1, "single": 1}
-    assert human_combo["available"] == {"multi": 3, "single": 3}
-    assert human_combo["selected"] == {"multi": 1, "single": 1}
+    assert human_combo["quota"] == {"multi": 1, "single": 1, "rtt": 0}
+    assert human_combo["available"] == {"multi": 3, "single": 3, "rtt": 0}
+    assert human_combo["selected"] == {"multi": 1, "single": 1, "rtt": 0}
     assert human_combo["fallback_single_for_multi"] == 0 and human_combo["fallback_multi_for_single"] == 0
+    assert human_combo["fallback_rtt_for_multi"] == 0 and human_combo["fallback_rtt_for_single"] == 0
     assert sorted(human_combo["negative_complexities"]) == ["multi", "single"]
-    assert better_combo["available"] == {"multi": 2, "single": 0}
-    assert better_combo["selected"] == {"multi": 2, "single": 0}
+    assert better_combo["available"] == {"multi": 2, "single": 0, "rtt": 0}
+    assert better_combo["selected"] == {"multi": 2, "single": 0, "rtt": 0}
     assert better_combo["fallback_multi_for_single"] == 1 and better_combo["fallback_single_for_multi"] == 0
     de_pair = next(pm for pm in pairs_meta if pm["target_lang"] == "de")
     # en->de: no better positive tier (no better row for de), human combo skipped due to <2 negatives
@@ -1345,7 +1392,7 @@ def test_triplet_negative_quota_and_fallbacks():
     negs2 = [n for n in negs if not (n["lang"] == "fr" and n["base_tier"] == "human" and n["complexity"] == "multi")]
     trips2, pairs_meta2, _ = triplets.build_triplets(anchors, langs, [pairs[0]], human_by_id, better_by_id, negs2, cfg, 13)
     hc2 = next(c for c in pairs_meta2[0]["combos"] if c["positive_tier"] == "human")
-    assert hc2["selected"] == {"multi": 0, "single": 2}
+    assert hc2["selected"] == {"multi": 0, "single": 2, "rtt": 0}
     assert hc2["fallback_single_for_multi"] == 1 and hc2["fallback_multi_for_single"] == 0
 
 
@@ -1662,7 +1709,11 @@ def test_triplets_build_e2e_counts_mode_and_validator(tmp_path, monkeypatch):
     assert len(trips) == 50
     assert manifest["sampling"]["counts"]["by_negative_complexity"] == {"multi": 25, "single": 25}
     assert manifest["sampling"]["counts"]["by_negative_error_count"] == {"1": 25, "2": 25}
-    assert manifest["sampling"]["quota_fallbacks"] == {"single_filling_multi_quota": 0, "multi_filling_single_quota": 0}
+    assert manifest["sampling"]["quota_fallbacks"] == {
+        "single_filling_multi_quota": 0, "multi_filling_single_quota": 0,
+        "rtt_filling_multi_quota": 0, "rtt_filling_single_quota": 0,
+        "single_filling_rtt_quota": 0, "multi_filling_rtt_quota": 0,
+    }
     for t in trips:
         assert t["negative_ops"] and t["negative_op"] == "+".join(t["negative_ops"]) if t["negative_complexity"] == "multi" else t["negative_op"] == t["negative_ops"][0]
     report = (out / "REPORT.md").read_text(encoding="utf-8")
