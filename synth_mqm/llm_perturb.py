@@ -348,15 +348,19 @@ def single_edit_region(original: str, edited: str) -> tuple[int, int, int, int]:
     return o_s, o_e, e_s, e_e
 
 
+_MAX_WORD_INTERNAL_BRIDGE = 2
+
+
 def find_edit_hunks(original: str, edited: str) -> list[tuple[int, int, int, int]]:
     """Return changed hunks as (orig_start, orig_end, edit_start, edit_end).
 
     Uses difflib opcodes. Non-equal opcodes separated only by equal blocks containing no
     alphanumeric characters (e.g. punctuation/whitespace bridges, including phrase replacements
-    like `very good` -> `quite bad` split at the space) or by an equal block that is one shared
-    word-internal fragment (e.g. `committee` -> `panel` split around the shared `e`) are merged
-    into one edit. Changed hunks separated by equal text containing alphanumeric characters across
-    a word boundary are distinct/disjoint edits and are rejected by the single-edit validator.
+    like `very good` -> `quite bad` split at the space), or by a **short** bounded word-internal
+    equal fragment of at most 2 characters on each side (e.g. `committee` -> `panel` split around
+    the shared `e`), are merged into one edit. Long equal alphanumeric/CJK bridges across a word
+    boundary are NOT merged: changed hunks separated by such text are distinct/disjoint edits and
+    are rejected by the single-edit validator.
     """
     hunks: list[tuple[int, int, int, int]] = []
     sm = difflib.SequenceMatcher(None, original, edited, autojunk=False)
@@ -372,6 +376,8 @@ def find_edit_hunks(original: str, edited: str) -> list[tuple[int, int, int, int
             no_alnum_bridge = not any(ch.isalnum() for ch in between_orig)
             single_word_bridge = bool(
                 between_orig and between_edit
+                and len(between_orig) <= _MAX_WORD_INTERNAL_BRIDGE
+                and len(between_edit) <= _MAX_WORD_INTERNAL_BRIDGE
                 and all(_is_word_char(c) for c in between_orig)
                 and all(_is_word_char(c) for c in between_edit)
             )

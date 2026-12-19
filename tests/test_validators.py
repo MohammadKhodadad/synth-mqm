@@ -325,6 +325,53 @@ def test_metadoceval_single_hunk_rejects_disjoint_edits():
     assert info3["qc_checks"]["single_hunk"] is True and info3["qc_checks"]["hunk_count"] == 1
 
 
+def test_metadoceval_single_hunk_cjk_long_bridge_rejected_but_short_edit_accepted():
+    # zh: two distant single-character changes (no punctuation between them) must NOT merge via
+    # the bounded word-internal bridge rule, even though the Levenshtein ratio is small.
+    zh = "委员会发布了关于生产成本的详细报告并且提到了旧工厂"
+    zh_distant = "X" + zh[1:-1] + "Y"
+    ok_zh, problems_zh, _ = validate_llm_perturb_payload(
+        "terminology_substitution", zh,
+        {"edited_sentence": zh_distant, "note": "x", "skip": False, "reason": None},
+    )
+    assert not ok_zh and any("disjoint" in p for p in problems_zh), problems_zh
+    # a local short contiguous phrase edit in zh is still accepted as one hunk
+    zh_local = zh.replace("生产成本", "制造费用")
+    ok_zh_local, problems_zh_local, info_zh_local = validate_llm_perturb_payload(
+        "terminology_substitution", zh,
+        {"edited_sentence": zh_local, "note": "x", "skip": False, "reason": None},
+    )
+    assert ok_zh_local, problems_zh_local
+    assert info_zh_local["edit_shape"] == "replacement"
+    assert info_zh_local["qc_checks"]["single_hunk"] is True
+
+    # ja: two distant single-character changes separated by a long CJK bridge are rejected
+    ja = "委員会は生産コストに関する詳細な報告書を発表し古い工場に言及した"
+    ja_distant = "X" + ja[1:-1] + "Y"
+    ok_ja, problems_ja, _ = validate_llm_perturb_payload(
+        "tense_consistency", ja,
+        {"edited_sentence": ja_distant, "note": "x", "skip": False, "reason": None},
+    )
+    assert not ok_ja and any("disjoint" in p for p in problems_ja), problems_ja
+    # a local short phrase replacement in ja is accepted (internal equal fragments are <= 2 chars)
+    ja_local = ja.replace("詳細な", "簡単な")
+    ok_ja_local, problems_ja_local, info_ja_local = validate_llm_perturb_payload(
+        "tense_consistency", ja,
+        {"edited_sentence": ja_local, "note": "x", "skip": False, "reason": None},
+    )
+    assert ok_ja_local, problems_ja_local
+    assert info_ja_local["edit_shape"] == "replacement"
+    assert info_ja_local["qc_checks"]["single_hunk"] is True
+    # legitimate short word-internal Latin split (committee -> panel) still merges
+    latin = "The committee published a detailed report about production costs."
+    ok_lat, problems_lat, info_lat = validate_llm_perturb_payload(
+        "antonym", latin,
+        {"edited_sentence": latin.replace("committee", "panel"), "note": "x", "skip": False, "reason": None},
+    )
+    assert ok_lat, problems_lat
+    assert info_lat["qc_checks"]["single_hunk"] is True and info_lat["qc_checks"]["hunk_count"] == 1
+
+
 def test_metadoceval_op_shape_checks_and_skip():
     base = "The committee published a detailed report about production costs in the old factory."
     # pure insertion ops: 1-5 added words, no replacement
