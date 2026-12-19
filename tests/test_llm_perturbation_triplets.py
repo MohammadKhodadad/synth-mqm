@@ -1380,3 +1380,122 @@ def test_validator_llm_replay_rejects_reediting_previously_edited_sentence(tmp_p
     _write_jsonl(d / "candidates.jsonl", rows)
     verrs = validator.validate(d)
     assert any("overlaps previously edited sentence interval" in e for e in verrs), verrs[:10]
+
+
+def test_llm_base_tier_both_and_human_full_datasets_validate(tmp_path, monkeypatch):
+    ops = ["negation", "unit_substitution"]
+    counts = {"1": "all", "2": "all"}
+    fixture = _write_llm_replay_fixture(tmp_path, anchors_n=1, ops=ops, counts=counts)
+
+    def _patch(base_tier):
+        patched = _llm_e2e_patch()
+        patched["llm_perturbation"] = _llm_cfg(ops, counts, enabled=True, seed=13, base_tier=base_tier)
+        return patched
+
+    validator = _load_validator()
+
+    # base_tier="both": non-English docs may (and do) use both human and better bases.
+    out_both = _build_toy(tmp_path, monkeypatch, anchors_n=1, fixture=fixture, build_dir="out_both",
+                          patch=_patch("both"))
+    m_both = json.loads((out_both / "manifest.json").read_text(encoding="utf-8"))
+    rows_both = _jsonl(out_both / "candidates.jsonl")
+    llm_both = [r for r in rows_both if r["candidate_kind"] == "llm_perturbed"]
+    assert m_both["config"]["llm_perturbation"]["base_tier"] == "both"
+    assert m_both["negatives"]["llm_perturbation"]["base_tier"] == "both"
+    # 8 human bases (all languages incl. en) + 6 accepted non-English better bases (ja rejected) = 14
+    assert m_both["negatives"]["llm_perturbation"]["base_rows_total"] == 14
+    aid = llm_both[0]["anchor_id"]
+    used_both = {(r["lang"], r["base_tier"]) for r in llm_both}
+    assert ("en", "human") in used_both
+    assert ("fr", "human") in used_both and ("fr", "better") in used_both
+    assert not any(lg == "en" and tier == "better" for lg, tier in used_both)
+    assert {r["base_record_id"] for r in llm_both if r["lang"] == "fr"} == {
+        f"{aid}:fr:human", f"{aid}:fr:better"
+    }
+    assert validator.validate(out_both) == [], validator.validate(out_both)[:10]
+
+    # base_tier="human": only human bases (all 8 languages incl. English), no better-base rows.
+    out_human = _build_toy(tmp_path, monkeypatch, anchors_n=1, fixture=fixture, build_dir="out_human",
+                           patch=_patch("human"))
+    m_human = json.loads((out_human / "manifest.json").read_text(encoding="utf-8"))
+    rows_human = _jsonl(out_human / "candidates.jsonl")
+    llm_human = [r for r in rows_human if r["candidate_kind"] == "llm_perturbed"]
+    assert m_human["config"]["llm_perturbation"]["base_tier"] == "human"
+    assert m_human["negatives"]["llm_perturbation"]["base_rows_total"] == 8
+    assert llm_human and all(r["base_tier"] == "human" for r in llm_human)
+    assert {r["lang"] for r in llm_human} == set(LANGS)
+    assert validator.validate(out_human) == [], validator.validate(out_human)[:10]
+
+    # Tamper both: English row switched to an ineligible better base.
+    d = tmp_path / "both_en_better_tamper"
+    shutil.copytree(out_both, d)
+    rows = _jsonl(d / "candidates.jsonl")
+    en_row = next(r for r in rows if r["candidate_kind"] == "llm_perturbed" and r["lang"] == "en")
+    en_row["base_tier"] = "better"
+    en_row["base_record_id"] = f"{en_row['anchor_id']}:en:better"
+    _write_jsonl(d / "candidates.jsonl", rows)
+    errs = validator.validate(d)
+    assert any("better-base LLM negative row must NOT exist for English" in e for e in errs), errs[:5]
+    assert any("ineligible under llm_perturbation.base_tier='both'" in e for e in errs), errs[:5]
+
+    # Tamper human: non-English row switched to a better base (ineligible under "human").
+    d = tmp_path / "human_row_better_tamper"
+    shutil.copytree(out_human, d)
+    rows = _jsonl(d / "candidates.jsonl")
+    row = next(r for r in rows if r["candidate_kind"] == "llm_perturbed" and r["lang"] == "fr")
+    row["base_tier"] = "better"
+    row["base_record_id"] = f"{row['anchor_id']}:fr:better"
+    _write_jsonl(d / "candidates.jsonl", rows)
+    errs = validator.validate(d)
+    assert any("ineligible under llm_perturbation.base_tier='human'" in e for e in errs), errs[:5]
+
+
+def test_validator_pre_group_llm_dataset_without_groups_validates(tmp_path, monkeypatch):
+    ops = ["negation", "unit_substitution"]
+    counts = {"1": "all", "2": "all"}
+    fixture = _write_llm_replay_fixture(tmp_path, anchors_n=1, ops=ops, counts=counts)
+    patch = _llm_e2e_patch()
+    patch["llm_perturbation"] = _llm_cfg(ops, counts, enabled=True, seed=13, base_tier="better")
+    out = _build_toy(tmp_path, monkeypatch, anchors_n=1, fixture=fixture, build_dir="out_grouped_llm",
+                     patch=patch)
+    validator = _load_validator()
+    assert validator.validate(out) == []
+
+    pre = tmp_path / "out_pregroup_llm"
+    shutil.copytree(out, pre)
+    rows = _jsonl(pre / "candidates.jsonl")
+    for r in rows:
+        r.pop("group", None)
+        r.pop("negative_family", None)
+    _write_jsonl(pre / "candidates.jsonl", rows)
+    trips = _jsonl(pre / "triplets.jsonl")
+    for t in trips:
+        t.pop("negative_group", None)
+    _write_jsonl(pre / "triplets.jsonl", trips)
+    docs = _jsonl(pre / "documents.jsonl")
+    for d in docs:
+        d.pop("group_counts", None)
+    _write_jsonl(pre / "documents.jsonl", docs)
+    shutil.rmtree(pre / "subsets")
+    manifest = json.loads((pre / "manifest.json").read_text(encoding="utf-8"))
+    manifest.pop("groups", None)
+    for key in ("by_group", "by_triplet_negative_group", "by_negative_family"):
+        manifest["counts"].pop(key, None)
+    for d in manifest["docs"]:
+        d.pop("group_counts", None)
+    for rel in [k for k in manifest["files"] if k.startswith("subsets/")]:
+        manifest["files"].pop(rel)
+    (pre / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    _resync_manifest_files(pre)
+
+    errs = validator.validate(pre)
+    assert errs == [], errs[:10]
+
+    # Prior new_llm_schema count keys remain required when llm_perturbation is configured.
+    bad = tmp_path / "out_pregroup_missing_llm_key"
+    shutil.copytree(pre, bad)
+    manifest_bad = json.loads((bad / "manifest.json").read_text(encoding="utf-8"))
+    manifest_bad["counts"].pop("llm_perturbed_total")
+    (bad / "manifest.json").write_text(json.dumps(manifest_bad, ensure_ascii=False), encoding="utf-8")
+    errs_bad = validator.validate(bad)
+    assert any("manifest counts.llm_perturbed_total != actual" in e for e in errs_bad), errs_bad[:5]

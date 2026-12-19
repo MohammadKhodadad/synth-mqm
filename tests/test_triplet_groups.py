@@ -214,6 +214,15 @@ def test_validator_group_subset_and_document_group_tamper_cases(tmp_path, monkey
     assert not any("sha256 mismatch" in e for e in errs), errs[:5]
     assert any("group_record_ids != actual candidate rows" in e for e in errs), errs[:5]
 
+    d = _copy("grp_doc_groups_extra_key_later_row")
+    dg = _jsonl(d / "subsets" / "document_groups.jsonl")
+    dg[1]["unexpected_extra_key"] = "bad"
+    _write_jsonl(d / "subsets" / "document_groups.jsonl", dg)
+    _resync(d)
+    errs = validator.validate(d)
+    assert not any("sha256 mismatch" in e for e in errs), errs[:5]
+    assert any("document_groups.jsonl row 1" in e and "unexpected key(s)" in e for e in errs), errs[:5]
+
     # 5. manifest groups counts / files tamper
     d = _copy("grp_manifest_counts")
     manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))

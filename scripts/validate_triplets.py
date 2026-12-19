@@ -1063,7 +1063,15 @@ def validate(dataset_dir: Path) -> list[str]:
     else:
         eligible_bases_llm = [_better_by_doc_llm.get(str(h.get("doc_id")), h) for h in _human_rows_llm]
     llm_base_ids = [str(r.get("record_id")) for r in eligible_bases_llm]
-    expected_llm_base_by_doc = {str(r.get("doc_id")): r for r in eligible_bases_llm}
+    # A document can have multiple eligible bases (base_tier="both": human + better), so keep all
+    # allowed base rows per document rather than collapsing to one.
+    expected_llm_bases_by_doc: dict[str, list[dict[str, Any]]] = {}
+    for _b in eligible_bases_llm:
+        expected_llm_bases_by_doc.setdefault(str(_b.get("doc_id")), []).append(_b)
+    expected_llm_base_ids_by_doc = {
+        did: {str(b.get("record_id")) for b in bases}
+        for did, bases in expected_llm_bases_by_doc.items()
+    }
     for i, r in enumerate(rows):
         rid = r.get("record_id", f"row[{i}]")
         if rid in row_by_id:
@@ -1356,18 +1364,25 @@ def validate(dataset_dir: Path) -> list[str]:
             if lg == "en" and tier == "better":
                 errors.append(f"{rid}: better-base LLM negative row must NOT exist for English")
             if not llm_legacy_eligibility:
-                exp_base_row = expected_llm_base_by_doc.get(str(r.get("doc_id")))
-                if exp_base_row is None:
+                _doc_id_llm = str(r.get("doc_id"))
+                _allowed_llm = expected_llm_bases_by_doc.get(_doc_id_llm)
+                if not _allowed_llm:
                     errors.append(
                         f"{rid}: llm_perturbed row has no eligible base under "
                         f"llm_perturbation.base_tier={llm_base_tier!r}"
                     )
-                elif tier != exp_base_row.get("base_tier") or r.get("base_record_id") != exp_base_row.get("record_id"):
-                    errors.append(
-                        f"{rid}: llm_perturbed base_tier {tier!r}/base {r.get('base_record_id')!r} ineligible under "
-                        f"llm_perturbation.base_tier={llm_base_tier!r}; expected "
-                        f"{exp_base_row.get('base_tier')!r}/{exp_base_row.get('record_id')!r} for doc {r.get('doc_id')}"
-                    )
+                else:
+                    _allowed_ids = expected_llm_base_ids_by_doc.get(_doc_id_llm, set())
+                    _allowed_tiers = {str(b.get("base_tier")) for b in _allowed_llm}
+                    if r.get("base_record_id") not in _allowed_ids or tier not in _allowed_tiers:
+                        _allowed_desc = sorted(
+                            f"{b.get('base_tier')}/{b.get('record_id')}" for b in _allowed_llm
+                        )
+                        errors.append(
+                            f"{rid}: llm_perturbed base_tier {tier!r}/base {r.get('base_record_id')!r} ineligible under "
+                            f"llm_perturbation.base_tier={llm_base_tier!r}; allowed for doc {_doc_id_llm}: "
+                            f"{_allowed_desc}"
+                        )
             if cfg.get("no_llm"):
                 errors.append(f"{rid}: llm_perturbed row present in a --no-llm build")
             if not llm_enabled:
@@ -1669,9 +1684,15 @@ def validate(dataset_dir: Path) -> list[str]:
                 "doc_id", "anchor_id", "lang", "source_title", "topic", "title", "url", "revision_id",
                 "timestamp", "retrieved_at", "pageid", "text", "stats", "is_anchor_lang", "schema_version",
             )
+            allowed_dg_keys = set(doc_meta_keys) | {"group_counts", "group_record_ids"}
             for idx, dg in enumerate(dg_rows):
                 doc = docs[idx] if idx < len(docs) else {}
                 did = str(dg.get("doc_id"))
+                extras_dg_keys = set(dg) - allowed_dg_keys
+                if extras_dg_keys:
+                    errors.append(
+                        f"document_groups.jsonl row {idx} ({did}): unexpected key(s): {sorted(extras_dg_keys)}"
+                    )
                 if did != str(doc.get("doc_id")):
                     errors.append(f"document_groups.jsonl row {idx}: doc_id {did!r} != documents.jsonl order")
                     continue
@@ -1683,9 +1704,6 @@ def validate(dataset_dir: Path) -> list[str]:
                 exp_ids = {g: list(expected_doc_group_ids.get(did, {}).get(g, [])) for g in CANDIDATE_GROUPS}
                 if dg.get("group_record_ids") != exp_ids:
                     errors.append(f"document_groups.jsonl doc {did}: group_record_ids != actual candidate rows")
-            extras_dg_keys = set(dg_rows[0]) - set(doc_meta_keys) - {"group_counts", "group_record_ids"} if dg_rows else set()
-            if extras_dg_keys:
-                errors.append(f"document_groups.jsonl has unexpected key(s): {sorted(extras_dg_keys)}")
     # ---- triplets ----------------------------------------------------------------------------
     seen_tid: set[str] = set()
     anchor_by_triplet: dict[str, str] = {}
@@ -2121,10 +2139,15 @@ def validate(dataset_dir: Path) -> list[str]:
     for key, val in actual_c.items():
         if counts.get(key) != val:
             errors.append(f"manifest counts.{key} != actual")
+    group_count_keys = {"by_group", "by_triplet_negative_group", "by_negative_family"}
     for key, val in new_c.items():
-        if key in counts or new_llm_schema or grouped_schema:
-            if counts.get(key) != val:
-                errors.append(f"manifest counts.{key} != actual")
+        if key in group_count_keys:
+            # Group count keys exist only in grouped datasets; pre-group LLM datasets must still validate.
+            required = grouped_schema or key in counts
+        else:
+            required = key in counts or new_llm_schema
+        if required and counts.get(key) != val:
+            errors.append(f"manifest counts.{key} != actual")
 
     # ---- manifest negatives block ------------------------------------------------------------
     negs = manifest.get("negatives") or {}
