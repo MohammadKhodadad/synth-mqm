@@ -122,7 +122,7 @@ DEFAULT_NEGATIVE_OPS = [
     "unrelated_insert",
 ]
 EXCLUDED_NEGATIVE_OPS = {"untranslated_insert": "source-language-specific across arbitrary language pairs; not supported in the triplet pipeline"}
-KIND_ORDER = {"human": 0, "better": 1, "perturbed": 2}
+KIND_ORDER = {"human": 0, "better": 1, "perturbed": 2, "llm_perturbed": 3, "mt_perturbed": 4}
 ALLOWED_EVAL_STRATA = (
     "source_role", "positive_tier", "negative_complexity", "source_lang", "target_lang", "negative_op", "anchor_id",
     "direction",
@@ -136,6 +136,72 @@ CANDIDATE_LABEL_STATUS = {
     "better": "agent_claimed_improvement",
     "perturbed": "gold_by_construction",
 }
+# Canonical HF subset / candidate groups in stable order. `negative_translation_model` is a
+# reserved, currently empty group for future translation-model-based negatives (e.g. mt_perturbed).
+CANDIDATE_GROUPS = (
+    "positive",
+    "better",
+    "negative_rule_based",
+    "negative_llm",
+    "negative_translation_model",
+)
+CANDIDATE_GROUP_BY_KIND = {
+    "human": "positive",
+    "better": "better",
+    "perturbed": "negative_rule_based",
+    "llm_perturbed": "negative_llm",
+    "mt_perturbed": "negative_translation_model",
+}
+NEGATIVE_GROUPS = ("negative_rule_based", "negative_llm", "negative_translation_model")
+NEGATIVE_FAMILY_BY_GROUP = {
+    "negative_rule_based": "rule_based",
+    "negative_llm": "llm",
+    "negative_translation_model": "translation_model",
+}
+GROUP_DEFINITIONS: dict[str, dict[str, Any]] = {
+    "positive": {
+        "candidate_kind": "human", "role": "positive", "negative_family": None,
+        "description": "Human Wikipedia translation / English anchor reference (candidate_kind='human'). "
+                       "Includes English anchor human rows; every document has exactly 1 positive row.",
+    },
+    "better": {
+        "candidate_kind": "better", "role": "positive", "negative_family": None,
+        "description": "LLM minimal-edit BETTER improvements (candidate_kind='better'). Non-English languages only; "
+                       "English documents have 0 better rows.",
+    },
+    "negative_rule_based": {
+        "candidate_kinds": ["perturbed"], "negative_family": "rule_based", "role": "negative",
+        "label_status": "gold_by_construction", "gold": True,
+        "description": "Deterministic rule-based perturbations (candidate_kind='perturbed') with gold_by_construction "
+                       "MQM errors/scores.",
+    },
+    "negative_llm": {
+        "candidate_kinds": ["llm_perturbed"], "negative_family": "llm", "role": "negative",
+        "label_status": "llm_generated_pending_audit", "gold": False,
+        "description": "LLM single/multi perturbations with MetaDocEval-inspired QC and optional verifier "
+                       "(candidate_kind='llm_perturbed'); pending audit, never gold_by_construction.",
+    },
+    "negative_translation_model": {
+        "candidate_kinds": ["mt_perturbed"], "negative_family": "translation_model", "role": "negative",
+        "reserved": True,
+        "description": "Reserved group for future translation-model-based negatives (e.g. mt_perturbed, "
+                       "negative_family='translation_model'); 0 rows in this build.",
+    },
+}
+SUBSET_DIR = "subsets"
+DOCUMENT_GROUPS_FILE = "subsets/document_groups.jsonl"
+
+
+def candidate_group_for_kind(kind: Any) -> str | None:
+    return CANDIDATE_GROUP_BY_KIND.get(str(kind)) if kind is not None else None
+
+
+def negative_family_for_group(group: Any) -> str | None:
+    return NEGATIVE_FAMILY_BY_GROUP.get(str(group)) if group is not None else None
+
+
+def subset_path_for_group(group: str) -> str:
+    return f"{SUBSET_DIR}/{group}.jsonl"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "name": "triplets-dataset",
@@ -172,6 +238,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "ops": list(LLM_OPS.keys()),
         "seed": None,
         "verify": True,
+        "base_tier": "better",
     },
     "triplets": {
         "source_roles": ["human", "better"],
@@ -445,7 +512,7 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
     lcfg_raw = cfg.get("llm_perturbation")
     if not isinstance(lcfg_raw, dict):
         raise ValueError("config.llm_perturbation must be a JSON object")
-    allowed_lkeys = {"enabled", "counts", "ops", "seed", "verify"}
+    allowed_lkeys = {"enabled", "counts", "ops", "seed", "verify", "base_tier"}
     bad_lkeys = sorted(set(lcfg_raw) - allowed_lkeys)
     if bad_lkeys:
         raise ValueError(f"unknown llm_perturbation config key(s): {bad_lkeys}")
@@ -455,6 +522,12 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
     lverify = lcfg_raw.get("verify", True)
     if not isinstance(lverify, bool):
         raise ValueError("llm_perturbation.verify must be a boolean")
+    lbase_tier = lcfg_raw.get("base_tier", "better")
+    if not isinstance(lbase_tier, str) or lbase_tier not in ("better", "human", "both"):
+        raise ValueError(
+            "llm_perturbation.base_tier must be one of 'better', 'human', 'both' "
+            f"(default 'better'), got {lbase_tier!r}"
+        )
     lops_raw = lcfg_raw.get("ops")
     if not isinstance(lops_raw, list) or not lops_raw:
         raise ValueError("llm_perturbation.ops must be a non-empty list")
@@ -517,6 +590,7 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
         "ops": lops,
         "seed": int(lseed),
         "verify": lverify,
+        "base_tier": lbase_tier,
     }
 
     # -- evaluation subset sampling -----------------------------------------------------------
@@ -619,7 +693,7 @@ def build_human_rows(anchors: list[dict[str, Any]]) -> list[dict[str, Any]]:
             row = {
                 **_article_fields(a, lang),
                 "record_id": f"{a['anchor_id']}:{lang}:human",
-                "candidate_kind": "human", "role": "anchor" if is_en else "human", "base_tier": "human",
+                "candidate_kind": "human", "group": "positive", "role": "anchor" if is_en else "human", "base_tier": "human",
                 "perturbation": None, "candidate_text": text, "base_text": None,
                 "annotations": ann,
                 "provenance": {
@@ -741,7 +815,7 @@ def run_triplet_improvements(
         row["record_id"] = f"{a['anchor_id']}:{lang}:better"
         row.update(_article_fields(a, lang))
         row.update({
-            "candidate_kind": "better", "base_tier": "better", "perturbation": None, "role": "better",
+            "candidate_kind": "better", "group": "better", "base_tier": "better", "perturbation": None, "role": "better",
             "base_text": doc["text"], "default_text": doc["text"],
             "source_lang": ANCHOR_LANG, "target_lang": lang, "lang_pair": f"{ANCHOR_LANG}2{lang}",
             "source_title": en_doc["title"], "target_title": doc["title"],
@@ -855,7 +929,8 @@ def _build_single_negative_row(
             "revision_id": base["revision_id"], "timestamp": base["timestamp"],
         }}}, lang),
         "record_id": rid,
-        "candidate_kind": "perturbed", "role": "perturbed", "base_tier": tier, "perturbation": op,
+        "candidate_kind": "perturbed", "group": "negative_rule_based", "negative_family": "rule_based",
+        "role": "perturbed", "base_tier": tier, "perturbation": op,
         "perturbation_ops": [op], "n_injected_errors": 1, "complexity": "single",
         "candidate_text": new_text, "base_text": base["candidate_text"], "base_record_id": base["record_id"],
         "annotations": {
@@ -1163,7 +1238,8 @@ def build_multi_negative_rows(
                     "revision_id": base["revision_id"], "timestamp": base["timestamp"],
                 }}}, lang),
                 "record_id": rid,
-                "candidate_kind": "perturbed", "role": "perturbed", "base_tier": tier, "perturbation": op_label,
+                "candidate_kind": "perturbed", "group": "negative_rule_based", "negative_family": "rule_based",
+                "role": "perturbed", "base_tier": tier, "perturbation": op_label,
                 "perturbation_ops": list(ops_chosen), "n_injected_errors": k, "complexity": "multi",
                 "candidate_text": final_text, "base_text": base_text, "base_record_id": base["record_id"],
                 "annotations": {
@@ -1318,7 +1394,8 @@ def _attempt_counts_multi_combo(
                 "revision_id": base["revision_id"], "timestamp": base["timestamp"],
             }}}, lang),
             "record_id": rid,
-            "candidate_kind": "perturbed", "role": "perturbed", "base_tier": tier, "perturbation": combo_label,
+            "candidate_kind": "perturbed", "group": "negative_rule_based", "negative_family": "rule_based",
+            "role": "perturbed", "base_tier": tier, "perturbation": combo_label,
             "perturbation_ops": list(combo), "n_injected_errors": n, "complexity": "multi",
             "candidate_text": final_text, "base_text": base_text, "base_record_id": base["record_id"],
             "annotations": {
@@ -2102,7 +2179,8 @@ def _build_llm_negative_row(
             "revision_id": base["revision_id"], "timestamp": base["timestamp"],
         }}}, lang),
         "record_id": rid,
-        "candidate_kind": "llm_perturbed", "role": "perturbed", "base_tier": tier,
+        "candidate_kind": "llm_perturbed", "group": "negative_llm", "negative_family": "llm",
+        "role": "perturbed", "base_tier": tier,
         "perturbation": perturbation, "perturbation_ops": full_ops,
         "n_injected_errors": n, "complexity": complexity,
         "candidate_text": final_text, "base_text": str(base["candidate_text"]),
@@ -2141,7 +2219,8 @@ def _build_llm_negative_row(
             "selection": "counts",
             "mode": mode,
             "research": [LLM_OPS[o]["research"] for o in raw_ops],
-            "note": "Sequential LLM single-edit composition in canonical ops order on non-English base rows; "
+            "note": "Sequential LLM single-edit composition in canonical ops order on eligible base rows "
+                    "(selected by llm_perturbation.base_tier, including English human/anchor rows); "
                     "each step's sentence is unique/prose-like, context window passed to prompts, deterministic "
                     "MetaDocEval-inspired QC (Levenshtein ratio threshold + op-shape/word-count checks) enforced, "
                     "optional independent verifier checked before acceptance, existing error spans and previously "
@@ -2169,8 +2248,10 @@ def build_llm_perturb_rows(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """LLM single+multi-error negatives in per-error-count (counts) mode.
 
-    Eligible bases are non-English target base rows (`human` for all non-English languages + `better`
-    where present). English base rows are never LLM-perturbed. For each n in `llm_perturbation.counts`:
+    Eligible bases follow `llm_perturbation.base_tier` (default `"better"`: one base per document —
+    the better row when available, else the human row; English uses human since there is no English
+    better row; `"human"` uses only human rows; `"both"` uses human and better rows). For each n in
+    `llm_perturbation.counts`:
     n distinct ops from `llm_perturbation.ops` in canonical configured order (unordered op-subset
     combinations), at most one row per (base, op-subset), no duplicate candidate_text per base across
     base/deterministic/LLM rows. `"all"` attempts every (base, op-subset) once; numeric N samples
@@ -2188,13 +2269,33 @@ def build_llm_perturb_rows(
     lseed = int(lcfg["seed"])
     enabled = bool(lcfg["enabled"])
     verify = bool(lcfg.get("verify", True))
+    base_tier = str(lcfg.get("base_tier", "better"))
+    if base_tier not in ("better", "human", "both"):
+        raise ValueError(
+            f"llm_perturbation.base_tier must be one of 'better', 'human', 'both', got {base_tier!r}"
+        )
     ops_pool = [str(o) for o in lcfg["ops"]]
     counts_cfg = {str(k): lcfg["counts"][k] for k in sorted(lcfg["counts"], key=lambda x: int(x))}
     config_info = {
         "enabled": enabled, "counts": copy.deepcopy(counts_cfg), "ops": list(ops_pool), "seed": lseed,
-        "verify": verify,
+        "verify": verify, "base_tier": base_tier,
     }
-    eligible_bases = [b for b in base_rows if str(b.get("lang")) != ANCHOR_LANG]
+    # Base-row eligibility by configured base_tier. English is now eligible for LLM perturbations
+    # (there is no English BETTER row, so English always uses its human/anchor base row):
+    #  - "better" (default): one base per document — better when available, else human fallback
+    #    (non-English docs use better; English docs and docs missing better use human);
+    #  - "human": only human base rows (all 8 languages);
+    #  - "both": both human and better base rows.
+    human_bases = [b for b in base_rows if str(b.get("base_tier", "human")) == "human"]
+    better_by_doc = {
+        str(b["doc_id"]): b for b in base_rows if str(b.get("base_tier")) == "better"
+    }
+    if base_tier == "human":
+        eligible_bases = list(human_bases)
+    elif base_tier == "both":
+        eligible_bases = [b for b in base_rows if str(b.get("base_tier", "human")) in ("human", "better")]
+    else:
+        eligible_bases = [better_by_doc.get(str(h["doc_id"]), h) for h in human_bases]
     base_ids = [str(b["record_id"]) for b in eligible_bases]
     any_enabled = enabled and not no_llm
 
@@ -2317,11 +2418,11 @@ def build_llm_perturb_rows(
             st = _skeleton(int(k), counts_cfg[k])
             st["exhausted"] = True
             st["shortfall"] = 0 if st["mode"] == "all" else int(st["value"])
-            st["note"] = f"n={k}: no eligible non-English base rows available."
+            st["note"] = f"n={k}: no eligible base rows available for base_tier={base_tier!r}."
             per_n[k] = st
         info = _llm_info(config_info, enabled, no_llm, counts_cfg, ops_pool, lseed, per_n, [],
                          eligible_bases, calls, failures)
-        info["note"] = "no eligible non-English base rows available"
+        info["note"] = f"no eligible base rows available for base_tier={base_tier!r}"
         return [], info
 
     seen_texts_by_base: dict[str, set[str]] = {
@@ -2545,6 +2646,7 @@ def _llm_info(
         "enabled": enabled,
         "no_llm": bool(no_llm),
         "verify": verify,
+        "base_tier": str(config_info.get("base_tier", "better")),
         "mode": "counts",
         "config": config_info,
         "counts": copy.deepcopy(counts_cfg),
@@ -2560,7 +2662,9 @@ def _llm_info(
         "verify_orphaned_accepted_calls": len(verify_orphan_rids),
         "verify_orphaned_request_ids": verify_orphan_rids,
         "call_summary": call_summary,
-        "note": "LLM single/multi perturbations in counts mode: non-English base rows only, n distinct LLM ops "
+        "note": "LLM single/multi perturbations in counts mode: eligible base rows follow "
+                "llm_perturbation.base_tier ('better' = better when available else human, including English "
+                "human/anchor rows; 'human' = human only; 'both' = human and better), n distinct LLM ops "
                 "in canonical configured order (unordered op-subset combinations), n=1 single-edit schema and "
                 "n>=2 sequential single-edit composition with mapped non-overlapping spans and replayable edits; "
                 "MetaDocEval-inspired deterministic QC (per-op character Levenshtein threshold + edit-shape checks) "
@@ -2744,6 +2848,7 @@ def build_triplets(
                         "negative_op": neg["perturbation"],
                         "negative_ops": list(neg.get("perturbation_ops") or [neg["perturbation"]]),
                         "negative_complexity": neg.get("complexity", "single"),
+                        "negative_group": neg.get("group") or candidate_group_for_kind(neg.get("candidate_kind")),
                         "negative_injected_error_count": int(neg.get("n_injected_errors", 1)),
                         "source_text": src_row["candidate_text"],
                         "positive_text": pos_row["candidate_text"],
@@ -3029,7 +3134,8 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
         )
         print(f"[negatives] {len(llm_neg_rows)} LLM perturbed rows (pending audit) = "
               f"{llm_info.get('total_generated_single')} single + {llm_info.get('total_generated_multi')} multi "
-              f"(ops={len(cfg['llm_perturbation']['ops'])}; {llm_summary}; "
+              f"(base_tier={llm_info.get('base_tier')}, eligible_bases={llm_info.get('base_rows_total')}, "
+              f"ops={len(cfg['llm_perturbation']['ops'])}; {llm_summary}; "
               f"orphaned accepted calls={llm_info.get('orphaned_accepted_calls')})", flush=True)
 
     # -- 4. sample pairs + triplets ------------------------------------------------------------
@@ -3205,10 +3311,57 @@ def _write_triplet_outputs(
     docs_out = [_document_public(a, lg) for a in anchors for lg in langs]
     anchors_public = [_anchor_public(a) for a in anchors]
 
+    # ---- canonical candidate groups / per-document group counts / subsets --------------------
+    doc_group_ids: dict[str, dict[str, list[str]]] = {
+        str(d["doc_id"]): {g: [] for g in CANDIDATE_GROUPS} for d in docs_out
+    }
+    group_counts = {g: 0 for g in CANDIDATE_GROUPS}
+    for r in rows:
+        g = r.get("group") or candidate_group_for_kind(r.get("candidate_kind"))
+        if g not in CANDIDATE_GROUPS:
+            continue
+        group_counts[g] += 1
+        did = str(r.get("doc_id"))
+        if did in doc_group_ids:
+            doc_group_ids[did][g].append(str(r.get("record_id")))
+    for d in docs_out:
+        ids = doc_group_ids[str(d["doc_id"])]
+        d["group_counts"] = {g: len(ids[g]) for g in CANDIDATE_GROUPS}
+    per_doc_counts = {
+        g: [int(d["group_counts"].get(g, 0)) for d in docs_out] for g in CANDIDATE_GROUPS
+    }
+
+    def _count_stats(vals: list[int]) -> dict[str, Any]:
+        ss = sorted(int(v) for v in vals)
+        if not ss:
+            return {"min": 0, "median": 0, "max": 0, "total": 0, "mean": 0.0, "docs": 0}
+        return {
+            "min": ss[0], "median": ss[len(ss) // 2], "max": ss[-1], "total": sum(ss),
+            "mean": round(sum(ss) / len(ss), 4), "docs": len(ss),
+        }
+
+    (out_dir / SUBSET_DIR).mkdir(parents=True, exist_ok=True)
+
     def _write_jsonl(fname: str, items: list[dict[str, Any]]) -> None:
         with (out_dir / fname).open("w", encoding="utf-8") as fh:
             for item in items:
                 fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+    subset_files_written: dict[str, str] = {}
+    for g in CANDIDATE_GROUPS:
+        g_rows = [r for r in rows if r.get("group") == g]
+        if g_rows:
+            rel = subset_path_for_group(g)
+            _write_jsonl(rel, g_rows)
+            subset_files_written[g] = rel
+    doc_groups_rows: list[dict[str, Any]] = []
+    for d in docs_out:
+        ids = doc_group_ids[str(d["doc_id"])]
+        rec = dict(d)
+        rec["group_counts"] = {g: len(ids[g]) for g in CANDIDATE_GROUPS}
+        rec["group_record_ids"] = {g: list(ids[g]) for g in CANDIDATE_GROUPS}
+        doc_groups_rows.append(rec)
+    _write_jsonl(DOCUMENT_GROUPS_FILE, doc_groups_rows)
 
     _write_jsonl("documents.jsonl", docs_out)
     _write_jsonl("anchors.jsonl", anchors_public)
@@ -3285,6 +3438,23 @@ def _write_triplet_outputs(
         "llm_pending_audit" if isinstance(t.get("llm_negative"), dict) else "deterministic_gold"
         for t in triplets
     ))
+    trip_neg_group = dict(Counter(t.get("negative_group") for t in triplets))
+    by_negative_family = dict(Counter(r.get("negative_family") for r in rows if r.get("negative_family")))
+    groups_block = {
+        "order": list(CANDIDATE_GROUPS),
+        "definitions": copy.deepcopy(GROUP_DEFINITIONS),
+        "counts": {g: int(group_counts.get(g, 0)) for g in CANDIDATE_GROUPS},
+        "docs_with_items": {g: sum(1 for c in per_doc_counts[g] if c > 0) for g in CANDIDATE_GROUPS},
+        "per_doc_count_stats": {g: _count_stats(per_doc_counts[g]) for g in CANDIDATE_GROUPS},
+        "subset_files": dict(subset_files_written),
+        "document_groups_file": DOCUMENT_GROUPS_FILE,
+        "reserved_empty_groups": [g for g in CANDIDATE_GROUPS if int(group_counts.get(g, 0)) == 0],
+        "note": "Each non-empty group is a Hugging Face subset file (subsets/<group>.jsonl) and an exact "
+                "deterministic-order partition of candidates.jsonl. subsets/document_groups.jsonl has one row per "
+                "document with group_counts and group_record_ids. better excludes English (0 rows per English doc); "
+                "English documents can have negative_llm items from LLM perturbations of their human/anchor base row; "
+                "negative_translation_model is reserved for future translation-model negatives and is empty here.",
+    }
     llm_triplet_count = sum(1 for t in triplets if isinstance(t.get("llm_negative"), dict))
     llm_perturb_calls = [c for c in calls if c.get("kind") == "llm_perturb"]
     llm_perturb_verify_calls = [c for c in calls if c.get("kind") == "llm_perturb_verify"]
@@ -3373,11 +3543,13 @@ def _write_triplet_outputs(
         "docs": [
             {"doc_id": d["doc_id"], "anchor_id": d["anchor_id"], "lang": d["lang"], "title": d["title"],
              "url": d["url"], "revision_id": d["revision_id"], "timestamp": d["timestamp"],
-             "words": d["stats"]["words"], "chars": d["stats"]["chars"], "is_anchor_lang": d["is_anchor_lang"]}
+             "words": d["stats"]["words"], "chars": d["stats"]["chars"], "is_anchor_lang": d["is_anchor_lang"],
+             "group_counts": copy.deepcopy(d.get("group_counts") or {})}
             for d in docs_out
         ],
         "sampling": sampling_info,
         "negatives": negatives_info,
+        "groups": groups_block,
         "better": {
             "expected": expected_better, "accepted": len(better_rows), "rejected": len(better_rejected),
             "accepted_by_lang": better_accepted_by_lang, "rejected_by_lang": better_rejected_by_lang,
@@ -3407,7 +3579,8 @@ def _write_triplet_outputs(
             "gold_by_construction": "deterministic per-error-count perturbations (1..n injected errors; negatives only); "
                                     "error type/severity/span/score fixed by construction — the only rows carrying "
                                     "constructed gold MQM annotations/scores",
-            "llm_generated_pending_audit": "LLM-generated single/multi perturbations (non-English base rows only; negatives "
+            "llm_generated_pending_audit": "LLM-generated single/multi perturbations (eligible base rows per "
+                                           "llm_perturbation.base_tier, including English human/anchor rows; negatives "
                                            "only): requested LLM_OPS type/severity/weight labels with deterministic "
                                            "MetaDocEval-inspired QC (per-op character Levenshtein-ratio threshold, "
                                            "single-edit/op-shape/word-count checks) and optional independent second-pass "
@@ -3422,6 +3595,9 @@ def _write_triplet_outputs(
             "total_candidates": len(rows), "total_triplets": len(triplets),
             "by_candidate_kind": by_kind, "by_label_status": by_status,
             "by_lang": by_lang, "by_anchor": by_anchor,
+            "by_group": {g: int(group_counts.get(g, 0)) for g in CANDIDATE_GROUPS},
+            "by_negative_family": by_negative_family,
+            "by_triplet_negative_group": trip_neg_group,
             "perturbed_total": len(pert_rows_all),
             "llm_perturbed_total": len(llm_rows_all),
             "negatives_total": len(neg_rows_all),
@@ -3443,7 +3619,12 @@ def _write_triplet_outputs(
     manifest["reproduce_args"] = _triplets_reproduce_args(cfg, cfg_path, overrides, backend_kind=backend_name, replay=False)
     manifest["reproduce_args_replay"] = _triplets_reproduce_args(cfg, cfg_path, overrides, backend_kind="replay", replay=True)
     files_info = {}
-    for fname in ("documents.jsonl", "anchors.jsonl", "candidates.jsonl", "triplets.jsonl"):
+    file_order = [
+        "documents.jsonl", "anchors.jsonl", "candidates.jsonl", "triplets.jsonl",
+        *[subset_files_written[g] for g in CANDIDATE_GROUPS if g in subset_files_written],
+        DOCUMENT_GROUPS_FILE,
+    ]
+    for fname in file_order:
         p = out_dir / fname
         files_info[fname] = {"rows": sum(1 for _ in p.open(encoding="utf-8")), "bytes": p.stat().st_size, "sha256": sha256_file(p)}
     manifest["files"] = files_info
@@ -3459,8 +3640,9 @@ def _write_triplet_outputs(
         "acquisition time (plain-text extracts via the MediaWiki API), not CX raw-MT pairs. Changes: non-English human "
         "translations were minimally edited by an LLM (BETTER tier) and all candidate texts were deterministically "
         "perturbed (negative candidates) by this pipeline."
-        + (" Non-English negative candidates also include LLM-perturbed rows (label_status=llm_generated_pending_audit: "
-           "mechanically verified replayable edits/spans with requested LLM error labels, pending audit, not gold)."
+        + (" Negative candidates also include LLM-perturbed rows (label_status=llm_generated_pending_audit: "
+           "mechanically verified replayable edits/spans with requested LLM error labels, pending audit, not gold; "
+           "base rows selected by llm_perturbation.base_tier, including English human/anchor rows)."
            if llm_rows_all else "")
         + "\n\n"
         "Any redistribution of the text (including `reader.html` excerpts) must preserve attribution and the CC BY-SA 4.0 license.\n",
@@ -3491,6 +3673,34 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
     lines.append(f"- **English anchor:** `{manifest['anchor_lang']}` — English is the clean anchor reference (`role='anchor'`, `label_status='anchor_reference'`) and is used **only** to generate BETTER translations for the other languages. There is **no BETTER row for English**, and English only appears as source role `anchor` and positive tier `human`.")
     lines.append(f"- **Non-English source roles:** `human` or `better` (configured: {', '.join(manifest['config']['source_roles'])}); **positive tiers:** `human` or `better` (configured: {', '.join(manifest['config']['positive_tiers'])}), filtered by availability per doc/language.")
     lines.append(f"- **Anchors:** {manifest['counts']['total_anchors']} · **documents:** {manifest['counts']['total_documents']} (anchor × language) · **candidate rows:** {manifest['counts']['total_candidates']} · **triplets:** {manifest['counts']['total_triplets']}")
+    _groups_rep = manifest.get("groups") or {}
+    if _groups_rep:
+        _gcounts = _groups_rep.get("counts") or {}
+        _gdocs = _groups_rep.get("docs_with_items") or {}
+        _gfiles = _groups_rep.get("subset_files") or {}
+        lines.append(
+            "- **Candidate groups / HF subsets (stable order):** "
+            + "; ".join(
+                f"`{g}` {_gcounts.get(g, 0)} rows ({_gdocs.get(g, 0)} docs)"
+                + (f" → `{_gfiles[g]}`" if g in _gfiles else " (empty; no subset file)")
+                for g in (_groups_rep.get("order") or [])
+            )
+            + ". Each non-empty group is a HF subset and exact partition of `candidates.jsonl`; "
+            "`subsets/document_groups.jsonl` gives per-document metadata, `group_counts`, and `group_record_ids`. "
+            "English documents have 0 `better` items (`better` is non-English only); English documents can have "
+            "`negative_llm` items from LLM perturbations of their human/anchor base row; `negative_translation_model` "
+            "is reserved and empty in this build."
+        )
+        lines.append("")
+        lines.append(_md_table(
+            ["group", "rows", "docs with items", "subset file", "per-doc min/median/max"],
+            [[g, _gcounts.get(g, 0), _gdocs.get(g, 0), _gfiles.get(g, "—"),
+              f"{(_groups_rep.get('per_doc_count_stats', {}).get(g, {}).get('min', 0))}/"
+              f"{(_groups_rep.get('per_doc_count_stats', {}).get(g, {}).get('median', 0))}/"
+              f"{(_groups_rep.get('per_doc_count_stats', {}).get(g, {}).get('max', 0))}"]
+             for g in (_groups_rep.get("order") or [])],
+        ))
+        lines.append("")
     _llm_neg_info = negs.get("llm_perturbation") or {}
     _llm_neg_total = int(_llm_neg_info.get("total_generated", 0) or 0)
     _llm_pending_sentence = (
@@ -3681,8 +3891,10 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
     lines.append("")
     _llm_cfg_rep = _llm_neg_info.get("config") or (manifest.get("config") or {}).get("llm_perturbation") or {}
     _llm_per_n = _llm_neg_info.get("per_n") or {}
-    lines.append("LLM perturbation negatives are an optional counts-mode tier for **non-English** base rows (`human` + `better` "
-                 "where present; English anchor rows are never LLM-perturbed): for each configured error count n, n distinct "
+    lines.append("LLM perturbation negatives are an optional counts-mode tier for base rows selected by "
+                 "`llm_perturbation.base_tier` (`better` = better row when available else human, so English uses its "
+                 "human/anchor row; `human` = human rows only; `both` = human and better rows; all eight languages "
+                 "including English are eligible): for each configured error count n, n distinct "
                  "LLM ops from the configured ops list are applied in canonical order (unordered op-subset combinations; at most "
                  "one row per (base, op-subset); no duplicate candidate text per base across base/deterministic/LLM rows). n=1 "
                  "uses the single-edit prompt/schema (`perturb-v1`, with a deterministic target-language context window); "
@@ -3705,7 +3917,8 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
                  "LLM rows carry `llm_negative` (pending label, matching row annotations) and **no `gold_negative`**; "
                  "deterministic negatives remain the only gold rows.")
     lines.append("")
-    lines.append(f"- Enabled: `{_llm_cfg_rep.get('enabled')}` · verify: `{_llm_cfg_rep.get('verify')}` · "
+    lines.append(f"- Enabled: `{_llm_cfg_rep.get('enabled')}` · base_tier: `{_llm_cfg_rep.get('base_tier')}` · "
+                 f"verify: `{_llm_cfg_rep.get('verify')}` · "
                  f"no_llm build: `{_llm_neg_info.get('no_llm')}` · "
                  f"counts: `{json.dumps(_llm_cfg_rep.get('counts') or {}, ensure_ascii=False)}` · "
                  f"ops ({len(_llm_cfg_rep.get('ops') or [])}): `{json.dumps(_llm_cfg_rep.get('ops') or [], ensure_ascii=False)}` · "
@@ -3905,6 +4118,31 @@ def render_triplets_reader(out_dir: Path) -> Path:
         parts.append(f"<div class='stat'><div class='v'>{val}</div><div class='l'>{esc(label)}</div></div>")
     parts.append("</div>")
     neg_obj = manifest.get("negatives") or {}
+    groups_rd = manifest.get("groups") or {}
+    if groups_rd:
+        gc_rd = groups_rd.get("counts") or {}
+        gd_rd = groups_rd.get("docs_with_items") or {}
+        gf_rd = groups_rd.get("subset_files") or {}
+        parts.append("<h3 class='sec-title'>Candidate groups / HF subsets (stable order)</h3>")
+        parts.append("<p class='note'>Each non-empty group is a Hugging Face subset and an exact deterministic-order "
+                     "partition of <code>candidates.jsonl</code>; <code>subsets/document_groups.jsonl</code> records "
+                     "per-document metadata, <code>group_counts</code> and <code>group_record_ids</code>. English "
+                     "documents have 0 <code>better</code> items (<code>better</code> is non-English only) but can have "
+                     "<code>negative_llm</code> items from LLM perturbations of their human/anchor base row; "
+                     "<code>negative_translation_model</code> is reserved and empty in this build. "
+                     "Per-document count stats (min/median/max): "
+                     + esc(", ".join(
+                         f"{g}={ (groups_rd.get('per_doc_count_stats') or {}).get(g, {}).get('min', 0) }/"
+                         f"{(groups_rd.get('per_doc_count_stats') or {}).get(g, {}).get('median', 0)}/"
+                         f"{(groups_rd.get('per_doc_count_stats') or {}).get(g, {}).get('max', 0)}"
+                         for g in (groups_rd.get("order") or [])
+                     ))
+                     + ".</p>")
+        parts.append("<table class='edits'><tr><th>group</th><th>rows</th><th>docs with items</th><th>subset file</th></tr>")
+        for g in (groups_rd.get("order") or []):
+            parts.append(f"<tr><td><code>{esc(g)}</code></td><td>{gc_rd.get(g, 0)}</td>"
+                         f"<td>{gd_rd.get(g, 0)}</td><td><code>{esc(gf_rd.get(g, '—'))}</code></td></tr>")
+        parts.append("</table>")
     counts_mode = neg_obj.get("mode") == "counts"
     if counts_mode:
         per_n_r = ((neg_obj.get("multi_perturbation") or {}).get("per_n") or {})
@@ -3927,7 +4165,9 @@ def render_triplets_reader(out_dir: Path) -> Path:
     llm_per_n = llm_neg_r.get("per_n") or {}
     parts.append("<h3 class='sec-title'>LLM perturbation negatives (pending audit, NOT gold)</h3>")
     parts.append("<p class='note'><b>Pending audit:</b> LLM-perturbed negatives are labelled "
-                 "<code>llm_generated_pending_audit</code> (non-English base rows only; n distinct LLM ops in canonical order; "
+                 "<code>llm_generated_pending_audit</code> (base rows per <code>llm_perturbation.base_tier</code>: "
+                 "<code>better</code> chooses the better row when available else human, so English uses its human row; "
+                 "<code>human</code> only human; <code>both</code> both human and better; n distinct LLM ops in canonical order; "
                  "n=1 single edit, n&gt;=2 sequential composition with mapped spans). Deterministic MetaDocEval-inspired QC "
                  "(per-op character Levenshtein-ratio thresholds, edit-shape/word-count checks) and optional independent "
                  "second-pass verifier calls (<code>llm_perturb_verify</code>) are recorded per edit; requested LLM error "
@@ -3936,7 +4176,7 @@ def render_triplets_reader(out_dir: Path) -> Path:
                  "(pending label) and no <code>gold_negative</code>. <code>all</code> can be enormous (combinations × "
                  "generation/verifier calls); numeric N samples distinct combos seeded round-robin without replacement "
                  "(honest shortfall/exhausted). "
-                 f"Enabled: <code>{esc(llm_neg_r.get('enabled'))}</code> · verify: <code>{esc(llm_neg_r.get('verify', (manifest.get('config') or {}).get('llm_perturbation', {}).get('verify')))}</code> · "
+                 f"Enabled: <code>{esc(llm_neg_r.get('enabled'))}</code> · base_tier: <code>{esc(llm_neg_r.get('base_tier', (manifest.get('config') or {}).get('llm_perturbation', {}).get('base_tier')))}</code> · verify: <code>{esc(llm_neg_r.get('verify', (manifest.get('config') or {}).get('llm_perturbation', {}).get('verify')))}</code> · "
                  f"generated: {llm_neg_r.get('total_generated', 0)} "
                  f"(single {llm_neg_r.get('total_generated_single', 0)}, multi {llm_neg_r.get('total_generated_multi', 0)}) · "
                  f"orphaned accepted calls: generation {llm_neg_r.get('orphaned_accepted_calls', 0)}, "

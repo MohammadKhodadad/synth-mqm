@@ -960,6 +960,18 @@ def test_export_triplets_dataset_deterministic_and_verified(valid_toy_dataset, t
     zip_path2, sha2 = exporter.export_zip(valid_toy_dataset, out_dir=out_dir, name="again")
     assert sha2 == sha and zip_path2.read_bytes() == zip_path.read_bytes()
     assert exporter.verify_zip(valid_toy_dataset, zip_path2) == []
+    # nested dataset files (e.g. subsets/*.jsonl) are included and verified; tamper/missing/extra detected
+    import zipfile
+    with zipfile.ZipFile(zip_path) as zf:
+        names = set(zf.namelist())
+        assert {"subsets/positive.jsonl", "subsets/better.jsonl", "subsets/negative_rule_based.jsonl",
+                "subsets/document_groups.jsonl"} <= names
+        assert all((valid_toy_dataset / rel).read_bytes() == zf.read(rel)
+                   for rel in names if rel.startswith("subsets/"))
+    (valid_toy_dataset / "subsets" / "positive.jsonl").write_text("{}\n", encoding="utf-8")
+    assert any("subsets/positive.jsonl" in p for p in exporter.verify_zip(valid_toy_dataset, zip_path))
+    (valid_toy_dataset / "subsets" / "extra.jsonl").write_text("{}\n", encoding="utf-8")
+    assert any("extra.jsonl" in p for p in exporter.verify_zip(valid_toy_dataset, zip_path))
 
 
 # ------------------------------------------------------------------------------------------------

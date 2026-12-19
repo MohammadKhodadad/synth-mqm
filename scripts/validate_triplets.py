@@ -22,10 +22,20 @@ Checks:
   counts mode no duplicate (base, op-subset), no duplicate candidate text per base, and per-n
   manifest stats/invariants (mode/value/requested/generated/shortfall/exhausted/attempts/skips/
   distributions/coverage) match actual rows
+- LLM-perturbed rows: eligible English and non-English base rows per config
+  `llm_perturbation.base_tier` ("better" default = better row per doc when available else human, so
+  English uses its human/anchor row; "human" = human rows only; "both" = human and better); base_tier
+  matches the selected base row; pending-audit labels only; full edit replay/QC/verifier checks
+- candidate groups / HF subsets (grouped schema): every candidate has canonical `group` (and negatives
+  `negative_family`), triplets have matching `negative_group`, documents carry `group_counts`,
+  `subsets/<group>.jsonl` are exact deterministic-order partitions of `candidates.jsonl` with hashes/
+  rows/bytes in `manifest.files`, `subsets/document_groups.jsonl` matches documents/rows, English docs
+  have 0 `better` items, `negative_translation_model` is reserved/empty; pre-group datasets remain valid
 - triplets: s != t; refs exist; texts match referenced rows; role/tier rules (en only anchor/human;
-  no better for en); negative base_tier == positive tier; op/perturbation_ops/complexity match;
-  `gold_negative` present and matches the negative row (errors/scores/penalty/count); NO
-  `gold_positive` field anywhere; attribution URLs/revision ids match documents; unique triplet_id
+  no better for en); negative base_tier == positive tier; negative_group matches negative row
+  (grouped schema); op/perturbation_ops/complexity match; `gold_negative` present and matches the
+  negative row (errors/scores/penalty/count); NO `gold_positive` field anywhere; attribution
+  URLs/revision ids match documents; unique triplet_id
 - sampling counts / pairs / combo quota+selected+fallbacks / negatives match manifest; multi
   perturbation stats in manifest match actual multi rows
 - usage/failures/manifest consistency; prompt versions; batch == false
@@ -79,6 +89,36 @@ ALLOWED_EVAL_STRATA = (
     "source_role", "positive_tier", "negative_complexity", "source_lang", "target_lang", "negative_op",
     "anchor_id", "direction",
 )
+CANDIDATE_GROUPS = (
+    "positive",
+    "better",
+    "negative_rule_based",
+    "negative_llm",
+    "negative_translation_model",
+)
+CANDIDATE_GROUP_BY_KIND = {
+    "human": "positive",
+    "better": "better",
+    "perturbed": "negative_rule_based",
+    "llm_perturbed": "negative_llm",
+    "mt_perturbed": "negative_translation_model",
+}
+NEGATIVE_FAMILY_BY_GROUP = {
+    "negative_rule_based": "rule_based",
+    "negative_llm": "llm",
+    "negative_translation_model": "translation_model",
+}
+DOCUMENT_GROUPS_FILE = "subsets/document_groups.jsonl"
+
+
+def _group_count_stats(vals: list[int]) -> dict[str, Any]:
+    ss = sorted(int(v) for v in vals)
+    if not ss:
+        return {"min": 0, "median": 0, "max": 0, "total": 0, "mean": 0.0, "docs": 0}
+    return {
+        "min": ss[0], "median": ss[len(ss) // 2], "max": ss[-1], "total": sum(ss),
+        "mean": round(sum(ss) / len(ss), 4), "docs": len(ss),
+    }
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -641,6 +681,7 @@ def validate(dataset_dir: Path) -> list[str]:
     manifest = json.loads((dataset_dir / "manifest.json").read_text(encoding="utf-8"))
     if manifest.get("dataset_type") != "triplets":
         errors.append(f"manifest.dataset_type is {manifest.get('dataset_type')!r}, expected 'triplets'")
+    grouped_schema = "groups" in manifest
 
     for fname in REQUIRED_FILES:
         if not (dataset_dir / fname).exists():
@@ -769,14 +810,31 @@ def validate(dataset_dir: Path) -> list[str]:
     llm_verify_explicit = False
     llm_ops_cfg: list[str] = list(LLM_OPS.keys())
     llm_counts_valid: dict[str, Any] | None = None
+    llm_base_tier = "better"
+    llm_base_tier_explicit = False
     if lcfg is not None:
         if not isinstance(lcfg, dict):
             errors.append("manifest config.llm_perturbation must be an object")
             lcfg = {}
         else:
-            bad_lkeys = sorted(set(lcfg) - {"enabled", "counts", "ops", "seed", "verify"})
+            bad_lkeys = sorted(set(lcfg) - {"enabled", "counts", "ops", "seed", "verify", "base_tier"})
             if bad_lkeys:
                 errors.append(f"manifest config.llm_perturbation has unknown key(s): {bad_lkeys}")
+            llm_base_tier_explicit = "base_tier" in lcfg
+            if llm_base_tier_explicit:
+                bt_raw = lcfg.get("base_tier")
+                if bt_raw not in ("better", "human", "both"):
+                    errors.append(
+                        f"manifest config.llm_perturbation.base_tier invalid: {bt_raw!r} "
+                        "(allowed: 'better', 'human', 'both')"
+                    )
+                else:
+                    llm_base_tier = str(bt_raw)
+            elif grouped_schema:
+                errors.append(
+                    "manifest config.llm_perturbation.base_tier missing "
+                    "(allowed: 'better', 'human', 'both')"
+                )
             if not isinstance(lcfg.get("enabled"), bool):
                 errors.append("manifest config.llm_perturbation.enabled must be boolean")
             llm_enabled = bool(lcfg.get("enabled")) if isinstance(lcfg.get("enabled"), bool) else False
@@ -832,6 +890,10 @@ def validate(dataset_dir: Path) -> list[str]:
                         errors.append(f"manifest config.llm_perturbation.counts[{lck!r}] value invalid: {lcv!r}")
     elif new_llm_schema:
         errors.append("manifest config.llm_perturbation must be an object")
+    # Pre-group legacy datasets built before `base_tier` existed used all non-English human+better rows.
+    llm_legacy_eligibility = (
+        lcfg is not None and not llm_base_tier_explicit and not grouped_schema
+    )
     pv_cfg = manifest.get("prompt_versions") or {}
     pv_perturb = str(pv_cfg.get("perturb") or "")
     pv_perturb_verify = str(pv_cfg.get("perturb_verify") or "")
@@ -897,6 +959,20 @@ def validate(dataset_dir: Path) -> list[str]:
     for extra in sorted(dataset_dir.glob("*.jsonl")):
         if extra.name not in JSONL_FILES and extra.name != "failures.jsonl":
             errors.append(f"unexpected jsonl file not covered by manifest.files: {extra.name}")
+    for fname, info in sorted(files_info.items()):
+        if fname in JSONL_FILES:
+            continue
+        p = dataset_dir / fname
+        if not p.exists():
+            errors.append(f"manifest.files entry {fname!r} file missing")
+            continue
+        if info.get("sha256") != hashlib.sha256(p.read_bytes()).hexdigest():
+            errors.append(f"manifest sha256 mismatch for {fname}")
+        n_rows = sum(1 for _ in p.open(encoding="utf-8"))
+        if info.get("rows") != n_rows:
+            errors.append(f"manifest rows mismatch for {fname}")
+        if info.get("bytes") != p.stat().st_size:
+            errors.append(f"manifest bytes mismatch for {fname}")
 
     # ---- anchors / documents -----------------------------------------------------------------
     anchor_by_id: dict[str, dict[str, Any]] = {}
@@ -972,6 +1048,22 @@ def validate(dataset_dir: Path) -> list[str]:
     row_by_id: dict[str, dict[str, Any]] = {}
     expected_human = {(aid, lg) for aid in anchor_by_id for lg in languages}
     seen_human: set[tuple[str, str]] = set()
+    # Eligible LLM base rows per config (`llm_perturbation.base_tier`; legacy = non-English human+better).
+    _human_rows_llm = [r for r in rows if r.get("candidate_kind") == "human"]
+    _better_rows_llm = [r for r in rows if r.get("candidate_kind") == "better"]
+    _better_by_doc_llm = {str(r.get("doc_id")): r for r in _better_rows_llm}
+    if llm_legacy_eligibility:
+        eligible_bases_llm = [
+            r for r in rows if r.get("candidate_kind") in ("human", "better") and r.get("lang") != "en"
+        ]
+    elif llm_base_tier == "human":
+        eligible_bases_llm = list(_human_rows_llm)
+    elif llm_base_tier == "both":
+        eligible_bases_llm = [*_human_rows_llm, *_better_rows_llm]
+    else:
+        eligible_bases_llm = [_better_by_doc_llm.get(str(h.get("doc_id")), h) for h in _human_rows_llm]
+    llm_base_ids = [str(r.get("record_id")) for r in eligible_bases_llm]
+    expected_llm_base_by_doc = {str(r.get("doc_id")): r for r in eligible_bases_llm}
     for i, r in enumerate(rows):
         rid = r.get("record_id", f"row[{i}]")
         if rid in row_by_id:
@@ -1013,6 +1105,26 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append(f"{rid}: article {key} differs from document")
             if str(r.get("revision_id")) != str(doc.get("revision_id")):
                 errors.append(f"{rid}: revision_id differs from document")
+        if grouped_schema or "group" in r or "negative_family" in r:
+            expected_group = CANDIDATE_GROUP_BY_KIND.get(str(kind))
+            if expected_group is None:
+                errors.append(f"{rid}: candidate_kind {kind!r} has no canonical group mapping")
+            else:
+                if r.get("group") != expected_group:
+                    errors.append(
+                        f"{rid}: group {r.get('group')!r} != expected {expected_group!r} for candidate_kind {kind!r}"
+                    )
+                if expected_group in NEGATIVE_FAMILY_BY_GROUP:
+                    exp_family = NEGATIVE_FAMILY_BY_GROUP[expected_group]
+                    if r.get("negative_family") != exp_family:
+                        errors.append(
+                            f"{rid}: negative_family {r.get('negative_family')!r} != expected {exp_family!r} "
+                            f"for group {expected_group!r}"
+                        )
+                elif r.get("negative_family") is not None:
+                    errors.append(f"{rid}: positive row must not carry negative_family {r.get('negative_family')!r}")
+                if r.get("group") == "negative_translation_model":
+                    errors.append(f"{rid}: reserved group 'negative_translation_model' must have 0 rows in this build")
 
         if kind == "human":
             expected_rid = f"{aid}:{lg}:human"
@@ -1238,13 +1350,24 @@ def validate(dataset_dir: Path) -> list[str]:
             op_label = r.get("perturbation")
             if not new_llm_schema:
                 errors.append(f"{rid}: llm_perturbed row present but manifest config has no llm_perturbation block")
-            if lg == "en":
-                errors.append(f"{rid}: English anchor rows are never LLM-perturbed")
             if tier not in ("human", "better"):
                 errors.append(f"{rid}: llm_perturbed base_tier invalid: {tier!r}")
                 continue
             if lg == "en" and tier == "better":
                 errors.append(f"{rid}: better-base LLM negative row must NOT exist for English")
+            if not llm_legacy_eligibility:
+                exp_base_row = expected_llm_base_by_doc.get(str(r.get("doc_id")))
+                if exp_base_row is None:
+                    errors.append(
+                        f"{rid}: llm_perturbed row has no eligible base under "
+                        f"llm_perturbation.base_tier={llm_base_tier!r}"
+                    )
+                elif tier != exp_base_row.get("base_tier") or r.get("base_record_id") != exp_base_row.get("record_id"):
+                    errors.append(
+                        f"{rid}: llm_perturbed base_tier {tier!r}/base {r.get('base_record_id')!r} ineligible under "
+                        f"llm_perturbation.base_tier={llm_base_tier!r}; expected "
+                        f"{exp_base_row.get('base_tier')!r}/{exp_base_row.get('record_id')!r} for doc {r.get('doc_id')}"
+                    )
             if cfg.get("no_llm"):
                 errors.append(f"{rid}: llm_perturbed row present in a --no-llm build")
             if not llm_enabled:
@@ -1325,8 +1448,6 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append(f"{rid}: base_text != base row candidate_text")
                 if base_rid != f"{aid}:{lg}:{tier}":
                     errors.append(f"{rid}: base_record_id must be {aid}:{lg}:{tier}")
-                if base_row.get("lang") == "en":
-                    errors.append(f"{rid}: LLM-perturbed base row must not be English")
             if not isinstance(base_text, str) or not base_text:
                 errors.append(f"{rid}: base_text missing")
                 base_text = ""
@@ -1405,6 +1526,166 @@ def validate(dataset_dir: Path) -> list[str]:
             brow = row_by_id.get(base_rid)
             if brow is not None and text == brow.get("candidate_text"):
                 errors.append(f"{rid}: perturbed candidate_text is identical to base row {base_rid!r}")
+    # ---- group fields, per-document group counts, subsets and document_groups ---------------
+    has_group_fields = (
+        grouped_schema
+        or any("group" in r or "negative_family" in r for r in rows)
+        or any("negative_group" in t for t in triplets)
+        or any("group_counts" in d for d in docs)
+    )
+    if has_group_fields and not grouped_schema:
+        errors.append("manifest.groups missing for grouped candidate/triplet/document schema")
+    expected_doc_group_ids: dict[str, dict[str, list[str]]] = {
+        str(d.get("doc_id")): {g: [] for g in CANDIDATE_GROUPS} for d in docs
+    }
+    actual_group_counts = {g: 0 for g in CANDIDATE_GROUPS}
+    for r in rows:
+        g = r.get("group")
+        if g not in CANDIDATE_GROUPS:
+            continue
+        actual_group_counts[g] += 1
+        did = str(r.get("doc_id"))
+        if did in expected_doc_group_ids:
+            expected_doc_group_ids[did][g].append(str(r.get("record_id")))
+    if grouped_schema:
+        for d in docs:
+            did = str(d.get("doc_id"))
+            gc = d.get("group_counts")
+            if not isinstance(gc, dict):
+                errors.append(f"documents.jsonl doc {did}: group_counts missing/invalid")
+                continue
+            if set(gc) != set(CANDIDATE_GROUPS):
+                errors.append(
+                    f"documents.jsonl doc {did}: group_counts keys {sorted(gc)} != canonical {list(CANDIDATE_GROUPS)}"
+                )
+            exp_gc = {g: len(expected_doc_group_ids.get(did, {}).get(g, [])) for g in CANDIDATE_GROUPS}
+            for g in CANDIDATE_GROUPS:
+                if gc.get(g) != exp_gc[g]:
+                    errors.append(
+                        f"documents.jsonl doc {did}: group_counts[{g!r}] {gc.get(g)!r} != actual {exp_gc[g]}"
+                    )
+            if d.get("lang") == "en" and gc.get("better") != 0:
+                errors.append(f"documents.jsonl doc {did}: English doc must have group_counts.better == 0")
+        # manifest.groups block
+        groups_block = manifest.get("groups")
+        if not isinstance(groups_block, dict):
+            errors.append("manifest.groups must be an object")
+            groups_block = {}
+        if groups_block.get("order") != list(CANDIDATE_GROUPS):
+            errors.append(f"manifest.groups.order {groups_block.get('order')!r} != {list(CANDIDATE_GROUPS)!r}")
+        defs = groups_block.get("definitions")
+        if not isinstance(defs, dict) or set(defs) != set(CANDIDATE_GROUPS):
+            errors.append("manifest.groups.definitions must define exactly the five canonical groups")
+            defs = defs if isinstance(defs, dict) else {}
+        else:
+            if defs.get("positive", {}).get("candidate_kind") != "human":
+                errors.append("manifest.groups.definitions.positive must map candidate_kind 'human'")
+            if defs.get("better", {}).get("candidate_kind") != "better":
+                errors.append("manifest.groups.definitions.better must map candidate_kind 'better'")
+            if "perturbed" not in (defs.get("negative_rule_based", {}).get("candidate_kinds") or []) \
+                    or defs.get("negative_rule_based", {}).get("negative_family") != "rule_based":
+                errors.append("manifest.groups.definitions.negative_rule_based mapping invalid")
+            if "llm_perturbed" not in (defs.get("negative_llm", {}).get("candidate_kinds") or []) \
+                    or defs.get("negative_llm", {}).get("negative_family") != "llm":
+                errors.append("manifest.groups.definitions.negative_llm mapping invalid")
+            ntm = defs.get("negative_translation_model") or {}
+            if "mt_perturbed" not in (ntm.get("candidate_kinds") or []) \
+                    or ntm.get("negative_family") != "translation_model" or ntm.get("reserved") is not True:
+                errors.append("manifest.groups.definitions.negative_translation_model reserved mapping invalid")
+        if groups_block.get("counts") != actual_group_counts:
+            errors.append(
+                f"manifest.groups.counts {groups_block.get('counts')!r} != actual {actual_group_counts!r}"
+            )
+        exp_docs_with = {
+            g: sum(1 for d in docs if len(expected_doc_group_ids.get(str(d.get("doc_id")), {}).get(g, [])) > 0)
+            for g in CANDIDATE_GROUPS
+        }
+        if groups_block.get("docs_with_items") != exp_docs_with:
+            errors.append(
+                f"manifest.groups.docs_with_items {groups_block.get('docs_with_items')!r} != actual {exp_docs_with!r}"
+            )
+        exp_stats = {
+            g: _group_count_stats([
+                len(expected_doc_group_ids.get(str(d.get("doc_id")), {}).get(g, [])) for d in docs
+            ]) for g in CANDIDATE_GROUPS
+        }
+        if groups_block.get("per_doc_count_stats") != exp_stats:
+            errors.append("manifest.groups.per_doc_count_stats != actual per-document group counts")
+        if actual_group_counts["negative_translation_model"] != 0:
+            errors.append("reserved group negative_translation_model must have 0 rows in this build")
+        exp_subset_files = {
+            g: f"subsets/{g}.jsonl" for g in CANDIDATE_GROUPS if actual_group_counts[g] > 0
+        }
+        if groups_block.get("subset_files") != exp_subset_files:
+            errors.append(
+                f"manifest.groups.subset_files {groups_block.get('subset_files')!r} != expected {exp_subset_files!r}"
+            )
+        if groups_block.get("document_groups_file") != DOCUMENT_GROUPS_FILE:
+            errors.append(f"manifest.groups.document_groups_file must be {DOCUMENT_GROUPS_FILE!r}")
+        exp_reserved_empty = [g for g in CANDIDATE_GROUPS if actual_group_counts[g] == 0]
+        if "reserved_empty_groups" in groups_block and groups_block.get("reserved_empty_groups") != exp_reserved_empty:
+            errors.append("manifest.groups.reserved_empty_groups != actual empty groups")
+        # manifest.files must cover every written subset + document_groups.jsonl
+        expected_rel_files = set(exp_subset_files.values()) | {DOCUMENT_GROUPS_FILE}
+        missing_file_entries = sorted(expected_rel_files - set(files_info))
+        for rel in missing_file_entries:
+            errors.append(f"manifest.files missing entry for {rel}")
+        for g, rel in exp_subset_files.items():
+            p = dataset_dir / rel
+            if not p.exists():
+                errors.append(f"missing group subset file: {rel}")
+                continue
+            try:
+                subset_rows = _read_jsonl(p)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"invalid group subset JSONL {rel}: {type(exc).__name__}")
+                continue
+            exp_rows = [r for r in rows if r.get("group") == g]
+            if subset_rows != exp_rows:
+                errors.append(
+                    f"group subset {rel} is not an exact deterministic-order partition of candidates.jsonl group {g!r}"
+                )
+        subsets_dir = dataset_dir / "subsets"
+        actual_subset_jsons = (
+            {p.relative_to(dataset_dir).as_posix() for p in subsets_dir.glob("*.jsonl")}
+            if subsets_dir.exists() else set()
+        )
+        for extra in sorted(actual_subset_jsons - expected_rel_files):
+            errors.append(f"unexpected group subset jsonl file not covered by manifest.groups: {extra}")
+        dg_path = dataset_dir / DOCUMENT_GROUPS_FILE
+        if not dg_path.exists():
+            errors.append(f"missing document groups file: {DOCUMENT_GROUPS_FILE}")
+        else:
+            try:
+                dg_rows = _read_jsonl(dg_path)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"invalid document groups JSONL {DOCUMENT_GROUPS_FILE}: {type(exc).__name__}")
+                dg_rows = []
+            if len(dg_rows) != len(docs):
+                errors.append(
+                    f"document_groups.jsonl rows {len(dg_rows)} != documents.jsonl rows {len(docs)}"
+                )
+            doc_meta_keys = (
+                "doc_id", "anchor_id", "lang", "source_title", "topic", "title", "url", "revision_id",
+                "timestamp", "retrieved_at", "pageid", "text", "stats", "is_anchor_lang", "schema_version",
+            )
+            for idx, dg in enumerate(dg_rows):
+                doc = docs[idx] if idx < len(docs) else {}
+                did = str(dg.get("doc_id"))
+                if did != str(doc.get("doc_id")):
+                    errors.append(f"document_groups.jsonl row {idx}: doc_id {did!r} != documents.jsonl order")
+                    continue
+                for mk in doc_meta_keys:
+                    if dg.get(mk) != doc.get(mk):
+                        errors.append(f"document_groups.jsonl doc {did}: metadata {mk} differs from documents.jsonl")
+                if dg.get("group_counts") != doc.get("group_counts"):
+                    errors.append(f"document_groups.jsonl doc {did}: group_counts != documents.jsonl group_counts")
+                exp_ids = {g: list(expected_doc_group_ids.get(did, {}).get(g, [])) for g in CANDIDATE_GROUPS}
+                if dg.get("group_record_ids") != exp_ids:
+                    errors.append(f"document_groups.jsonl doc {did}: group_record_ids != actual candidate rows")
+            extras_dg_keys = set(dg_rows[0]) - set(doc_meta_keys) - {"group_counts", "group_record_ids"} if dg_rows else set()
+            if extras_dg_keys:
+                errors.append(f"document_groups.jsonl has unexpected key(s): {sorted(extras_dg_keys)}")
     # ---- triplets ----------------------------------------------------------------------------
     seen_tid: set[str] = set()
     anchor_by_triplet: dict[str, str] = {}
@@ -1533,6 +1814,13 @@ def validate(dataset_dir: Path) -> list[str]:
                 if not isinstance(neg_ops, list) or len(neg_ops) != (neg_row.get("n_injected_errors")):
                     errors.append(f"{tid}: LLM negative_ops/n_injected_errors mismatch on negative row")
             # triplet_id suffix must identify the chosen negative row suffix
+            if grouped_schema or "negative_group" in t:
+                expected_neg_group = neg_row.get("group") or CANDIDATE_GROUP_BY_KIND.get(str(neg_kind))
+                if t.get("negative_group") != expected_neg_group:
+                    errors.append(
+                        f"{tid}: negative_group {t.get('negative_group')!r} != negative row group "
+                        f"{expected_neg_group!r}"
+                    )
             neg_suffix = str(neg_row.get("record_id") or "").rsplit(":", 1)[-1]
             if str(tid) != f"{aid}:{s}>{g}:{role}>{tier}:{neg_suffix}":
                 errors.append(f"{tid}: triplet_id must equal <anchor>:<s>>{g}:<role>><tier>:<negative_suffix> ({neg_suffix!r})")
@@ -1826,12 +2114,15 @@ def validate(dataset_dir: Path) -> list[str]:
         "by_base_tier_negatives": dict(Counter(r.get("base_tier") for r in neg_rows_c)),
         "by_triplet_negative_kind": actual_counts["by_negative_kind"],
         "llm_negative_triplets": actual_counts["llm_negative_triplets"],
+        "by_group": dict(actual_group_counts),
+        "by_triplet_negative_group": dict(Counter(t.get("negative_group") for t in triplets)),
+        "by_negative_family": dict(Counter(r.get("negative_family") for r in rows if r.get("negative_family"))),
     }
     for key, val in actual_c.items():
         if counts.get(key) != val:
             errors.append(f"manifest counts.{key} != actual")
     for key, val in new_c.items():
-        if key in counts or new_llm_schema:
+        if key in counts or new_llm_schema or grouped_schema:
             if counts.get(key) != val:
                 errors.append(f"manifest counts.{key} != actual")
 
@@ -2086,10 +2377,6 @@ def validate(dataset_dir: Path) -> list[str]:
 
     # ---- LLM perturbation negatives block (new schema; absent on legacy datasets) ------------
     lneg = negs.get("llm_perturbation")
-    eligible_bases_llm = [
-        r for r in rows if r.get("candidate_kind") in ("human", "better") and r.get("lang") != "en"
-    ]
-    llm_base_ids = [str(r.get("record_id")) for r in eligible_bases_llm]
     llm_rows_all = [r for r in rows if r.get("candidate_kind") == "llm_perturbed"]
     if new_llm_schema and not isinstance(lneg, dict):
         errors.append("manifest negatives.llm_perturbation missing")
@@ -2113,8 +2400,17 @@ def validate(dataset_dir: Path) -> list[str]:
             errors.append("manifest negatives.llm_perturbation.seed != config.llm_perturbation.seed")
         if llm_verify_explicit and lneg.get("verify") != llm_verify:
             errors.append("manifest negatives.llm_perturbation.verify != config.llm_perturbation.verify")
+        if grouped_schema or llm_base_tier_explicit or "base_tier" in lneg:
+            if lneg.get("base_tier") != llm_base_tier:
+                errors.append(
+                    f"manifest negatives.llm_perturbation.base_tier {lneg.get('base_tier')!r} != "
+                    f"effective config base_tier {llm_base_tier!r}"
+                )
         if lneg.get("base_rows_total") != len(eligible_bases_llm):
-            errors.append("manifest negatives.llm_perturbation.base_rows_total != non-English base rows")
+            errors.append(
+                f"manifest negatives.llm_perturbation.base_rows_total != eligible base rows "
+                f"(base_tier={llm_base_tier!r}, expected {len(eligible_bases_llm)})"
+            )
         lper_n = lneg.get("per_n")
         if not isinstance(lper_n, dict):
             errors.append("manifest negatives.llm_perturbation.per_n missing")
@@ -2207,10 +2503,23 @@ def validate(dataset_dir: Path) -> list[str]:
                 if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 0:
                     errors.append(f"llm per_n[{n_key}].attempts_total invalid")
                     attempts = 0
+                if st.get("base_rows_total") != len(eligible_bases_llm):
+                    errors.append(
+                        f"llm per_n[{n_key}].base_rows_total {st.get('base_rows_total')!r} != eligible base rows "
+                        f"{len(eligible_bases_llm)}"
+                    )
                 pbc = st.get("per_base_counts") or {}
                 pba = st.get("per_base_attempts") or {}
                 pbca = st.get("per_base_combinations_attempted") or {}
                 bc_actual = Counter(str(r.get("base_record_id")) for r in n_rows)
+                ineligible_llm_bases = sorted(
+                    str(bid) for bid in set(pbc) | set(pba) | set(pbca) if str(bid) not in set(llm_base_ids)
+                )
+                if ineligible_llm_bases:
+                    errors.append(
+                        f"llm per_n[{n_key}] has entries for ineligible base(s) under "
+                        f"base_tier={llm_base_tier!r}: {ineligible_llm_bases[:5]}"
+                    )
                 if any(int(pbc.get(bid, 0)) != int(bc_actual.get(bid, 0)) for bid in llm_base_ids):
                     errors.append(f"llm per_n[{n_key}].per_base_counts != actual rows")
                 if sum(int(v) for v in pbc.values()) != gen:
@@ -2293,7 +2602,9 @@ def validate(dataset_dir: Path) -> list[str]:
                 for r in eligible_bases_llm:
                     exp_by_lang.setdefault(str(r.get("lang")), {}).setdefault(str(r.get("base_tier")), 0)
                 for r in n_rows:
-                    exp_by_lang[str(r.get("lang"))][str(r.get("base_tier"))] += 1
+                    _lg_r, _tier_r = str(r.get("lang")), str(r.get("base_tier"))
+                    exp_by_lang.setdefault(_lg_r, {}).setdefault(_tier_r, 0)
+                    exp_by_lang[_lg_r][_tier_r] += 1
                 if st.get("by_lang") != exp_by_lang:
                     errors.append(f"llm per_n[{n_key}].by_lang != actual rows")
             # rows whose n is not configured in per_n

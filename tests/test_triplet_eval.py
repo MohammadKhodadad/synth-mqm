@@ -1248,12 +1248,17 @@ def test_eval_mixed_gold_and_llm_pending_negative_triplets(tmp_path):
     by_tid = {r["triplet_id"]: r for r in trip_rows}
     assert by_tid["t1"]["label_status"] == "llm_generated_pending_audit"
     assert by_tid["t1"]["negative_kind"] == "llm_pending_audit"
+    assert by_tid["t1"]["negative_group"] == "negative_llm"
     assert by_tid["t1"]["gold_scores"] is None and by_tid["t1"]["gold_errors"] == []
     assert by_tid["t1"]["gold_penalty_total"] is None and by_tid["t1"]["gold_error_count"] is None
     assert by_tid["t1b"]["label_status"] == "gold_by_construction"
     assert by_tid["t1b"]["negative_kind"] == "deterministic_gold"
+    assert by_tid["t1b"]["negative_group"] == "negative_rule_based"
     tr = summary["triplets"]
     assert tr["rows"] == 8 and tr["judged"] == 8
+    assert {r["negative_group"]: r["n"] for r in tr["by_negative_group"]} == {
+        "negative_llm": 1, "negative_rule_based": 7
+    }
     assert tr["pending_audit_negatives"]["n"] == 1 and tr["pending_audit_negatives"]["judged"] == 1
     g = tr["gold_agreement"]
     assert g["n_pending_audit_excluded"] == 1 and g["excluded_pending_audit_negatives"] == 1
@@ -1267,6 +1272,7 @@ def test_eval_mixed_gold_and_llm_pending_negative_triplets(tmp_path):
     assert sum(r["n_gold_error"] for r in g["by_target_lang"]) == 7
     md = (out / "summary_tables.md").read_text(encoding="utf-8")
     assert "Pending-audit LLM negatives" in md and "llm_generated_pending_audit" in md
+    assert "By negative group (HF subset)" in md
     # judged-pairs export still works on the mixed dataset/evaluation
     judged, stats = build_judged_pairs(d, out)
     assert stats["triplets"] == 8 and stats["total_occurrences"] == 24

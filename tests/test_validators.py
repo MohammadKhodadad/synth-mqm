@@ -473,6 +473,13 @@ def test_metadoceval_prompts_context_and_verifier():
     assert set(PERTURB_VERIFY_SCHEMA["properties"]) == {"valid", "reason"}
     vsys = build_perturb_verify_system_prompt("fr")
     assert "independent" in vsys and "French" in vsys and "JSON" in vsys
+    assert "language-quality verifier" in vsys and "translation quality" not in vsys
+    # English target (src==tgt): treated as a target-language linguist/editor, never en->en post-editor.
+    en_sys = build_perturb_system_prompt("en", "en")
+    assert "English" in en_sys and "target-language editor" in en_sys
+    assert "professional" in en_sys and "linguist" in en_sys
+    assert "post-editor" not in en_sys and "->" not in en_sys
+    assert "French" in sys_prompt and "translation post-editor" in sys_prompt
     vuser = build_perturb_verify_user_prompt(
         "lexical_consistency", "Original sentence.", "Edited sentence.", "fr",
         context={"before": ["Contexte précédent."]},

@@ -1039,6 +1039,9 @@ def evaluate_triplet_dataset(
             "source_lang": t.get("source_lang"), "target_lang": t.get("target_lang"),
             "source_role": t.get("source_role"), "positive_tier": t.get("positive_tier"),
             "negative_op": t.get("negative_op"), "negative_record_id": t.get("negative_record_id"),
+            "negative_group": t.get("negative_group") or (
+                "negative_llm" if isinstance(t.get("llm_negative"), dict) else "negative_rule_based"
+            ),
             "negative_complexity": _triplet_negative_complexity(t),
             "negative_injected_error_count": _triplet_negative_error_count(t),
             "negative_ops": list(t.get("negative_ops") or ([t["negative_op"]] if t.get("negative_op") else [])),
@@ -1163,6 +1166,7 @@ def evaluate_triplet_dataset(
     judged_rows = [r for r in trip_rows if r["judged"]]
     by_role = group_triplet_table(trip_rows, ["source_role"])
     by_tier = group_triplet_table(trip_rows, ["positive_tier"])
+    by_neg_group = group_triplet_table(trip_rows, ["negative_group"])
     by_op = group_triplet_table([r for r in trip_rows if r.get("negative_op")], ["negative_op"])
     by_src = group_triplet_table(trip_rows, ["source_lang"])
     by_tgt = group_triplet_table(trip_rows, ["target_lang"])
@@ -1236,6 +1240,7 @@ def evaluate_triplet_dataset(
             "overall": summarize_triplet_rows(trip_rows),
             "by_source_role": by_role,
             "by_positive_tier": by_tier,
+            "by_negative_group": by_neg_group,
             "by_negative_op": by_op,
             "by_negative_complexity": by_neg_complexity,
             "by_negative_injected_error_count": by_neg_error_count,
@@ -1813,6 +1818,10 @@ def triplet_summary_to_markdown(summary: dict[str, Any]) -> str:
     lines.append("### By positive tier × direction")
     lines.append("")
     lines.append(_triplet_table(tr["by_positive_tier_x_direction"], ["positive_tier", "direction"], ["positive_tier", "direction"]))
+    lines.append("")
+    lines.append("### By negative group (HF subset)")
+    lines.append("")
+    lines.append(_triplet_table(tr.get("by_negative_group") or [], ["negative_group"], ["negative_group"]))
     lines.append("")
     lines.append("### By negative op")
     lines.append("")

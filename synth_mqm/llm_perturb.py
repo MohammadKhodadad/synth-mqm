@@ -614,15 +614,24 @@ def _op_constraint_text(op: str) -> str:
 
 
 def build_perturb_system_prompt(src_lang: str, tgt_lang: str) -> str:
+    if src_lang == tgt_lang:
+        role = (
+            f"You are a professional {lang_name(tgt_lang)} linguist and target-language editor. "
+            "You receive ONE target-language sentence from a published human-written text (plus optional "
+            "surrounding target-language context)."
+        )
+    else:
+        role = (
+            f"You are a professional linguist and {lang_name(src_lang)}->{lang_name(tgt_lang)} translation "
+            "post-editor. You receive ONE target-language sentence from a published human post-edited "
+            "translation (plus optional surrounding target-language context)."
+        )
     return (
-        f"You are a professional linguist and {lang_name(src_lang)}->{lang_name(tgt_lang)} translation "
-        "post-editor. You receive ONE target-language sentence from a published human post-edited "
-        "translation (plus optional surrounding target-language context). Edit the target-language sentence "
-        "only: introduce exactly ONE requested error using one minimal contiguous edit, and keep everything "
-        "else verbatim. Preserve names, numbers and units unless the requested operation explicitly targets "
-        "them. The edited sentence must remain grammatical and natural in isolation and faithful to the "
-        "original meaning apart from the requested error. Do not edit the context. Return a single JSON "
-        "object only with no explanation."
+        f"{role} Edit the target-language sentence only: introduce exactly ONE requested error using one "
+        "minimal contiguous edit, and keep everything else verbatim. Preserve names, numbers and units "
+        "unless the requested operation explicitly targets them. The edited sentence must remain grammatical "
+        "and natural in isolation and faithful to the original meaning apart from the requested error. Do not "
+        "edit the context. Return a single JSON object only with no explanation."
     )
 
 
@@ -652,9 +661,9 @@ or, if inapplicable: {{"edited_sentence": null, "note": null, "skip": true, "rea
 def build_perturb_verify_system_prompt(tgt_lang: str | None = None) -> str:
     lang_txt = f" in {lang_name(tgt_lang)}" if tgt_lang else ""
     return (
-        "You are an independent professional linguist and translation quality verifier. "
-        f"You receive one original target-language sentence{lang_txt}, the requested single-edit perturbation "
-        "type/instruction, optional surrounding target-language context, and the edited sentence. Independently "
+        "You are an independent professional linguist and language-quality verifier. "
+        f"You receive one original sentence{lang_txt}, the requested single-edit perturbation "
+        "type/instruction, optional surrounding context, and the edited sentence. Independently "
         "check that: (1) exactly the requested single contiguous edit was made; (2) there is no unrelated drift "
         "(everything else is preserved verbatim); (3) the target language, grammar and naturalness are maintained; "
         "(4) names, numbers, units and overall meaning are preserved except for the intended error; and (5) there is "

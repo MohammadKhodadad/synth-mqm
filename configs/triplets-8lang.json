@@ -59,8 +59,9 @@
     "seed": 13
   },
   "llm_perturbation": {
-    "enabled": false,
-    "counts": {"1": 0, "2": 0},
+    "enabled": true,
+    "counts": {"1": 140, "2": 70},
+    "base_tier": "better",
     "ops": [
       "negation",
       "antonym",

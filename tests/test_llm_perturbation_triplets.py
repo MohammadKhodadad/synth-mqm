@@ -46,13 +46,14 @@ REPO = Path(__file__).resolve().parents[1]
 LLM_TEST_OPS = ["negation", "unit_substitution", "terminology_substitution", "modality_change"]
 
 
-def _llm_cfg(ops=None, counts=None, *, enabled=True, seed=13, verify=True):
+def _llm_cfg(ops=None, counts=None, *, enabled=True, seed=13, verify=True, base_tier="better"):
     return {
         "enabled": enabled,
         "counts": dict(counts if counts is not None else {"1": "all", "2": "all"}),
         "ops": list(ops if ops is not None else LLM_TEST_OPS),
         "seed": seed,
         "verify": verify,
+        "base_tier": base_tier,
     }
 
 
@@ -201,11 +202,12 @@ class _FakeLLMBackend:
 def test_llm_perturbation_config_and_catalogue(tmp_path):
     cfg = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang.json")
     lcfg = cfg["llm_perturbation"]
-    assert lcfg["enabled"] is False
-    assert lcfg["counts"] == {"1": 0, "2": 0}
+    assert lcfg["enabled"] is True
+    assert lcfg["counts"] == {"1": 140, "2": 70}
     assert lcfg["ops"] == list(LLM_OPS.keys()) and len(lcfg["ops"]) == 21
     assert lcfg["seed"] == 13
     assert lcfg["verify"] is True
+    assert lcfg["base_tier"] == "better"
     for op in ("unit_substitution", "terminology_substitution", "modality_change",
                "lexical_consistency", "tense_consistency", "conjunction_substitution"):
         assert op in LLM_OPS
@@ -253,11 +255,17 @@ def test_llm_perturbation_config_and_catalogue(tmp_path):
     c0 = triplets.load_triplets_config(_base())
     assert c0["llm_perturbation"] == {
         "enabled": False, "counts": {}, "ops": list(LLM_OPS.keys()), "seed": 13, "verify": True,
+        "base_tier": "better",
     }
     for counts in ({"1": 0, "2": 0}, {}, None):
         c = triplets.load_triplets_config(_base(llm_perturbation={
             "enabled": False, "counts": counts, "ops": list(LLM_OPS.keys()), "seed": None}))
         assert c["llm_perturbation"]["enabled"] is False and c["llm_perturbation"]["verify"] is True
+        assert c["llm_perturbation"]["base_tier"] == "better"
+    for bt in ("better", "human", "both"):
+        c = triplets.load_triplets_config(_base(llm_perturbation={
+            "enabled": False, "counts": {"1": 0}, "ops": list(LLM_TEST_OPS), "seed": 13, "base_tier": bt}))
+        assert c["llm_perturbation"]["base_tier"] == bt
     for mcfg in ({"enabled": True, "count": 3, "min_errors": 2, "max_errors": 2, "ops": ["char_typo", "word_drop"]},
                  {"enabled": True, "counts": {"1": "all", "2": 1}, "ops": ["char_typo", "word_drop"]}):
         c = triplets.load_triplets_config(_base(
@@ -294,6 +302,9 @@ def test_llm_perturbation_config_and_catalogue(tmp_path):
         ({"seed": "13"}, "seed must be an integer or null"),
         ({"verify": "yes"}, "verify must be a boolean"),
         ({"verify": 1}, "verify must be a boolean"),
+        ({"base_tier": "all"}, "base_tier must be one of 'better', 'human', 'both'"),
+        ({"base_tier": None}, "base_tier must be one of 'better', 'human', 'both'"),
+        ({"base_tier": 1}, "base_tier must be one of 'better', 'human', 'both'"),
     ]
     for patch, match in bad_cases:
         block = {"enabled": False, "counts": {"1": 0}, "ops": list(LLM_TEST_OPS), "seed": 13, "verify": True}
@@ -386,12 +397,17 @@ def test_llm_perturbation_single_multi_all_numeric_shortfall():
     assert rows == rows_b and info == info_b
     assert len({r["record_id"] for r in rows}) == len(rows)
     assert failures == [] and all(c["status"] == "accepted" for c in calls)
-    assert info["base_rows_total"] == 3
-    assert all(r["lang"] != "en" for r in rows)
-    assert {r["base_record_id"] for r in rows} <= {
-        "en:test-article:fr:human", "en:test-article:de:human", "en:test-article:fr:better"}
+    # Default base_tier="better": one base per doc — better where available else human; English uses human.
+    assert info["base_rows_total"] == 3 and info["base_tier"] == "better"
+    assert info["config"]["base_tier"] == "better"
+    assert all(r["candidate_kind"] == "llm_perturbed" and r["group"] == "negative_llm" for r in rows)
+    assert {r["base_record_id"] for r in rows} == {
+        "en:test-article:en:human", "en:test-article:fr:better", "en:test-article:de:human"}
+    assert any(r["lang"] == "en" and r["base_tier"] == "human" for r in rows)
+    assert any(r["lang"] == "fr" and r["base_tier"] == "better" for r in rows)
+    assert any(r["lang"] == "de" and r["base_tier"] == "human" for r in rows)
     per = info["per_n"]
-    n_base = 3  # non-English bases: fr human, de human, fr better
+    n_base = 3  # better mode: en human + fr better + de human fallback
     assert per["1"]["generated"] == n_base * len(LLM_TEST_OPS) == 12 and per["1"]["mode"] == "all"
     assert per["1"]["total_possible_combinations"] == 12 and per["1"]["combinations_attempted"] == 12
     assert per["1"]["shortfall"] == 0 and per["1"]["exhausted"] is True
@@ -458,6 +474,56 @@ def test_llm_perturbation_single_multi_all_numeric_shortfall():
             by_base_multi.setdefault(r["base_record_id"], []).append(seq)
     for seqs in by_base_multi.values():
         assert sorted(seqs) == list(range(1, len(seqs) + 1))
+
+
+def test_llm_base_tier_modes_english_fallback_and_invalid():
+    anchors, base_rows, langs = _llm_unit_fixture()
+    all_ids = {
+        "en:test-article:en:human", "en:test-article:fr:human",
+        "en:test-article:de:human", "en:test-article:fr:better",
+    }
+
+    def _run(base_tier, rows=base_rows, *, omit=False):
+        lcfg = _llm_cfg(["negation"], {"1": "all"}, verify=False, base_tier=base_tier)
+        if omit:
+            del lcfg["base_tier"]
+        calls, failures = [], []
+        out_rows, info = triplets.build_llm_perturb_rows(
+            _FakeLLMBackend(), anchors, rows, langs, {"llm_perturbation": lcfg}, 13,
+            calls=calls, failures=failures, concurrency=1,
+        )
+        return out_rows, info
+
+    r_b, i_b = _run("better")
+    assert i_b["base_tier"] == "better" and i_b["config"]["base_tier"] == "better"
+    assert i_b["base_rows_total"] == 3
+    assert {r["base_record_id"] for r in r_b} == {
+        "en:test-article:en:human", "en:test-article:fr:better", "en:test-article:de:human"
+    }
+    assert any(r["lang"] == "en" and r["base_tier"] == "human" for r in r_b)
+    assert all(r["group"] == "negative_llm" and r["negative_family"] == "llm" for r in r_b)
+    # Missing base_tier defaults to "better".
+    r_d, i_d = _run("better", omit=True)
+    assert i_d["base_tier"] == "better" and i_d["config"]["base_tier"] == "better"
+    assert {r["base_record_id"] for r in r_d} == {r["base_record_id"] for r in r_b}
+    # "human": only human base rows (all languages incl. English), no fr better.
+    r_h, i_h = _run("human")
+    assert i_h["base_tier"] == "human" and i_h["base_rows_total"] == 3
+    assert {r["base_record_id"] for r in r_h} == all_ids - {"en:test-article:fr:better"}
+    assert any(r["lang"] == "en" and r["base_tier"] == "human" for r in r_h)
+    # "both": human + better base rows (previous behavior).
+    r_bo, i_bo = _run("both")
+    assert i_bo["base_tier"] == "both" and i_bo["base_rows_total"] == 4
+    assert {r["base_record_id"] for r in r_bo} == all_ids
+    assert any(r["lang"] == "fr" and r["base_tier"] == "human" for r in r_bo)
+    assert any(r["lang"] == "fr" and r["base_tier"] == "better" for r in r_bo)
+    # Better-mode fallback to human when a non-English doc has no better row.
+    no_better = [b for b in base_rows if b["record_id"] != "en:test-article:fr:better"]
+    r_fb, i_fb = _run("better", no_better)
+    assert i_fb["base_rows_total"] == 3
+    assert {r["base_record_id"] for r in r_fb} == all_ids - {"en:test-article:fr:better"}
+    with pytest.raises(ValueError, match="base_tier must be one of"):
+        _run("bogus")
 
 
 def test_llm_perturbation_skip_reject_retry_shortfall_no_sentence_and_orphans():
@@ -677,6 +743,8 @@ def _write_llm_replay_fixture(tmp_path, *, anchors_n=2, ops=None, counts=None, s
         aid = f"en:{slug}"
         for lg in LANGS:
             if lg == "en":
+                # English docs have no BETTER row; their human/anchor row is LLM-perturbation eligible.
+                all_bases.append((f"{aid}:en:human", TEXTS[title]["en"]))
                 continue
             doc_id = f"{aid}:{lg}"
             rid = f"improve:en2{lg}:{doc_id}:{IMPROVE_PROMPT_VERSION}"
@@ -758,16 +826,34 @@ def test_triplets_build_e2e_llm_perturbation_replay_and_validator(tmp_path, monk
     assert "not gold" in manifest["label_trust"]["llm_generated_pending_audit"].lower()
     assert "metadoceval" in manifest["label_trust"]["llm_generated_pending_audit"].lower()
     llm_rows = [r for r in rows if r["candidate_kind"] == "llm_perturbed"]
-    eligible_n = 13  # 7 non-EN human + 6 non-EN better (ja BETTER rejected)
+    docs = _jsonl(out / "documents.jsonl")
+    # base_tier="better": one base per doc — 6 non-EN better + ja human fallback (BETTER rejected) + en human.
+    eligible_n = 8
     assert len(llm_rows) == eligible_n * len(LLM_TEST_OPS) + eligible_n * math.comb(len(LLM_TEST_OPS), 2)
-    assert all(r["lang"] != "en" and r["base_tier"] in ("human", "better") for r in llm_rows)
+    expected_tier = {lg: ("human" if lg in ("en", REJECTED_LANG) else "better") for lg in LANGS}
+    assert {r["lang"] for r in llm_rows} == set(LANGS)
+    assert all(r["base_tier"] == expected_tier[r["lang"]] for r in llm_rows)
+    assert all(r["group"] == "negative_llm" and r["negative_family"] == "llm" for r in llm_rows)
     assert all(r["annotations"]["label_status"] == "llm_generated_pending_audit" for r in llm_rows)
-    assert all(r["candidate_kind"] != "llm_perturbed" for r in rows if r["lang"] == "en")
+    en_llm = [r for r in llm_rows if r["lang"] == "en"]
+    assert en_llm and all(r["base_tier"] == "human" for r in en_llm)
+    # English docs get LLM negatives (group_counts.negative_llm > 0) and still have no better/better-group row.
+    for d in docs:
+        if d["lang"] == "en":
+            assert d["group_counts"]["better"] == 0 and d["group_counts"]["negative_llm"] > 0
+        assert d["group_counts"]["negative_llm"] > 0
+    assert manifest["groups"]["docs_with_items"]["negative_llm"] == len(docs)
+    assert manifest["groups"]["counts"]["negative_llm"] == len(llm_rows)
+    assert _jsonl(out / "subsets" / "negative_llm.jsonl") == llm_rows
     lneg = manifest["negatives"]["llm_perturbation"]
     assert lneg["enabled"] is True and lneg["no_llm"] is False and lneg["verify"] is True
+    assert lneg["base_tier"] == "better" and lneg["base_rows_total"] == eligible_n
+    assert lneg["config"]["base_tier"] == "better"
     assert lneg["total_generated"] == len(llm_rows)
     assert lneg["per_n"]["1"]["generated"] == eligible_n * len(LLM_TEST_OPS)
     assert lneg["per_n"]["2"]["generated"] == eligible_n * math.comb(len(LLM_TEST_OPS), 2)
+    assert lneg["per_n"]["1"]["base_rows_total"] == eligible_n
+    assert lneg["per_n"]["2"]["base_rows_total"] == eligible_n
     generated_raw_ops = {o[4:] for r in llm_rows for o in r["perturbation_ops"]}
     assert {"unit_substitution", "terminology_substitution", "modality_change"} <= generated_raw_ops
     assert lneg["orphaned_accepted_calls"] == 0 and lneg["verify_orphaned_accepted_calls"] == 0
@@ -1032,6 +1118,46 @@ def test_validator_llm_perturbation_tamper_cases(tmp_path, monkeypatch):
     (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
     verrs = validator.validate(d)
     assert any("is false" in e for e in verrs), verrs[:5]
+
+    d = _copy("llm_cfg_bad_base_tier")
+    manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    manifest["config"]["llm_perturbation"]["base_tier"] = "english_only"
+    (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    verrs = validator.validate(d)
+    assert any("llm_perturbation.base_tier invalid" in e for e in verrs), verrs[:5]
+
+    d = _copy("llm_lneg_base_tier_stats")
+    manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    ln = manifest["negatives"]["llm_perturbation"]
+    ln["base_tier"] = "both"
+    ln["base_rows_total"] = 99
+    ln["per_n"]["1"]["base_rows_total"] = 98
+    ln["per_n"]["1"]["per_base_counts"]["en:unknown:xx:human"] = 0
+    (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    verrs = validator.validate(d)
+    assert any("negatives.llm_perturbation.base_tier" in e for e in verrs), verrs[:5]
+    assert any("negatives.llm_perturbation.base_rows_total != eligible base rows" in e for e in verrs), verrs[:5]
+    assert any("per_n[1].base_rows_total" in e for e in verrs), verrs[:5]
+    assert any("ineligible base(s) under base_tier='better'" in e for e in verrs), verrs[:5]
+
+    d = _copy("llm_row_ineligible_base_tier")
+    rows = _jsonl(d / "candidates.jsonl")
+    lrow = next(r for r in rows if r["candidate_kind"] == "llm_perturbed" and r["base_tier"] == "better")
+    lrow["base_tier"] = "human"
+    lrow["base_record_id"] = f"{lrow['anchor_id']}:{lrow['lang']}:human"
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any("ineligible under llm_perturbation.base_tier='better'" in e for e in verrs), verrs[:5]
+
+    d = _copy("llm_row_en_better")
+    rows = _jsonl(d / "candidates.jsonl")
+    en_row = next(r for r in rows if r["candidate_kind"] == "llm_perturbed" and r["lang"] == "en")
+    en_row["base_tier"] = "better"
+    en_row["base_record_id"] = f"{en_row['anchor_id']}:en:better"
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any("better-base LLM negative row must NOT exist for English" in e for e in verrs), verrs[:5]
+    assert any("ineligible under llm_perturbation.base_tier='better'" in e for e in verrs), verrs[:5]
 
     # ---- MetaDocEval QC / verifier tamper cases ---------------------------------------------
     d = _copy("llm_qc_ratio_tamper")
