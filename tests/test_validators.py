@@ -268,11 +268,61 @@ def test_metadoceval_levenshtein_and_threshold_boundaries():
     )
     assert ok_t, problems_t
     assert info_t["max_levenshtein_ratio"] == 0.30 and info_t["edit_shape"] == "replacement"
+    # exact Levenshtein boundary (<= threshold accepted, just above rejected)
+    tail80 = (" the committee published a detailed report about costs in old labor")[:64]
+    orig20 = "q" * 16 + tail80  # len 80
+    ed20 = "z" * 16 + tail80  # 16/80 = 0.20 exactly
+    assert len(orig20) == len(ed20) == 80
+    ok20, probs20, info20 = validate_llm_perturb_payload(
+        "antonym", orig20, {"edited_sentence": ed20, "note": "x", "skip": False, "reason": None})
+    assert ok20, probs20
+    assert info20["levenshtein_ratio"] == pytest.approx(0.20)
+    over20 = "z" * 17 + tail80[1:]  # 17/80 = 0.2125 > 0.20
+    assert len(over20) == 80
+    ok_over20, probs_over20, _ = validate_llm_perturb_payload(
+        "antonym", orig20, {"edited_sentence": over20, "note": "x", "skip": False, "reason": None})
+    assert not ok_over20 and any("levenshtein ratio too high" in p for p in probs_over20), probs_over20
+    tail100 = (" the committee published a detailed report about costs in old labor and offices")[:70]
+    orig30 = "q" * 30 + tail100  # len 100
+    ed30 = "z" * 30 + tail100  # 30/100 = 0.30 exactly
+    assert len(orig30) == len(ed30) == 100
+    ok30, probs30, _ = validate_llm_perturb_payload(
+        "tense", orig30, {"edited_sentence": ed30, "note": "x", "skip": False, "reason": None})
+    assert ok30, probs30
+    over30 = "z" * 31 + tail100[1:]  # 0.31 > 0.30
+    assert len(over30) == 100
+    ok_over30, probs_over30, _ = validate_llm_perturb_payload(
+        "tense", orig30, {"edited_sentence": over30, "note": "x", "skip": False, "reason": None})
+    assert not ok_over30 and any("levenshtein ratio too high" in p for p in probs_over30), probs_over30
     # 2-arg validate_edited_sentence remains compatible and still returns QC info
     ok2, problems2, info2 = validate_edited_sentence(orig, orig.replace("committee", "panel"))
     assert ok2, problems2
     assert "levenshtein_ratio" in info2 and "qc_checks" in info2
+    assert info2["qc_checks"]["single_hunk"] is True
     assert not validate_edited_sentence(orig, orig)[0]
+
+
+def test_metadoceval_single_hunk_rejects_disjoint_edits():
+    orig = "The committee published a detailed report about production costs in the old factory."
+    disjoint = orig.replace("committee", "panel").replace("factory", "plant")
+    # small Levenshtein ratio + replacement shape, but two changed hunks separated by alnum text
+    ok, problems, _ = validate_llm_perturb_payload(
+        "antonym", orig,
+        {"edited_sentence": disjoint, "note": "x", "skip": False, "reason": None},
+    )
+    assert not ok and any("disjoint" in p for p in problems), problems
+    ok2, problems2, _ = validate_edited_sentence(orig, disjoint)
+    assert not ok2 and any("disjoint" in p for p in problems2), problems2
+    # adjacent phrase replacement (difference split across a space) is still one merged edit
+    orig2 = "The report was very good and the committee published it."
+    edited2 = orig2.replace("very good", "quite bad")
+    ok3, problems3, info3 = validate_llm_perturb_payload(
+        "mask_infill", orig2,
+        {"edited_sentence": edited2, "note": "x", "skip": False, "reason": None},
+    )
+    assert ok3, problems3
+    assert info3["edit_shape"] == "replacement"
+    assert info3["qc_checks"]["single_hunk"] is True and info3["qc_checks"]["hunk_count"] == 1
 
 
 def test_metadoceval_op_shape_checks_and_skip():

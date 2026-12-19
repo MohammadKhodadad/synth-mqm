@@ -348,6 +348,40 @@ def single_edit_region(original: str, edited: str) -> tuple[int, int, int, int]:
     return o_s, o_e, e_s, e_e
 
 
+def find_edit_hunks(original: str, edited: str) -> list[tuple[int, int, int, int]]:
+    """Return changed hunks as (orig_start, orig_end, edit_start, edit_end).
+
+    Uses difflib opcodes. Non-equal opcodes separated only by equal blocks containing no
+    alphanumeric characters (e.g. punctuation/whitespace bridges, including phrase replacements
+    like `very good` -> `quite bad` split at the space) or by an equal block that is one shared
+    word-internal fragment (e.g. `committee` -> `panel` split around the shared `e`) are merged
+    into one edit. Changed hunks separated by equal text containing alphanumeric characters across
+    a word boundary are distinct/disjoint edits and are rejected by the single-edit validator.
+    """
+    hunks: list[tuple[int, int, int, int]] = []
+    sm = difflib.SequenceMatcher(None, original, edited, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        if hunks:
+            prev = hunks[-1]
+            between_orig = original[prev[1]:i1]
+            between_edit = edited[prev[3]:j1]
+            # Merge punctuation/whitespace-bridged hunks, and difflib splits inside a single word
+            # (e.g. committee -> panel may split around a shared internal 'e').
+            no_alnum_bridge = not any(ch.isalnum() for ch in between_orig)
+            single_word_bridge = bool(
+                between_orig and between_edit
+                and all(_is_word_char(c) for c in between_orig)
+                and all(_is_word_char(c) for c in between_edit)
+            )
+            if no_alnum_bridge or single_word_bridge:
+                hunks[-1] = (prev[0], i2, prev[2], j2)
+                continue
+        hunks.append((i1, i2, j1, j2))
+    return hunks
+
+
 def _edit_shape(orig_mid: str, edit_mid: str) -> str:
     if orig_mid and edit_mid:
         return "replacement"
@@ -451,6 +485,17 @@ def validate_edited_sentence(
     threshold = float(spec["max_levenshtein_ratio"]) if spec else None
     shape = _edit_shape(shape_orig_mid, shape_edit_mid)
     shape_problems: list[str] = []
+    if edited != orig:
+        hunks = find_edit_hunks(orig, edited)
+        if len(hunks) > 1 and enforce_qc:
+            problems.append(
+                f"multiple disjoint edit hunks ({len(hunks)} changes separated by alphanumeric text); "
+                "only ONE contiguous edit region is allowed"
+            )
+        single_hunk = len(hunks) <= 1
+    else:
+        hunks = []
+        single_hunk = False
     if spec is not None and enforce_qc:
         if threshold is not None and lev_raw > threshold + 1e-12:
             problems.append(f"levenshtein ratio too high ({lev:.4f} > {threshold:.2f}) for {op}")
@@ -463,6 +508,8 @@ def validate_edited_sentence(
         "nonempty_words": edited_words > 0,
         "length_ok": length_ok,
         "single_edit_region": bool(edit_mid or orig_mid),
+        "single_hunk": single_hunk,
+        "hunk_count": len(hunks),
         "similarity_ok": sim >= _SIMILARITY_MIN,
         "levenshtein_ok": (lev_raw <= threshold + 1e-12) if threshold is not None else True,
         "edit_shape": shape,
@@ -674,7 +721,8 @@ def validate_llm_perturb_payload(
 
     Returns QC metadata in `info` (`similarity`, `levenshtein_ratio`, `max_levenshtein_ratio`,
     `sentence_words`, `edit_shape`, `qc_checks`, ...). `enforce_qc=False` is only for legacy replay of
-    rows created before the MetaDocEval-inspired shape/threshold QC existed.
+    rows created before the MetaDocEval-inspired shape/threshold/single-hunk QC existed (classic/anchored
+    archived replay compatibility); the triplet tier always enforces it.
     """
     if op not in LLM_OPS:
         return False, [f"unknown op {op!r}"], {}

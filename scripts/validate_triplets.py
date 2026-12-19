@@ -449,6 +449,8 @@ def _check_llm_row_replay(
         }
         qc_edit = edit.get("qc")
         verifier_edit = edit.get("verifier")
+        # Legacy prior-task rows (config `verify` key absent) may omit the new QC/verifier metadata.
+        # Explicit `verify: false` still requires all QC fields/metadata but forbids verifier fields/calls.
         legacy_no_qc = (not verify_explicit) and qc_edit is None and verifier_edit is None
         ok, probs, info = validate_llm_perturb_payload(
             raw_op, orig_sent, payload, enforce_qc=not legacy_no_qc,
@@ -464,6 +466,11 @@ def _check_llm_row_replay(
             if not isinstance(qc_edit, dict):
                 problems.append(f"{rid}: LLM edit[{i}].qc missing/invalid")
             else:
+                exp_qc_keys = {"similarity", "levenshtein_ratio", "threshold", "checks"}
+                if set(qc_edit) != exp_qc_keys:
+                    problems.append(
+                        f"{rid}: LLM edit[{i}].qc keys {sorted(qc_edit)} != expected {sorted(exp_qc_keys)}"
+                    )
                 exp_qc = {
                     "similarity": info.get("similarity"),
                     "levenshtein_ratio": info.get("levenshtein_ratio"),
@@ -484,6 +491,11 @@ def _check_llm_row_replay(
             if not isinstance(verifier_edit, dict):
                 problems.append(f"{rid}: LLM edit[{i}].verifier missing when verify=true")
             else:
+                exp_vkeys = {"provider", "model", "request_id", "cached", "valid", "reason"}
+                if set(verifier_edit) != exp_vkeys:
+                    problems.append(
+                        f"{rid}: LLM edit[{i}].verifier keys {sorted(verifier_edit)} != expected {sorted(exp_vkeys)}"
+                    )
                 for vk in ("provider", "model", "request_id", "cached", "valid", "reason"):
                     if vk not in verifier_edit:
                         problems.append(f"{rid}: LLM edit[{i}].verifier.{vk} missing")
@@ -501,7 +513,10 @@ def _check_llm_row_replay(
                         f"{rid}: LLM edit[{i}].verifier.request_id must equal <generation_rid>:verify"
                     )
         elif verifier_edit is not None:
-            problems.append(f"{rid}: LLM edit[{i}].verifier must be null when llm_perturbation.verify is false/absent")
+            problems.append(
+                f"{rid}: LLM edit[{i}].verifier must be null when llm_perturbation.verify is false "
+                "(or the verify key is absent for legacy rows)"
+            )
         prov = edit.get("provenance")
         if not isinstance(prov, dict) or not all(k in prov for k in ("provider", "model", "request_id", "cached")):
             problems.append(f"{rid}: LLM edit[{i}] provenance missing required keys")
@@ -581,6 +596,14 @@ def _check_llm_row_replay(
         if not isinstance(qc_summary, dict):
             problems.append(f"{rid}: annotations.llm.quality_control missing/invalid")
         else:
+            exp_qc_summary_keys = {
+                "qc_version", "verified", "verify", "ops", "thresholds", "edit_shapes",
+                "prompt_version", "verify_prompt_version",
+            }
+            if set(qc_summary) != exp_qc_summary_keys:
+                problems.append(
+                    f"{rid}: quality_control keys {sorted(qc_summary)} != expected {sorted(exp_qc_summary_keys)}"
+                )
             if qc_summary.get("qc_version") != PERTURB_QC_VERSION:
                 problems.append(
                     f"{rid}: quality_control.qc_version {qc_summary.get('qc_version')!r} != {PERTURB_QC_VERSION!r}"
@@ -595,8 +618,13 @@ def _check_llm_row_replay(
             if qc_summary.get("thresholds") != exp_thresholds:
                 problems.append(f"{rid}: quality_control.thresholds != per-op LLM_OPS thresholds")
             exp_shapes = {o: str(LLM_OPS[o].get("edit_shape") or "any") for o in raw_ops}
-            if "edit_shapes" in qc_summary and qc_summary.get("edit_shapes") != exp_shapes:
+            if qc_summary.get("edit_shapes") != exp_shapes:
                 problems.append(f"{rid}: quality_control.edit_shapes != per-op LLM_OPS edit shapes")
+            exp_pv = pv_perturb or PERTURB_PROMPT_VERSION
+            if qc_summary.get("prompt_version") != exp_pv:
+                problems.append(
+                    f"{rid}: quality_control.prompt_version {qc_summary.get('prompt_version')!r} != {exp_pv!r}"
+                )
             exp_pv_verify = (pv_perturb_verify or PERTURB_VERIFY_PROMPT_VERSION) if llm_verify else None
             if qc_summary.get("verify_prompt_version") != exp_pv_verify:
                 problems.append(f"{rid}: quality_control.verify_prompt_version mismatch")
@@ -2433,6 +2461,9 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append(f"llm_perturb_verify call {rid!r}: op != base generation call op")
             if base_call.get("status") != "accepted":
                 errors.append(f"llm_perturb_verify call {rid!r}: base generation call is not accepted")
+    verify_call_by_rid: dict[str, dict[str, Any]] = {}
+    for c in verify_calls_u:
+        verify_call_by_rid[str(c.get("request_id"))] = c
 
     def _validate_failure_pairs(
         kind_label: str, call_items: list[dict[str, Any]], fail_items: list[dict[str, Any]],
@@ -2475,10 +2506,23 @@ def validate(dataset_dir: Path) -> list[str]:
     verify_edit_rids_llm: list[str] = []
     for r in llm_rows_all:
         llm_det = ((r.get("annotations") or {}).get("llm") or {})
-        for ed in llm_det.get("edits") or []:
+        for j, ed in enumerate(llm_det.get("edits") or []):
             if isinstance(ed, dict):
-                gen_rid = str((ed.get("provenance") or {}).get("request_id") or "")
+                prov = ed.get("provenance") if isinstance(ed.get("provenance"), dict) else {}
+                gen_rid = str(prov.get("request_id") or "")
                 edit_rids_llm.append(gen_rid)
+                gen_call = call_by_rid.get(gen_rid)
+                if gen_call is not None and gen_call.get("status") == "accepted":
+                    for pk in ("provider", "model", "cached"):
+                        if prov.get(pk) != gen_call.get(pk):
+                            errors.append(
+                                f"{r.get('record_id')}: LLM edit[{j}] provenance.{pk} {prov.get(pk)!r} "
+                                f"!= accepted llm_perturb call {gen_call.get(pk)!r} ({gen_rid})"
+                            )
+                    if str(prov.get("request_id") or "") != str(gen_call.get("request_id") or ""):
+                        errors.append(
+                            f"{r.get('record_id')}: LLM edit[{j}] provenance.request_id != accepted llm_perturb call"
+                        )
                 ver = ed.get("verifier")
                 if isinstance(ver, dict):
                     ver_rid = str(ver.get("request_id") or "")
@@ -2487,6 +2531,19 @@ def validate(dataset_dir: Path) -> list[str]:
                         errors.append(
                             f"{r.get('record_id')}: LLM edit verifier.request_id {ver_rid!r} != <gen_rid>:verify"
                         )
+                    vcall = verify_call_by_rid.get(ver_rid)
+                    if llm_verify and vcall is not None and vcall.get("status") == "accepted":
+                        for vk in ("provider", "model", "cached"):
+                            if ver.get(vk) != vcall.get(vk):
+                                errors.append(
+                                    f"{r.get('record_id')}: LLM edit[{j}] verifier.{vk} {ver.get(vk)!r} "
+                                    f"!= accepted llm_perturb_verify call {vcall.get(vk)!r} ({ver_rid})"
+                                )
+                        if str(ver.get("request_id") or "") != str(vcall.get("request_id") or ""):
+                            errors.append(
+                                f"{r.get('record_id')}: LLM edit[{j}] verifier.request_id != accepted "
+                                "llm_perturb_verify call"
+                            )
     if len(edit_rids_llm) != len(set(edit_rids_llm)):
         errors.append("llm_perturbed rows have duplicate edit provenance request_ids")
     if len(verify_edit_rids_llm) != len(set(verify_edit_rids_llm)):

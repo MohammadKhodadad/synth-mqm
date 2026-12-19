@@ -140,6 +140,19 @@ def _parse_llm_rid(rid):
     return m.groupdict()
 
 
+def _resync_manifest_files(d):
+    manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    for fname in ("documents.jsonl", "anchors.jsonl", "candidates.jsonl", "triplets.jsonl"):
+        p = d / fname
+        with p.open(encoding="utf-8") as fh:
+            n_rows = sum(1 for _ in fh)
+        manifest["files"][fname] = {
+            "rows": n_rows, "bytes": p.stat().st_size,
+            "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+        }
+    (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+
 class _FakeLLMBackend:
     name = "test-backend"
     model = "test-model"
@@ -675,11 +688,12 @@ def _write_llm_replay_fixture(tmp_path, *, anchors_n=2, ops=None, counts=None, s
                 }]}
             else:
                 original = target[:12]
+                better_text = target.replace(original, original + " ", 1)
                 payload = {"doc_id": doc_id, "edits": [{
                     "original": original, "improved": original + " ", "category": "fluency/grammar",
                     "severity": "minor", "reason": "test minimal edit",
                 }]}
-                all_bases.append((f"{aid}:{lg}:better", target))
+                all_bases.append((f"{aid}:{lg}:better", better_text))
             entries.append({"request_id": rid, "response": payload})
             all_bases.append((f"{aid}:{lg}:human", target))
     for base_id, base_text in all_bases:
@@ -860,6 +874,19 @@ def test_triplets_build_e2e_llm_perturbation_replay_and_validator(tmp_path, monk
                for st in lnv["per_n"].values())
     assert m_nv["llm"]["stages"] == ["improve", "llm_perturb"]
     assert validator.validate(out_nv) == []
+    # Explicit verify:false is stricter than legacy absent-verify rows: QC/shape metadata is still required.
+    d_nv_legacy = tmp_path / "llm_verify_false_missing_qc"
+    shutil.copytree(out_nv, d_nv_legacy)
+    rows_nv_bad = _jsonl(d_nv_legacy / "candidates.jsonl")
+    lrow_nv = next(r for r in rows_nv_bad if r["candidate_kind"] == "llm_perturbed")
+    del lrow_nv["annotations"]["llm"]["edits"][0]["qc"]
+    del lrow_nv["annotations"]["llm"]["quality_control"]
+    _write_jsonl(d_nv_legacy / "candidates.jsonl", rows_nv_bad)
+    _resync_manifest_files(d_nv_legacy)
+    verrs_nv = validator.validate(d_nv_legacy)
+    assert not any("sha256 mismatch" in e for e in verrs_nv), verrs_nv[:5]
+    assert any(".qc missing/invalid" in e for e in verrs_nv), verrs_nv[:10]
+    assert any("quality_control missing/invalid" in e for e in verrs_nv), verrs_nv[:10]
 
     out_no = _build_toy(tmp_path, monkeypatch, anchors_n=1, fixture=None, no_llm=True, build_dir="out_no_llm",
                         patch={"llm_perturbation": _llm_cfg(LLM_TEST_OPS, {"1": "all", "2": "all"}, enabled=True)})
@@ -1099,6 +1126,82 @@ def test_validator_llm_perturbation_tamper_cases(tmp_path, monkeypatch):
     assert any("verify_orphaned_accepted_calls" in e for e in verrs), verrs[:10]
     assert any("verify_calls.accepted != actual usage calls" in e for e in verrs), verrs[:10]
     assert any("call_summary.verification.accepted != actual" in e for e in verrs), verrs[:10]
+
+    # ---- P1: row provenance/verifier provenance must equal accepted calls (hash-resynced) ----
+    for field, value in (("provider", "tampered-provider"), ("model", "tampered-model"), ("cached", True)):
+        d = _copy(f"llm_gen_prov_{field}")
+        rows = _jsonl(d / "candidates.jsonl")
+        lrow = next(r for r in rows if r["candidate_kind"] == "llm_perturbed" and r["complexity"] == "single")
+        lrow["annotations"]["llm"]["edits"][0]["provenance"][field] = value
+        _write_jsonl(d / "candidates.jsonl", rows)
+        _resync_manifest_files(d)
+        verrs = validator.validate(d)
+        assert not any("sha256 mismatch" in e for e in verrs), verrs[:5]
+        assert any(
+            f"provenance.{field}" in e and "accepted llm_perturb call" in e for e in verrs
+        ), verrs[:10]
+
+    for field, value in (("provider", "tampered-verifier"), ("model", "tampered-model"), ("cached", True)):
+        d = _copy(f"llm_verify_prov_{field}")
+        rows = _jsonl(d / "candidates.jsonl")
+        lrow = next(r for r in rows if r["candidate_kind"] == "llm_perturbed")
+        lrow["annotations"]["llm"]["edits"][0]["verifier"][field] = value
+        _write_jsonl(d / "candidates.jsonl", rows)
+        _resync_manifest_files(d)
+        verrs = validator.validate(d)
+        assert not any("sha256 mismatch" in e for e in verrs), verrs[:5]
+        assert any(
+            f"verifier.{field}" in e and "accepted llm_perturb_verify call" in e for e in verrs
+        ), verrs[:10]
+
+    # ---- P2 #1: strict quality_control/qc/verifier key+value enforcement (hash-resynced) ----
+    d = _copy("llm_qc_missing_edit_shapes")
+    rows = _jsonl(d / "candidates.jsonl")
+    lrow = next(r for r in rows if r["candidate_kind"] == "llm_perturbed")
+    del lrow["annotations"]["llm"]["quality_control"]["edit_shapes"]
+    _write_jsonl(d / "candidates.jsonl", rows)
+    _resync_manifest_files(d)
+    verrs = validator.validate(d)
+    assert not any("sha256 mismatch" in e for e in verrs), verrs[:5]
+    assert any("quality_control keys" in e for e in verrs), verrs[:5]
+    assert any("quality_control.edit_shapes" in e for e in verrs), verrs[:5]
+
+    d = _copy("llm_qc_wrong_edit_shapes")
+    rows = _jsonl(d / "candidates.jsonl")
+    lrow = next(r for r in rows if r["candidate_kind"] == "llm_perturbed")
+    qc = lrow["annotations"]["llm"]["quality_control"]
+    op0 = lrow["perturbation_ops"][0][4:]
+    qc["edit_shapes"][op0] = "insertion" if LLM_OPS[op0]["edit_shape"] != "insertion" else "deletion"
+    _write_jsonl(d / "candidates.jsonl", rows)
+    _resync_manifest_files(d)
+    verrs = validator.validate(d)
+    assert not any("sha256 mismatch" in e for e in verrs), verrs[:5]
+    assert any("quality_control.edit_shapes != per-op LLM_OPS edit shapes" in e for e in verrs), verrs[:5]
+
+    d = _copy("llm_qc_wrong_prompt_version")
+    rows = _jsonl(d / "candidates.jsonl")
+    lrow = next(r for r in rows if r["candidate_kind"] == "llm_perturbed")
+    lrow["annotations"]["llm"]["quality_control"]["prompt_version"] = "wrong-prompt-version"
+    _write_jsonl(d / "candidates.jsonl", rows)
+    _resync_manifest_files(d)
+    verrs = validator.validate(d)
+    assert not any("sha256 mismatch" in e for e in verrs), verrs[:5]
+    assert any("quality_control.prompt_version" in e for e in verrs), verrs[:5]
+
+    d = _copy("llm_qc_keys_extra")
+    rows = _jsonl(d / "candidates.jsonl")
+    lrow = next(r for r in rows if r["candidate_kind"] == "llm_perturbed")
+    lrow["annotations"]["llm"]["edits"][0]["qc"]["extra_key"] = 1
+    del lrow["annotations"]["llm"]["edits"][0]["qc"]["checks"]
+    lrow["annotations"]["llm"]["edits"][0]["verifier"]["extra_key"] = 1
+    lrow["annotations"]["llm"]["quality_control"]["extra_key"] = 1
+    _write_jsonl(d / "candidates.jsonl", rows)
+    _resync_manifest_files(d)
+    verrs = validator.validate(d)
+    assert not any("sha256 mismatch" in e for e in verrs), verrs[:5]
+    assert any(".qc keys" in e for e in verrs), verrs[:5]
+    assert any(".verifier keys" in e for e in verrs), verrs[:5]
+    assert any("quality_control keys" in e for e in verrs), verrs[:5]
 
 
 def test_validator_llm_replay_rejects_reediting_previously_edited_sentence(tmp_path, monkeypatch):

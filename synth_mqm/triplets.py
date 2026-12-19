@@ -2176,8 +2176,11 @@ def build_llm_perturb_rows(
     base/deterministic/LLM rows. `"all"` attempts every (base, op-subset) once; numeric N samples
     distinct combinations seeded round-robin over shuffled bases/combos without replacement and stops
     at N accepted rows (honest shortfall/exhausted); N=0 generates none; enabled=false or no_llm generates
-    no rows/calls. Calls are logged with kind="llm_perturb"; accepted calls from a failed later step are
-    kept and disclosed as orphaned accepted calls.
+    no rows/calls. Generation calls are logged with kind="llm_perturb"; when verify=true, each
+    candidate edit passing deterministic QC also triggers an independent verifier call logged with
+    kind="llm_perturb_verify" at `<gen_rid>:verify` before acceptance. Accepted calls of either kind
+    from rejected attempts or failed later multi steps are kept and disclosed as orphaned accepted
+    calls per kind, and generation/verification call stats are tracked separately.
     """
     calls = calls if calls is not None else []
     failures = failures if failures is not None else []
