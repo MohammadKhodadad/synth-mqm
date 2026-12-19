@@ -71,7 +71,7 @@ from synth_mqm.llm_perturb import (  # noqa: E402
     LLM_OPS,
     PERTURB_QC_VERSION,
     PERTURB_VERIFY_PROMPT_VERSION,
-    single_edit_region,
+    llm_edit_region,
     validate_llm_perturb_payload,
 )
 from synth_mqm.llm_perturb import levenshtein_ratio as llm_levenshtein_ratio  # noqa: E402
@@ -576,7 +576,7 @@ def _check_llm_row_replay(
             problems.append(f"{rid}: LLM edit[{i}] provenance missing required keys")
         elif not str(prov.get("request_id") or ""):
             problems.append(f"{rid}: LLM edit[{i}] provenance.request_id missing")
-        o_s, o_e, e_s, e_e = single_edit_region(orig_sent, edited_sent)
+        o_s, o_e, e_s, e_e = llm_edit_region(orig_sent, edited_sent)
         orig_mid, edit_mid = orig_sent[o_s:o_e], edited_sent[e_s:e_e]
         ns, ne = s + e_s, s + e_e
         delta = len(edited_sent) - len(orig_sent)

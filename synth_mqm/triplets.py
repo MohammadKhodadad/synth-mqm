@@ -79,8 +79,8 @@ from .llm_perturb import (
     build_perturb_user_prompt,
     build_perturb_verify_system_prompt,
     build_perturb_verify_user_prompt,
+    llm_edit_region,
     select_sentence_context,
-    single_edit_region,
     validate_llm_perturb_payload,
     validate_perturb_verify_payload,
 )
@@ -1849,7 +1849,7 @@ def _llm_edit_error(
 ) -> tuple[dict[str, Any], int, int, int, int, str, str]:
     """Build the requested-label LLM MQM error for one validated single edit (clean removed/orig fields)."""
     spec = LLM_OPS[op]
-    o_s, o_e, e_s, e_e = single_edit_region(orig_sentence, edited_sentence)
+    o_s, o_e, e_s, e_e = llm_edit_region(orig_sentence, edited_sentence)
     span_text = edited_sentence[e_s:e_e]
     orig_mid = orig_sentence[o_s:o_e]
     removed = orig_mid if (not span_text and orig_mid) else None

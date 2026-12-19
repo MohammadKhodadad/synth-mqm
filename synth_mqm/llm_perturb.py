@@ -348,6 +348,35 @@ def single_edit_region(original: str, edited: str) -> tuple[int, int, int, int]:
     return o_s, o_e, e_s, e_e
 
 
+def minimal_edit_region(original: str, edited: str) -> tuple[int, int, int, int]:
+    """Return the character-minimal changed region (longest common prefix/suffix).
+
+    Pure insertions/deletions have a zero-length side here; unlike `single_edit_region` this does
+    not expand the region to whole-word boundaries.
+    """
+    n, m = len(original), len(edited)
+    prefix = 0
+    while prefix < n and prefix < m and original[prefix] == edited[prefix]:
+        prefix += 1
+    suffix = 0
+    while suffix < (n - prefix) and suffix < (m - prefix) and original[n - 1 - suffix] == edited[m - 1 - suffix]:
+        suffix += 1
+    return prefix, n - suffix, prefix, m - suffix
+
+
+def llm_edit_region(original: str, edited: str) -> tuple[int, int, int, int]:
+    """Changed-region convention for LLM MQM edit spans.
+
+    A pure deletion (non-empty raw removed text, empty raw inserted text) uses the character-minimal
+    zero-length region at the deletion point so the error is a point span with `removed_text`; all
+    other edits keep the existing word-boundary-expanded `single_edit_region` behavior.
+    """
+    o_s, o_e, e_s, e_e = minimal_edit_region(original, edited)
+    if o_s < o_e and e_s == e_e:
+        return o_s, o_e, e_s, e_e
+    return single_edit_region(original, edited)
+
+
 _MAX_WORD_INTERNAL_BRIDGE = 2
 
 

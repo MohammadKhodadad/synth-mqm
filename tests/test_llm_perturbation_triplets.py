@@ -36,6 +36,9 @@ from synth_mqm.llm_perturb import (  # noqa: E402
     PERTURB_QC_VERSION,
     PERTURB_VERIFY_PROMPT_VERSION,
     levenshtein_ratio,
+    llm_edit_region,
+    minimal_edit_region,
+    single_edit_region,
 )
 from synth_mqm.llm_perturb import lang_name as llm_lang_name  # noqa: E402
 from synth_mqm.perturb import word_count  # noqa: E402
@@ -1380,6 +1383,222 @@ def test_validator_llm_replay_rejects_reediting_previously_edited_sentence(tmp_p
     _write_jsonl(d / "candidates.jsonl", rows)
     verrs = validator.validate(d)
     assert any("overlaps previously edited sentence interval" in e for e in verrs), verrs[:10]
+
+
+def test_llm_edit_region_and_error_deletion_conventions():
+    # Pure deletions: zero-length point span in edited text, exact raw deleted substring,
+    # empty span_text, no original_span_text — including word-expansion and CJK cases.
+    cases = [
+        ("omit_ne", "The committee approved the plan today.", "The committee approved plan today.", "the "),
+        ("omit_subject", "This is a test.", "This is a .", "test"),
+        ("omit_ne", "这是一个测试句子。", "这是一个句子。", "测试"),
+        ("omit_conjunction", "这些都随着产出而直接变化。", "这些都随着产出直接变化。", "而"),
+        ("omit_subject", "Algunos acompañaban los trabajos.", "Acompañaban los trabajos.", "lgunos a"),
+    ]
+    for op, orig, edited, removed in cases:
+        raw_os, raw_oe, raw_es, raw_ee = minimal_edit_region(orig, edited)
+        assert orig[raw_os:raw_oe] == removed and edited[raw_es:raw_ee] == "" and raw_es == raw_ee
+        region = llm_edit_region(orig, edited)
+        assert region == (raw_os, raw_oe, raw_es, raw_ee)
+        # Deleting the raw removed substring at the edited point reproduces the edited sentence.
+        assert edited[:raw_es] == orig[:raw_os] and edited[raw_ee:] == orig[raw_oe:]
+        edit_start = 1000
+        err, o_s, o_e, e_s, e_e, orig_mid, span_text = triplets._llm_edit_error(
+            op, orig, edited, edit_start, "delete note",
+        )
+        assert (o_s, o_e, e_s, e_e) == region
+        assert orig_mid == removed and span_text == ""
+        assert err["span_start"] == err["span_end"] == edit_start + e_s
+        assert err["span_text"] == "" and err["removed_text"] == removed
+        assert err["original_span_text"] is None and err["weight"] > 0
+        assert "| model note: delete note" in err["note"]
+    # Non-deletion edits keep the existing single_edit_region convention/fields unchanged.
+    for op, orig, edited in [
+        ("negation", "Le chat dort.", "Le chien dort."),
+        ("plausible_insert", "Le chat dort.", "Le petit chat dort."),
+    ]:
+        old_region = single_edit_region(orig, edited)
+        assert llm_edit_region(orig, edited) == old_region
+        o_s, o_e, e_s, e_e = old_region
+        old_orig_mid, old_span = orig[o_s:o_e], edited[e_s:e_e]
+        assert old_span  # non-deletion spans are non-empty
+        err, _o_s, _o_e, nes, nee, _orig_mid, span = triplets._llm_edit_error(op, orig, edited, 50, "")
+        assert (nes, nee) == (e_s, e_e) and span == old_span
+        assert err["span_start"] == 50 + e_s and err["span_end"] == 50 + e_e
+        assert err["span_text"] == old_span
+        assert err["original_span_text"] == (old_orig_mid if old_span and old_orig_mid else None)
+        assert err["removed_text"] is None
+
+
+def _deletion_fixture_and_patch(tmp_path, ops=None, counts=None):
+    ops = list(ops if ops is not None else ["negation", "omit_ne", "plausible_insert"])
+    counts = dict(counts if counts is not None else {"1": "all", "2": "all"})
+    fixture = _write_llm_replay_fixture(tmp_path, anchors_n=1, ops=ops, counts=counts)
+    patch = _llm_e2e_patch()
+    patch["llm_perturbation"] = _llm_cfg(ops, counts, enabled=True, seed=13)
+    return fixture, patch
+
+
+def test_triplets_llm_deletion_single_multi_replay_and_validator(tmp_path, monkeypatch):
+    fixture, patch = _deletion_fixture_and_patch(tmp_path)
+    out = _build_toy(tmp_path, monkeypatch, anchors_n=1, fixture=fixture, patch=patch)
+    validator = _load_validator()
+    assert validator.validate(out) == []
+    rows = _jsonl(out / "candidates.jsonl")
+    llm_rows = [r for r in rows if r["candidate_kind"] == "llm_perturbed"]
+    assert llm_rows
+    single_del = multi_del = 0
+    for row in llm_rows:
+        _assert_llm_row_replays(row, rows)
+        edits = row["annotations"]["llm"]["edits"]
+        errs = row["annotations"]["errors"]
+        cur = row["base_text"]
+        expected = []
+        for edit, err in zip(edits, errs, strict=True):
+            orig_sent, edited_sent = edit["original_sentence"], edit["edited_sentence"]
+            s, e = edit["orig_start"], edit["orig_end"]
+            assert cur[s:e] == orig_sent
+            delta = len(edited_sent) - len(orig_sent)
+            mapped = []
+            for pe in expected:
+                ps, pe_end = pe["span_start"], pe["span_end"]
+                if pe_end <= s:
+                    ms, me = ps, pe_end
+                elif ps >= e:
+                    ms, me = ps + delta, pe_end + delta
+                else:
+                    raise AssertionError(f"unexpected edit overlap in {row['record_id']}")
+                mapped.append({**pe, "span_start": ms, "span_end": me})
+            o_s, o_e, e_s, e_e = llm_edit_region(orig_sent, edited_sent)
+            orig_mid, edit_mid = orig_sent[o_s:o_e], edited_sent[e_s:e_e]
+            is_del = bool(o_s < o_e and e_s == e_e)
+            if is_del:
+                if row["complexity"] == "single":
+                    single_del += 1
+                else:
+                    multi_del += 1
+                assert err["span_start"] == err["span_end"]
+                assert err["span_text"] == "" and err["removed_text"] == orig_mid
+                assert err["original_span_text"] is None
+            else:
+                assert err["removed_text"] is None
+            expected = mapped + [{
+                "span_start": s + e_s, "span_end": s + e_e, "span_text": edit_mid,
+                "original_span_text": orig_mid if (edit_mid and orig_mid) else None,
+                "removed_text": orig_mid if (not edit_mid and orig_mid) else None,
+            }]
+            cur = cur[:s] + edited_sent + cur[e:]
+        assert cur == row["candidate_text"]
+        assert [
+            (e["span_start"], e["span_end"], e["span_text"], e["original_span_text"], e["removed_text"])
+            for e in errs
+        ] == [
+            (x["span_start"], x["span_end"], x["span_text"], x["original_span_text"], x["removed_text"])
+            for x in expected
+        ]
+        assert row["annotations"]["scores"] == score_errors(errs, max(1, word_count(row["candidate_text"])))
+    assert single_del > 0 and multi_del > 0
+    # A row may not include its base; re-run replay helper against its base_text is covered by validator;
+    # validate also checks triplet llm_negative copies and subsets.
+    trips = _jsonl(out / "triplets.jsonl")
+    by_id = {r["record_id"]: r for r in llm_rows}
+    for t in trips:
+        if "llm_negative" in t:
+            nrow = by_id[t["negative_record_id"]]
+            assert t["llm_negative"]["errors"] == nrow["annotations"]["errors"]
+            assert t["llm_negative"]["scores"] == nrow["annotations"]["scores"]
+
+
+def _resync_llm_tamper_files(d: Path) -> None:
+    manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    for rel in ("candidates.jsonl", "subsets/negative_llm.jsonl", "triplets.jsonl"):
+        p = d / rel
+        if p.exists():
+            manifest["files"][rel] = {
+                "rows": sum(1 for _ in p.open(encoding="utf-8")),
+                "bytes": p.stat().st_size,
+                "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+            }
+    (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+
+def test_validator_llm_deletion_span_tamper_cases(tmp_path, monkeypatch):
+    fixture, patch = _deletion_fixture_and_patch(tmp_path, ops=["negation", "omit_ne"], counts={"1": "all"})
+    out = _build_toy(tmp_path, monkeypatch, anchors_n=1, fixture=fixture, patch=patch)
+    validator = _load_validator()
+    assert validator.validate(out) == []
+    # Pick a single-deletion LLM candidate not referenced by a triplet (so candidate-only tamper is isolated).
+    referenced = {t["negative_record_id"] for t in _jsonl(out / "triplets.jsonl") if "llm_negative" in t}
+
+    def _copy_and_patch(name, mutate):
+        d = tmp_path / name
+        shutil.copytree(out, d)
+        rows = _jsonl(d / "candidates.jsonl")
+        target = None
+        for r in rows:
+            if r["candidate_kind"] == "llm_perturbed" and r["record_id"] not in referenced:
+                if any(
+                    e["span_start"] == e["span_end"] and e["span_text"] == "" and e.get("removed_text")
+                    for e in r["annotations"]["errors"]
+                ):
+                    target = r
+                    break
+        assert target is not None
+        mutate(target)
+        _write_jsonl(d / "candidates.jsonl", rows)
+        llm_rows = [r for r in rows if r.get("group") == "negative_llm"]
+        _write_jsonl(d / "subsets" / "negative_llm.jsonl", llm_rows)
+        _resync_llm_tamper_files(d)
+        return d, target
+
+    # 1) Old malformed legacy pattern: nonzero span pointing at retained following char + original_span_text.
+    def _legacy_malformed(row):
+        err = next(e for e in row["annotations"]["errors"] if e["span_start"] == e["span_end"])
+        text = row["candidate_text"]
+        point = err["span_start"]
+        assert point < len(text) and text[point]
+        ch = text[point]
+        err["span_end"] = point + 1
+        err["span_text"] = ch
+        err["original_span_text"] = (err["removed_text"] or "") + ch
+        err["removed_text"] = None
+
+    d, _ = _copy_and_patch("llm_deletion_legacy_malformed", _legacy_malformed)
+    verrs = validator.validate(d)
+    assert not any("sha256 mismatch" in e for e in verrs), verrs[:5]
+    assert any("does not match replayed edit region" in e for e in verrs), verrs[:10]
+    assert any("removed_text does not match replayed edit" in e for e in verrs), verrs[:10]
+    assert any("original_span_text does not match replayed edit" in e for e in verrs), verrs[:10]
+
+    # 2) Zero-length span but missing removed_text.
+    def _missing_removed(row):
+        err = next(e for e in row["annotations"]["errors"] if e["span_start"] == e["span_end"])
+        err["removed_text"] = None
+
+    d, _ = _copy_and_patch("llm_deletion_missing_removed", _missing_removed)
+    verrs = validator.validate(d)
+    assert not any("sha256 mismatch" in e for e in verrs), verrs[:5]
+    assert any("LLM deletion span requires non-empty removed_text" in e for e in verrs), verrs[:10]
+    assert any("removed_text does not match replayed edit" in e for e in verrs), verrs[:10]
+
+    # 3) Zero-length span with non-empty original_span_text.
+    def _original_on_deletion(row):
+        err = next(e for e in row["annotations"]["errors"] if e["span_start"] == e["span_end"])
+        err["original_span_text"] = "retained-original"
+
+    d, _ = _copy_and_patch("llm_deletion_has_original", _original_on_deletion)
+    verrs = validator.validate(d)
+    assert not any("sha256 mismatch" in e for e in verrs), verrs[:5]
+    assert any("LLM deletion span must not carry original_span_text" in e for e in verrs), verrs[:10]
+    assert any("original_span_text does not match replayed edit" in e for e in verrs), verrs[:10]
+
+    # 4) Repaired deletion payload accepted (hash-resynced).
+    def _noop(_row):
+        return None
+
+    d, target = _copy_and_patch("llm_deletion_valid_repaired", _noop)
+    assert validator.validate(d) == []
+    assert any(e["removed_text"] for e in target["annotations"]["errors"])
 
 
 def test_llm_base_tier_both_and_human_full_datasets_validate(tmp_path, monkeypatch):
