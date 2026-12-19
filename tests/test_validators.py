@@ -7,11 +7,20 @@ import pytest
 from synth_mqm.improve import build_improve_user_prompt, build_improved_row, validate_improve_payload
 from synth_mqm.llm_perturb import (
     LLM_OPS,
+    PERTURB_VERIFY_SCHEMA,
     build_llm_perturb_row,
+    build_perturb_system_prompt,
+    build_perturb_user_prompt,
+    build_perturb_verify_system_prompt,
+    build_perturb_verify_user_prompt,
+    levenshtein_distance,
+    levenshtein_ratio,
     select_op_sentences,
+    select_sentence_context,
     single_edit_region,
     validate_edited_sentence,
     validate_llm_perturb_payload,
+    validate_perturb_verify_payload,
 )
 from synth_mqm.scoring import error_weight, score_errors
 
@@ -219,3 +228,163 @@ def test_select_op_sentences_deterministic_and_unique():
     assert all(v is not None for v in a.values())
     # duplicated sentence is not selected
     assert a["negation"] != "Fyrsta setningin er hér og hún er löng."
+
+
+def test_metadoceval_levenshtein_and_threshold_boundaries():
+    assert levenshtein_distance("kitten", "sitting") == 3
+    assert levenshtein_distance("", "abc") == 3
+    assert levenshtein_ratio("abc", "abd") == pytest.approx(1 / 3)
+    assert levenshtein_ratio("abc", "abc") == 0.0
+    assert levenshtein_ratio("", "") == 0.0
+    # explicit per-op thresholds
+    assert LLM_OPS["negation"]["max_levenshtein_ratio"] == 0.20
+    assert LLM_OPS["tense"]["max_levenshtein_ratio"] == 0.30
+    assert LLM_OPS["tense_consistency"]["max_levenshtein_ratio"] == 0.30
+    assert LLM_OPS["plausible_insert"]["max_levenshtein_ratio"] == 0.35
+    assert LLM_OPS["omit_ne"]["max_levenshtein_ratio"] == 0.25
+    orig = "The committee published a detailed report about production costs in the old factory."
+    # small same-shape replacement is accepted and reports QC metadata/threshold
+    payload = {"edited_sentence": orig.replace("committee", "panel"), "note": "x", "skip": False, "reason": None}
+    ok, problems, info = validate_llm_perturb_payload("unit_substitution", orig, payload)
+    assert ok, problems
+    assert info["edit_shape"] == "replacement"
+    assert info["max_levenshtein_ratio"] == 0.20
+    assert info["levenshtein_ratio"] == pytest.approx(
+        round(levenshtein_ratio(orig, payload["edited_sentence"]), 6)
+    )
+    assert info["levenshtein_ratio"] <= 0.20
+    assert info["sentence_words"] == len(orig.split())
+    assert info["qc_checks"]["levenshtein_ok"] is True and info["qc_checks"]["shape_ok"] is True
+    # a large edit exceeds the 0.20 threshold (even if similarity might be near/over the floor)
+    big = orig.replace("committee published a detailed report", "panel issued a very short note")
+    ok, problems, _ = validate_llm_perturb_payload(
+        "unit_substitution", orig,
+        {"edited_sentence": big, "note": "x", "skip": False, "reason": None},
+    )
+    assert not ok and any("levenshtein ratio too high" in p for p in problems), problems
+    # tense allows up to 0.30: same edit has higher threshold metadata
+    ok_t, problems_t, info_t = validate_llm_perturb_payload(
+        "tense", orig, {"edited_sentence": orig.replace("published", "publishes"), "note": "x", "skip": False, "reason": None},
+    )
+    assert ok_t, problems_t
+    assert info_t["max_levenshtein_ratio"] == 0.30 and info_t["edit_shape"] == "replacement"
+    # 2-arg validate_edited_sentence remains compatible and still returns QC info
+    ok2, problems2, info2 = validate_edited_sentence(orig, orig.replace("committee", "panel"))
+    assert ok2, problems2
+    assert "levenshtein_ratio" in info2 and "qc_checks" in info2
+    assert not validate_edited_sentence(orig, orig)[0]
+
+
+def test_metadoceval_op_shape_checks_and_skip():
+    base = "The committee published a detailed report about production costs in the old factory."
+    # pure insertion ops: 1-5 added words, no replacement
+    ok, problems, info = validate_llm_perturb_payload(
+        "plausible_insert", base,
+        {"edited_sentence": base.replace("published", "published very"), "note": "x", "skip": False, "reason": None},
+    )
+    assert ok, problems
+    assert info["edit_shape"] == "insertion"
+    ok, problems, _ = validate_llm_perturb_payload(
+        "plausible_insert", base,
+        {"edited_sentence": base.replace("published", "published one two three four five six"), "note": "x",
+         "skip": False, "reason": None},
+    )
+    assert not ok and any("may insert 1-5 words" in p for p in problems), problems
+    ok, problems, _ = validate_llm_perturb_payload(
+        "plausible_insert", base,
+        {"edited_sentence": base.replace("report", "summary"), "note": "x", "skip": False, "reason": None},
+    )
+    assert not ok and any("pure insertion" in p for p in problems), problems
+    # pure deletion ops: 1-8 removed words, no replacement/insertion
+    ok, problems, info = validate_llm_perturb_payload(
+        "omit_subject", base,
+        {"edited_sentence": base.replace("The committee ", ""), "note": "x", "skip": False, "reason": None},
+    )
+    assert ok, problems
+    assert info["edit_shape"] == "deletion"
+    ok, problems, _ = validate_llm_perturb_payload(
+        "omit_ne", base,
+        {"edited_sentence": base.replace("committee", "panel"), "note": "x", "skip": False, "reason": None},
+    )
+    assert not ok and any("pure deletion" in p for p in problems), problems
+    many = " ".join(["word"] * 9)
+    ok, problems, _ = validate_llm_perturb_payload(
+        "omit_conjunction", base,
+        {"edited_sentence": base.replace("The committee", many), "note": "x", "skip": False, "reason": None},
+    )
+    assert not ok and any("may delete 1-8 words" in p or "pure deletion" in p for p in problems), problems
+    # replacement ops require both sides non-empty; mask_infill span <=4 words both sides
+    ok, problems, _ = validate_llm_perturb_payload(
+        "antonym", base,
+        {"edited_sentence": base.replace("published", "published widely"), "note": "x", "skip": False, "reason": None},
+    )
+    assert not ok and any("pure insertion" in p or "replacement" in p for p in problems), problems
+    ok, problems, info = validate_llm_perturb_payload(
+        "mask_infill", base,
+        {"edited_sentence": base.replace("committee", "panel"), "note": "x", "skip": False, "reason": None},
+    )
+    assert ok and info["edit_shape"] == "replacement", problems
+    ok, problems, _ = validate_llm_perturb_payload(
+        "mask_infill", base,
+        {"edited_sentence": base.replace("The committee published", "one two three four five"), "note": "x",
+         "skip": False, "reason": None},
+    )
+    assert not ok and any("1-4 words" in p for p in problems), problems
+    # negation allows insertion/deletion/replacement
+    for ed in (base.replace("published", "published not"),
+               base.replace("detailed ", ""),
+               base.replace("committee", "panel")):
+        ok, problems, _ = validate_llm_perturb_payload(
+            "negation", base, {"edited_sentence": ed, "note": "x", "skip": False, "reason": None})
+        assert ok, problems
+    # skip rather than force; no-op and bad skip rejected
+    ok, problems, info = validate_llm_perturb_payload(
+        "lexical_consistency", base, {"skip": True, "reason": "term does not recur in context"})
+    assert ok and info["skip"] is True
+    assert not validate_llm_perturb_payload("lexical_consistency", base, {"skip": True, "reason": ""})[0]
+    assert not validate_llm_perturb_payload(
+        "lexical_consistency", base,
+        {"skip": True, "reason": "x", "edited_sentence": base},
+    )[0]
+    assert not validate_llm_perturb_payload(
+        "negation", base, {"edited_sentence": base, "note": "x", "skip": False, "reason": None})[0]
+
+
+def test_metadoceval_prompts_context_and_verifier():
+    sys_prompt = build_perturb_system_prompt("en", "fr")
+    assert "professional linguist" in sys_prompt and "French" in sys_prompt
+    assert "exactly ONE" in sys_prompt and "JSON" in sys_prompt
+    target = "Le comité a publié un rapport détaillé sur les coûts de production."
+    user = build_perturb_user_prompt(
+        "conjunction_substitution", target, "fr",
+        context={"before": ["La réunion a commencé tôt."], "after": ["Les experts ont répondu ensuite."]},
+    )
+    assert "context only — do not edit" in user
+    assert user.index("context only — do not edit") < user.index("Target sentence (French)")
+    assert "La réunion a commencé tôt." in user and "Les experts ont répondu ensuite." in user
+    assert "skip rather than force an edit" in user
+    assert "French" in user and "conjunction_substitution" in user
+    plain = build_perturb_user_prompt("lexical_consistency", target, "fr")
+    assert "Target-language context" not in plain and "Target sentence (French)" in plain
+    # deterministic up-to-2-neighbour context window
+    text = "First sentence one here. Second sentence two here. Third sentence target here. Fourth sentence four here. Fifth sentence five here."
+    ctx = select_sentence_context(text, "Third sentence target here.")
+    assert ctx == {"before": ["First sentence one here.", "Second sentence two here."],
+                   "after": ["Fourth sentence four here.", "Fifth sentence five here."]}
+    assert select_sentence_context(text, "not a sentence") == {"before": [], "after": []}
+    # verifier schema/prompts/validator
+    assert set(PERTURB_VERIFY_SCHEMA["properties"]) == {"valid", "reason"}
+    vsys = build_perturb_verify_system_prompt("fr")
+    assert "independent" in vsys and "French" in vsys and "JSON" in vsys
+    vuser = build_perturb_verify_user_prompt(
+        "lexical_consistency", "Original sentence.", "Edited sentence.", "fr",
+        context={"before": ["Contexte précédent."]},
+    )
+    assert "Original sentence." in vuser and "Edited sentence." in vuser
+    assert "context only — do not edit" in vuser and "French" in vuser
+    assert validate_perturb_verify_payload({"valid": True, "reason": None})[0]
+    assert validate_perturb_verify_payload({"valid": False, "reason": "unrelated drift"})[0]
+    ok, problems, _ = validate_perturb_verify_payload({"valid": False, "reason": ""})
+    assert not ok and any("non-empty reason" in p for p in problems)
+    assert not validate_perturb_verify_payload({"valid": "yes", "reason": "x"})[0]
+    assert not validate_perturb_verify_payload({"valid": True})[0]

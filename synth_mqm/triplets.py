@@ -71,11 +71,18 @@ from .llm import (
 )
 from .llm_perturb import (
     LLM_OPS,
+    PERTURB_QC_VERSION,
     PERTURB_SCHEMA,
+    PERTURB_VERIFY_PROMPT_VERSION,
+    PERTURB_VERIFY_SCHEMA,
     build_perturb_system_prompt,
     build_perturb_user_prompt,
+    build_perturb_verify_system_prompt,
+    build_perturb_verify_user_prompt,
+    select_sentence_context,
     single_edit_region,
     validate_llm_perturb_payload,
+    validate_perturb_verify_payload,
 )
 from .perturb import (
     PERTURBATIONS,
@@ -164,6 +171,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "counts": None,
         "ops": list(LLM_OPS.keys()),
         "seed": None,
+        "verify": True,
     },
     "triplets": {
         "source_roles": ["human", "better"],
@@ -437,13 +445,16 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
     lcfg_raw = cfg.get("llm_perturbation")
     if not isinstance(lcfg_raw, dict):
         raise ValueError("config.llm_perturbation must be a JSON object")
-    allowed_lkeys = {"enabled", "counts", "ops", "seed"}
+    allowed_lkeys = {"enabled", "counts", "ops", "seed", "verify"}
     bad_lkeys = sorted(set(lcfg_raw) - allowed_lkeys)
     if bad_lkeys:
         raise ValueError(f"unknown llm_perturbation config key(s): {bad_lkeys}")
     lenabled = lcfg_raw.get("enabled", False)
     if not isinstance(lenabled, bool):
         raise ValueError("llm_perturbation.enabled must be a boolean")
+    lverify = lcfg_raw.get("verify", True)
+    if not isinstance(lverify, bool):
+        raise ValueError("llm_perturbation.verify must be a boolean")
     lops_raw = lcfg_raw.get("ops")
     if not isinstance(lops_raw, list) or not lops_raw:
         raise ValueError("llm_perturbation.ops must be a non-empty list")
@@ -505,6 +516,7 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
         "counts": {str(n): lcounts_norm[str(n)] for n in sorted(int(x) for x in lcounts_norm)},
         "ops": lops,
         "seed": int(lseed),
+        "verify": lverify,
     }
 
     # -- evaluation subset sampling -----------------------------------------------------------
@@ -1767,12 +1779,17 @@ def _llm_job_context(
 
 def _run_llm_perturb_job(
     backend: Any, *, base: dict[str, Any], combo: tuple[str, ...], n: int, lseed: int,
-    system_prompt: str, max_output_tokens: int,
+    system_prompt: str, verify_system_prompt: str, verify: bool, max_output_tokens: int,
 ) -> dict[str, Any]:
     """Run one (base, op-subset) LLM perturbation job with bounded deterministic sentence attempts.
 
+    Mirrors the replay validator contract: once a sentence is edited its interval (tracked in current-text
+    coordinates and shifted by each splice delta) is excluded, so later steps cannot re-edit any part of an
+    already-edited sentence and previous error spans map through unchanged prefixes/suffixes.
+    When `verify` is true, each candidate passing deterministic QC is sent to an independent verifier call
+    (`<gen_rid>:verify`); invalid/failed verification retries the next sentence attempt.
     Returns a local result: calls/failures are collected locally (deterministic aggregation later);
-    a multi job whose later step fails keeps earlier accepted calls (disclosed as orphaned accepted calls).
+    accepted calls from failed/retried attempts are disclosed as orphaned accepted calls per kind.
     """
     lang = str(base["lang"])
     bid = str(base["record_id"])
@@ -1788,11 +1805,12 @@ def _run_llm_perturb_job(
     edited_regions: list[tuple[int, int]] = []
     accepted_rids: list[str] = []
     n_attempts = 0
+    n_verify_attempts = 0
 
     def _fail(reason: str) -> dict[str, Any]:
         return {"ok": False, "reason": reason, "calls": local_calls, "failures": local_failures,
-                "attempts": n_attempts, "attempt_outcomes": dict(attempt_outcomes),
-                "accepted_rids": accepted_rids}
+                "attempts": n_attempts, "verify_attempts": n_verify_attempts,
+                "attempt_outcomes": dict(attempt_outcomes), "accepted_rids": accepted_rids}
 
     for step, op in enumerate(combo):
         excluded = [(int(e["span_start"]), int(e["span_end"])) for e in errors] + list(edited_regions)
@@ -1811,7 +1829,8 @@ def _run_llm_perturb_job(
                 last_reason = "sentence_not_unique"
                 continue
             rid = llm_perturb_request_id(bid, n, combo_label, step, op, attempt)
-            user = build_perturb_user_prompt(op, orig_sentence, lang)
+            context = select_sentence_context(current_text, orig_sentence)
+            user = build_perturb_user_prompt(op, orig_sentence, lang, context=context)
 
             def validator(payload: dict[str, Any], _op: str = op, _sent: str = orig_sentence) -> tuple[bool, Any]:
                 ok, problems, _ = validate_llm_perturb_payload(_op, _sent, payload)
@@ -1913,9 +1932,80 @@ def _run_llm_perturb_job(
                 attempt_outcomes[map_problem] += 1
                 last_reason = map_problem
                 continue
-            # Accepted edit for this step.
+            # Accepted generation call (deterministic QC passed); a verifier (if enabled) decides acceptance.
             _log_call(local_calls, request_id=rid, kind="llm_perturb", doc_id=doc_id, op=op,
                       status="accepted", resp=resp)
+            qc_rec = {
+                "similarity": info.get("similarity"),
+                "levenshtein_ratio": info.get("levenshtein_ratio"),
+                "threshold": info.get("max_levenshtein_ratio"),
+                "checks": info.get("qc_checks"),
+            }
+            verifier_rec: dict[str, Any] | None = None
+            if verify:
+                verify_rid = f"{rid}:verify"
+                verify_user = build_perturb_verify_user_prompt(
+                    op, orig_sentence, edited_sent, lang, context=context,
+                )
+
+                def verify_validator(payload: dict[str, Any]) -> tuple[bool, Any]:
+                    ok_v, problems_v, _ = validate_perturb_verify_payload(payload)
+                    return ok_v, problems_v
+
+                n_verify_attempts += 1
+                try:
+                    vresp = backend.complete_json(
+                        verify_rid, verify_system_prompt, verify_user,
+                        schema_name="single_error_verification", schema=PERTURB_VERIFY_SCHEMA,
+                        validator=verify_validator, max_output_tokens=max_output_tokens,
+                    )
+                except LLMValidationError as exc:
+                    n_fail = len(local_failures)
+                    _log_rejected_error(
+                        local_calls, local_failures, backend=backend, kind="llm_perturb_verify",
+                        request_id=verify_rid, doc_id=doc_id, op=op, exc=exc,
+                    )
+                    _augment_llm_failure(
+                        local_failures[n_fail], base, n, combo, step, attempt, lang=lang,
+                    )
+                    local_failures[n_fail]["verification"] = True
+                    attempt_outcomes["verifier_rejected"] += 1
+                    last_reason = "verifier_rejected"
+                    continue
+                vpayload = vresp.parsed if isinstance(vresp.parsed, dict) else {}
+                vok, vproblems, vinfo = validate_perturb_verify_payload(vpayload)
+                if not vok:
+                    _log_call(local_calls, request_id=verify_rid, kind="llm_perturb_verify",
+                              doc_id=doc_id, op=op, status="rejected", resp=vresp, problems=vproblems)
+                    local_failures.append({
+                        "request_id": verify_rid, "kind": "llm_perturb_verify", "doc_id": doc_id,
+                        "op": op, "lang": lang, "status": "rejected", "verification": True,
+                        "problems": vproblems, **_llm_job_context(base, n, combo, step, attempt),
+                    })
+                    attempt_outcomes["verifier_rejected"] += 1
+                    last_reason = "verifier_rejected"
+                    continue
+                if vinfo.get("valid") is False:
+                    reason_v = str(vinfo.get("reason") or "")
+                    _log_call(local_calls, request_id=verify_rid, kind="llm_perturb_verify",
+                              doc_id=doc_id, op=op, status="rejected", resp=vresp,
+                              error=f"verifier_invalid: {reason_v}"[:600])
+                    local_failures.append({
+                        "request_id": verify_rid, "kind": "llm_perturb_verify", "doc_id": doc_id,
+                        "op": op, "lang": lang, "status": "rejected", "verification": True,
+                        "valid": False, "reason": reason_v[:500], "error": "verifier_invalid",
+                        **_llm_job_context(base, n, combo, step, attempt),
+                    })
+                    attempt_outcomes["verifier_rejected"] += 1
+                    last_reason = "verifier_rejected"
+                    continue
+                _log_call(local_calls, request_id=verify_rid, kind="llm_perturb_verify",
+                          doc_id=doc_id, op=op, status="accepted", resp=vresp)
+                verifier_rec = {
+                    "provider": vresp.provider, "model": vresp.model,
+                    "request_id": vresp.request_id, "cached": vresp.cached,
+                    "valid": True, "reason": str(vinfo.get("reason") or "")[:500],
+                }
             accepted_rids.append(str(resp.request_id))
             attempt_outcomes["accepted"] += 1
             edit_rec = {
@@ -1928,6 +2018,8 @@ def _run_llm_perturb_job(
                     "provider": resp.provider, "model": resp.model,
                     "request_id": resp.request_id, "cached": resp.cached,
                 },
+                "qc": qc_rec,
+                "verifier": verifier_rec,
             }
             edits.append(edit_rec)
             errors = [*mapped_errors, new_err]
@@ -1958,7 +2050,8 @@ def _run_llm_perturb_job(
         return _fail("score_check_failed")
     return {
         "ok": True, "calls": local_calls, "failures": local_failures,
-        "attempts": n_attempts, "attempt_outcomes": dict(attempt_outcomes),
+        "attempts": n_attempts, "verify_attempts": n_verify_attempts,
+        "attempt_outcomes": dict(attempt_outcomes),
         "accepted_rids": accepted_rids,
         "result": {"base": base, "combo": tuple(combo), "n": n, "final_text": current_text,
                    "errors": errors, "edits": edits, "scores": scores},
@@ -1979,7 +2072,7 @@ def _augment_llm_failure(
 def _build_llm_negative_row(
     base: dict[str, Any], n: int, combo: tuple[str, ...], value: Any,
     final_text: str, errors: list[dict[str, Any]], edits: list[dict[str, Any]],
-    scores: dict[str, Any], lseed: int, seq: int,
+    scores: dict[str, Any], lseed: int, seq: int, *, verify: bool,
 ) -> dict[str, Any]:
     aid, lang, tier = str(base["anchor_id"]), str(base["lang"]), str(base["base_tier"])
     doc_id = str(base["doc_id"])
@@ -1993,6 +2086,16 @@ def _build_llm_negative_row(
         rid = f"{aid}:{lang}:{tier}:llm_multi_{seq}_{perturbation}"
         complexity = "multi"
     mode = "all" if value == "all" else "numeric"
+    quality_control = {
+        "qc_version": PERTURB_QC_VERSION,
+        "verified": bool(verify),
+        "verify": bool(verify),
+        "ops": raw_ops,
+        "thresholds": {o: float(LLM_OPS[o]["max_levenshtein_ratio"]) for o in raw_ops},
+        "edit_shapes": {o: str(LLM_OPS[o].get("edit_shape") or "any") for o in raw_ops},
+        "prompt_version": PERTURB_PROMPT_VERSION,
+        "verify_prompt_version": PERTURB_VERIFY_PROMPT_VERSION if verify else None,
+    }
     return {
         **_article_fields({"anchor_id": aid, "topic": base["topic"], "docs": {lang: {
             "doc_id": doc_id, "title": base["title"], "url": base["url"],
@@ -2014,9 +2117,11 @@ def _build_llm_negative_row(
                     "requested error types is pending independent audit — NOT gold by construction.",
             "llm": {
                 "prompt_version": PERTURB_PROMPT_VERSION,
+                "verify_prompt_version": PERTURB_VERIFY_PROMPT_VERSION if verify else None,
                 "n_edits": len(edits),
                 "ops": raw_ops,
                 "edits": edits,
+                "quality_control": quality_control,
             },
         },
         "provenance": {
@@ -2030,13 +2135,18 @@ def _build_llm_negative_row(
             "base_text_chars": len(str(base["candidate_text"])),
             "base_text_words": word_count(str(base["candidate_text"])),
             "prompt_version": PERTURB_PROMPT_VERSION,
+            "qc_version": PERTURB_QC_VERSION,
+            "verified": bool(verify),
+            "verify_prompt_version": PERTURB_VERIFY_PROMPT_VERSION if verify else None,
             "selection": "counts",
             "mode": mode,
             "research": [LLM_OPS[o]["research"] for o in raw_ops],
             "note": "Sequential LLM single-edit composition in canonical ops order on non-English base rows; "
-                    "each step's sentence is unique/prose-like and avoids existing error spans and previously "
-                    "edited sentences; previous spans mapped through the unchanged prefix/suffix; skipped or "
-                    "rejected sentence attempts bounded and deterministic per (base, op-subset).",
+                    "each step's sentence is unique/prose-like, context window passed to prompts, deterministic "
+                    "MetaDocEval-inspired QC (Levenshtein ratio threshold + op-shape/word-count checks) enforced, "
+                    "optional independent verifier checked before acceptance, existing error spans and previously "
+                    "edited sentences excluded; previous spans mapped through the unchanged prefix/suffix; skipped "
+                    "or rejected sentence attempts bounded and deterministic per (base, op-subset).",
         },
         "schema_version": SCHEMA_VERSION,
     }
@@ -2074,10 +2184,12 @@ def build_llm_perturb_rows(
     lcfg = cfg["llm_perturbation"]
     lseed = int(lcfg["seed"])
     enabled = bool(lcfg["enabled"])
+    verify = bool(lcfg.get("verify", True))
     ops_pool = [str(o) for o in lcfg["ops"]]
     counts_cfg = {str(k): lcfg["counts"][k] for k in sorted(lcfg["counts"], key=lambda x: int(x))}
     config_info = {
         "enabled": enabled, "counts": copy.deepcopy(counts_cfg), "ops": list(ops_pool), "seed": lseed,
+        "verify": verify,
     }
     eligible_bases = [b for b in base_rows if str(b.get("lang")) != ANCHOR_LANG]
     base_ids = [str(b["record_id"]) for b in eligible_bases]
@@ -2105,13 +2217,17 @@ def build_llm_perturb_rows(
             "per_base_combinations_attempted": {bid: 0 for bid in base_ids},
             "pool_sizes": {}, "by_lang": {},
             "llm_calls": {"requests": 0, "accepted": 0, "skipped": 0, "rejected": 0},
+            "verify_calls": {"requests": 0, "accepted": 0, "skipped": 0, "rejected": 0},
+            "verify_attempts_total": 0,
             "orphaned_accepted_calls": 0,
+            "verify_orphaned_accepted_calls": 0,
             "skipped_examples": [],
         }
 
     def _finalize_n(
         n: int, stats: dict[str, Any], n_rows: list[dict[str, Any]], base_rows_n: list[dict[str, Any]],
         skip_counts: Counter, sentence_outcomes: Counter, llm_calls: Counter,
+        verify_calls: Counter, verify_attempts_total: int,
         *, shortfall: int, exhausted: bool, passes: int | None = None,
     ) -> None:
         bid_counts: Counter[str] = Counter(str(r["base_record_id"]) for r in n_rows)
@@ -2151,8 +2267,18 @@ def build_llm_perturb_rows(
                 "skipped": int(llm_calls.get("skipped", 0)),
                 "rejected": int(llm_calls.get("rejected", 0)),
             },
+            "verify_calls": {
+                "requests": int(verify_calls.get("requests", 0)),
+                "accepted": int(verify_calls.get("accepted", 0)),
+                "skipped": int(verify_calls.get("skipped", 0)),
+                "rejected": int(verify_calls.get("rejected", 0)),
+            },
+            "verify_attempts_total": int(verify_attempts_total),
             "orphaned_accepted_calls": max(
                 0, int(llm_calls.get("accepted", 0)) - sum(int(r.get("n_injected_errors", 0)) for r in n_rows)
+            ),
+            "verify_orphaned_accepted_calls": max(
+                0, int(verify_calls.get("accepted", 0)) - sum(int(r.get("n_injected_errors", 0)) for r in n_rows)
             ),
         })
         if passes is not None:
@@ -2160,7 +2286,8 @@ def build_llm_perturb_rows(
         stats["note"] = (
             f"n={n} ({stats['mode']}={stats['value']}): {gen} generated / {stats['shortfall']} shortfall, "
             f"{stats['combinations_attempted']} of {stats['total_possible_combinations']} combinations attempted, "
-            f"{stats['attempts_total']} sentence attempts; pending-audit LLM labels (not gold)."
+            f"{stats['attempts_total']} generation attempts, {stats['verify_attempts_total']} verifier attempts; "
+            "pending-audit LLM labels (not gold)."
         )
 
     per_n: dict[str, dict[str, Any]] = {}
@@ -2203,6 +2330,7 @@ def build_llm_perturb_rows(
             seen_texts_by_base[bid].add(str(r.get("candidate_text")))
     llm_seq_by_base: Counter[str] = Counter()
     system_prompts = {lg: build_perturb_system_prompt(ANCHOR_LANG, lg) for lg in {str(b["lang"]) for b in eligible_bases}}
+    verify_system_prompt = build_perturb_verify_system_prompt()
     eff_concurrency = max(1, int(concurrency or 1))
     run_parallel = backend is not None and getattr(backend, "name", None) != "replay" and eff_concurrency > 1
 
@@ -2213,11 +2341,13 @@ def build_llm_perturb_rows(
         skip_counts: Counter = Counter()
         sentence_outcomes: Counter = Counter()
         llm_calls: Counter = Counter()
+        verify_calls_n: Counter = Counter()
+        verify_attempts_n = 0
         skipped_examples: list[dict[str, Any]] = stats["skipped_examples"]
         n_rows: list[dict[str, Any]] = []
         if stats["mode"] == "numeric" and int(value) == 0:
             _finalize_n(n, stats, [], eligible_bases, skip_counts, sentence_outcomes, llm_calls,
-                        shortfall=0, exhausted=False)
+                        verify_calls_n, verify_attempts_n, shortfall=0, exhausted=False)
             per_n[k] = stats
             continue
         all_combos = list(itertools.combinations(ops_pool, n))
@@ -2267,7 +2397,9 @@ def build_llm_perturb_rows(
                     futs = [
                         pool.submit(
                             _run_llm_perturb_job, backend, base=base, combo=combo, n=n, lseed=lseed,
-                            system_prompt=system_prompts[str(base["lang"])], max_output_tokens=max_output_tokens,
+                            system_prompt=system_prompts[str(base["lang"])],
+                            verify_system_prompt=verify_system_prompt, verify=verify,
+                            max_output_tokens=max_output_tokens,
                         )
                         for _idx, combo, _pn, base in jobs
                     ]
@@ -2276,7 +2408,9 @@ def build_llm_perturb_rows(
                 results = [
                     _run_llm_perturb_job(
                         backend, base=base, combo=combo, n=n, lseed=lseed,
-                        system_prompt=system_prompts[str(base["lang"])], max_output_tokens=max_output_tokens,
+                        system_prompt=system_prompts[str(base["lang"])],
+                        verify_system_prompt=verify_system_prompt, verify=verify,
+                        max_output_tokens=max_output_tokens,
                     )
                     for _idx, combo, _pn, base in jobs
                 ]
@@ -2288,13 +2422,20 @@ def build_llm_perturb_rows(
                 stats["per_base_combinations_attempted"][bid] += 1
                 stats["attempts_total"] += int(job_res.get("attempts", 0))
                 stats["per_base_attempts"][bid] += int(job_res.get("attempts", 0))
+                verify_attempts_n += int(job_res.get("verify_attempts", 0))
                 calls.extend(job_res.get("calls") or [])
                 failures.extend(job_res.get("failures") or [])
                 for c in job_res.get("calls") or []:
-                    llm_calls["requests"] += 1
+                    kind_c = str(c.get("kind") or "")
                     st = str(c.get("status"))
-                    if st in ("accepted", "skipped", "rejected"):
-                        llm_calls[st] += 1
+                    if kind_c == "llm_perturb":
+                        llm_calls["requests"] += 1
+                        if st in ("accepted", "skipped", "rejected"):
+                            llm_calls[st] += 1
+                    elif kind_c == "llm_perturb_verify":
+                        verify_calls_n["requests"] += 1
+                        if st in ("accepted", "skipped", "rejected"):
+                            verify_calls_n[st] += 1
                 for outcome, cnt in (job_res.get("attempt_outcomes") or {}).items():
                     sentence_outcomes[str(outcome)] += int(cnt)
                 if not job_res.get("ok"):
@@ -2322,6 +2463,7 @@ def build_llm_perturb_rows(
                     seq = llm_seq_by_base[bid]
                 row = _build_llm_negative_row(
                     base, n, combo, value, final_text, res["errors"], res["edits"], res["scores"], lseed, seq,
+                    verify=verify,
                 )
                 seen_texts_by_base[bid].add(final_text)
                 n_rows.append(row)
@@ -2334,7 +2476,7 @@ def build_llm_perturb_rows(
             shortfall = max(0, want_v - gen)
             exhausted = bool(shortfall > 0 or stats["combinations_attempted"] >= stats["total_possible_combinations"])
         _finalize_n(n, stats, n_rows, eligible_bases, skip_counts, sentence_outcomes, llm_calls,
-                    shortfall=shortfall, exhausted=exhausted,
+                    verify_calls_n, verify_attempts_n, shortfall=shortfall, exhausted=exhausted,
                     passes=last_pass if stats["mode"] == "numeric" else None)
         per_n[k] = stats
 
@@ -2348,25 +2490,58 @@ def _llm_info(
     ops_pool: list[str], lseed: int, per_n: dict[str, Any], rows_out: list[dict[str, Any]],
     eligible_bases: list[dict[str, Any]], calls: list[dict[str, Any]], failures: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    verify = bool(config_info.get("verify", False))
     llm_calls = [c for c in calls if c.get("kind") == "llm_perturb"]
+    verify_calls = [c for c in calls if c.get("kind") == "llm_perturb_verify"]
+
+    def _status_counts(items: list[dict[str, Any]]) -> dict[str, int]:
+        return {
+            "requests": len(items),
+            "accepted": sum(1 for c in items if c.get("status") == "accepted"),
+            "skipped": sum(1 for c in items if c.get("status") == "skipped"),
+            "rejected": sum(1 for c in items if c.get("status") == "rejected"),
+        }
+
+    gen_counts = _status_counts(llm_calls)
+    verify_counts = _status_counts(verify_calls)
     accepted_rids = [str(c.get("request_id")) for c in llm_calls if c.get("status") == "accepted"]
+    accepted_verify_rids = [str(c.get("request_id")) for c in verify_calls if c.get("status") == "accepted"]
     row_edit_rids = {
         str((ed.get("provenance") or {}).get("request_id"))
         for r in rows_out for ed in ((r.get("annotations") or {}).get("llm") or {}).get("edits", [])
     }
+    row_verify_rids = {
+        str((ed.get("verifier") or {}).get("request_id"))
+        for r in rows_out for ed in ((r.get("annotations") or {}).get("llm") or {}).get("edits", [])
+        if isinstance(ed.get("verifier"), dict)
+    }
     orphan_rids = [rid for rid in accepted_rids if rid not in row_edit_rids]
-    call_summary = {
-        "requests": len(llm_calls),
-        "accepted": sum(1 for c in llm_calls if c.get("status") == "accepted"),
-        "skipped": sum(1 for c in llm_calls if c.get("status") == "skipped"),
-        "rejected": sum(1 for c in llm_calls if c.get("status") == "rejected"),
+    verify_orphan_rids = [rid for rid in accepted_verify_rids if rid not in row_verify_rids]
+    generation_summary = {
+        **gen_counts,
         "accepted_row_edits": len(row_edit_rids),
         "orphaned_accepted_calls": len(orphan_rids),
         "orphaned_request_ids": orphan_rids,
     }
+    verification_summary = {
+        **verify_counts,
+        "accepted_row_verifications": len(row_verify_rids),
+        "orphaned_accepted_calls": len(verify_orphan_rids),
+        "orphaned_request_ids": verify_orphan_rids,
+    }
+    call_summary = {
+        # Flat generation fields kept for backward compatibility with earlier manifest readers.
+        **gen_counts,
+        "accepted_row_edits": len(row_edit_rids),
+        "orphaned_accepted_calls": len(orphan_rids),
+        "orphaned_request_ids": orphan_rids,
+        "generation": generation_summary,
+        "verification": verification_summary,
+    }
     return {
         "enabled": enabled,
         "no_llm": bool(no_llm),
+        "verify": verify,
         "mode": "counts",
         "config": config_info,
         "counts": copy.deepcopy(counts_cfg),
@@ -2377,18 +2552,23 @@ def _llm_info(
         "total_generated_single": sum(1 for r in rows_out if r.get("complexity") == "single"),
         "total_generated_multi": sum(1 for r in rows_out if r.get("complexity") == "multi"),
         "base_rows_total": len(eligible_bases),
-        "orphaned_accepted_calls": call_summary["orphaned_accepted_calls"],
+        "orphaned_accepted_calls": len(orphan_rids),
         "orphaned_request_ids": orphan_rids,
+        "verify_orphaned_accepted_calls": len(verify_orphan_rids),
+        "verify_orphaned_request_ids": verify_orphan_rids,
         "call_summary": call_summary,
         "note": "LLM single/multi perturbations in counts mode: non-English base rows only, n distinct LLM ops "
                 "in canonical configured order (unordered op-subset combinations), n=1 single-edit schema and "
                 "n>=2 sequential single-edit composition with mapped non-overlapping spans and replayable edits; "
-                "label_status=llm_generated_pending_audit (requested LLM_OPS labels, NOT gold by construction). "
+                "MetaDocEval-inspired deterministic QC (per-op character Levenshtein threshold + edit-shape checks) "
+                "and optional independent second-pass verifier (`verify`); label_status=llm_generated_pending_audit "
+                "(requested LLM_OPS labels, NOT gold by construction). "
                 "'all' attempts every (base, op-subset) once (A * C(len(ops), n) combinations, which can be "
-                "enormous and costs one or more LLM calls per step); numeric N samples distinct valid combinations "
-                "seeded round-robin without replacement and stops at N accepted rows (honest shortfall/exhausted); "
-                "0 generates none; enabled=false or --no-llm generates no rows/calls. Accepted calls from failed "
-                "multi rows remain billed and are disclosed as orphaned_accepted_calls.",
+                "enormous and costs one or more generation/verifier calls per step); numeric N samples distinct valid "
+                "combinations seeded round-robin without replacement and stops at N accepted rows (honest "
+                "shortfall/exhausted); 0 generates none; enabled=false or --no-llm generates no rows/calls. Accepted "
+                "generation/verifier calls from rejected attempts or failed multi rows remain billed and are "
+                "disclosed as orphaned accepted calls for both kinds.",
     }
 
 
@@ -3104,8 +3284,10 @@ def _write_triplet_outputs(
     ))
     llm_triplet_count = sum(1 for t in triplets if isinstance(t.get("llm_negative"), dict))
     llm_perturb_calls = [c for c in calls if c.get("kind") == "llm_perturb"]
+    llm_perturb_verify_calls = [c for c in calls if c.get("kind") == "llm_perturb_verify"]
     llm_block_info = negatives_info.get("llm_perturbation") or {}
     llm_orphan_count = int(llm_block_info.get("orphaned_accepted_calls", 0) or 0)
+    llm_verify_orphan_count = int(llm_block_info.get("verify_orphaned_accepted_calls", 0) or 0)
     trip_src = dict(Counter(t["source_lang"] for t in triplets))
     trip_tgt = dict(Counter(t["target_lang"] for t in triplets))
     trip_role = dict(Counter(t["source_role"] for t in triplets))
@@ -3141,9 +3323,15 @@ def _write_triplet_outputs(
         "cost_basis": "standard sync Chat Completions (no Batch API; cache writes 1.25x input)",
         "anchor_improvement_only": True, "no_better_for_anchor_lang": True,
         "expected_better_docs": expected_better,
-        "stages": ["improve"] + (["llm_perturb"] if cfg["llm_perturbation"]["enabled"] and not no_llm else []),
+        "stages": ["improve"]
+        + (["llm_perturb"] if cfg["llm_perturbation"]["enabled"] and not no_llm else [])
+        + (["llm_perturb_verify"] if (
+            cfg["llm_perturbation"]["enabled"] and not no_llm and cfg["llm_perturbation"].get("verify", True)
+        ) else []),
         "llm_perturb_requests": len(llm_perturb_calls),
         "llm_perturb_orphaned_accepted_calls": llm_orphan_count,
+        "llm_perturb_verify_requests": len(llm_perturb_verify_calls),
+        "llm_perturb_verify_orphaned_accepted_calls": llm_verify_orphan_count,
     }
     config_block = {
         "backend": backend_name, "model": backend.model if backend is not None else "none",
@@ -3195,9 +3383,12 @@ def _write_triplet_outputs(
                     "simply have no better row (triplets needing a better source/positive for that doc/lang are omitted).",
         },
         "prompt_versions": {
-            "improve": IMPROVE_PROMPT_VERSION, "perturb": PERTURB_PROMPT_VERSION, "judge": None,
+            "improve": IMPROVE_PROMPT_VERSION, "perturb": PERTURB_PROMPT_VERSION,
+            "perturb_verify": PERTURB_VERIFY_PROMPT_VERSION, "judge": None,
             "note": "judge prompt (judge-v1) is not part of this dataset build; blind MQM evaluation is Phase 2. "
-                    "perturb is the single-edit LLM perturbation prompt/schema version used for LLM negative rows.",
+                    "perturb is the single-edit LLM perturbation prompt/schema version used for LLM negative rows; "
+                    "perturb_verify is the independent second-pass verifier prompt/schema version (optional via "
+                    "llm_perturbation.verify).",
         },
         "llm": llm_block,
         "label_trust": {
@@ -3214,10 +3405,13 @@ def _write_triplet_outputs(
                                     "error type/severity/span/score fixed by construction — the only rows carrying "
                                     "constructed gold MQM annotations/scores",
             "llm_generated_pending_audit": "LLM-generated single/multi perturbations (non-English base rows only; negatives "
-                                           "only): requested LLM_OPS type/severity/weight labels with mechanically verified, "
-                                           "replayable spans/edits and computed scores, but whether the model truly introduced "
-                                           "the requested errors is pending independent audit — NOT gold_by_construction and "
-                                           "never to be reported as gold",
+                                           "only): requested LLM_OPS type/severity/weight labels with deterministic "
+                                           "MetaDocEval-inspired QC (per-op character Levenshtein-ratio threshold, "
+                                           "single-edit/op-shape/word-count checks) and optional independent second-pass "
+                                           "verifier (`llm_perturbation.verify`), mechanically verified replayable "
+                                           "spans/edits and computed scores, but whether the model truly introduced the "
+                                           "requested errors is still pending independent audit — NOT gold_by_construction "
+                                           "and never to be reported as gold",
         },
         "license": "CC BY-SA 4.0 (Wikipedia article revisions across 8 language wikis; attribution via per-record URLs and revision ids)",
         "counts": {
@@ -3488,43 +3682,58 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
                  "where present; English anchor rows are never LLM-perturbed): for each configured error count n, n distinct "
                  "LLM ops from the configured ops list are applied in canonical order (unordered op-subset combinations; at most "
                  "one row per (base, op-subset); no duplicate candidate text per base across base/deterministic/LLM rows). n=1 "
-                 "uses the single-edit prompt/schema (`perturb-v1`); n>=2 composes n sequential single edits on the same base "
-                 "text with unchanged-prefix/suffix span mapping and conflict/overlap rejection. Every row has "
-                 "`candidate_kind=\"llm_perturbed\"`, `label_status=\"llm_generated_pending_audit\"`, requested LLM_OPS "
-                 "category/severity/weights, replayable `annotations.llm.edits` (orig_start/orig_end/original_sentence/"
-                 "edited_sentence/provenance), and computed scores for the claimed errors — **these labels are pending audit, "
-                 "NEVER gold_by_construction**. `all` attempts every (base, op-subset) once (A × C(len(ops), n) combinations and "
-                 "LLM calls, which can be enormous/costly); a numeric N samples distinct valid combos seeded round-robin without "
-                 "replacement and stops at N accepted rows with honest shortfall/exhausted; 0 generates none; enabled=false or "
-                 "`--no-llm` generates no rows/calls. Accepted calls from a failed multi row's earlier steps remain billed and are "
-                 "disclosed as orphaned accepted calls. Triplets referencing LLM rows carry `llm_negative` (pending label, "
-                 "matching row annotations) and **no `gold_negative`**; deterministic negatives remain the only gold rows.")
+                 "uses the single-edit prompt/schema (`perturb-v1`, with a deterministic target-language context window); "
+                 "n>=2 composes n sequential single edits on the same base text with unchanged-prefix/suffix span mapping "
+                 "and conflict/overlap rejection. Deterministic MetaDocEval-inspired QC enforces per-op character "
+                 "Levenshtein-ratio thresholds (default 0.20; tense/aspect/tense_consistency/interrogative 0.30; "
+                 "plausible_insert/mask_infill 0.35; omit_subject/omit_ne 0.25), single-edit/no-op/bracket/length rules "
+                 "and op-shape/word-count constraints; when `llm_perturbation.verify` is true, each candidate must also "
+                 "pass an independent second-pass verifier LLM call (`llm_perturb_verify`, prompt `perturb-verify-v1`). "
+                 "Every row has `candidate_kind=\"llm_perturbed\"`, `label_status=\"llm_generated_pending_audit\"`, "
+                 "requested LLM_OPS category/severity/weights, replayable `annotations.llm.edits` "
+                 "(orig_start/orig_end/original_sentence/edited_sentence/provenance/qc/verifier), "
+                 "`annotations.llm.quality_control`, and computed scores for the claimed errors — **these labels are "
+                 "pending audit, NEVER gold_by_construction**. `all` attempts every (base, op-subset) once "
+                 "(A × C(len(ops), n) combinations and generation/verifier calls, which can be enormous/costly); a "
+                 "numeric N samples distinct valid combos seeded round-robin without replacement and stops at N accepted "
+                 "rows with honest shortfall/exhausted; 0 generates none; enabled=false or `--no-llm` generates no "
+                 "rows/calls. Accepted generation/verifier calls from rejected attempts or a failed multi row's earlier "
+                 "steps remain billed and are disclosed as orphaned accepted calls for both kinds. Triplets referencing "
+                 "LLM rows carry `llm_negative` (pending label, matching row annotations) and **no `gold_negative`**; "
+                 "deterministic negatives remain the only gold rows.")
     lines.append("")
-    lines.append(f"- Enabled: `{_llm_cfg_rep.get('enabled')}` · no_llm build: `{_llm_neg_info.get('no_llm')}` · "
+    lines.append(f"- Enabled: `{_llm_cfg_rep.get('enabled')}` · verify: `{_llm_cfg_rep.get('verify')}` · "
+                 f"no_llm build: `{_llm_neg_info.get('no_llm')}` · "
                  f"counts: `{json.dumps(_llm_cfg_rep.get('counts') or {}, ensure_ascii=False)}` · "
                  f"ops ({len(_llm_cfg_rep.get('ops') or [])}): `{json.dumps(_llm_cfg_rep.get('ops') or [], ensure_ascii=False)}` · "
                  f"total generated: `{_llm_neg_info.get('total_generated', 0)}` "
                  f"(single `{_llm_neg_info.get('total_generated_single', 0)}`, multi `{_llm_neg_info.get('total_generated_multi', 0)}`) · "
-                 f"orphaned accepted calls: `{_llm_neg_info.get('orphaned_accepted_calls', 0)}`")
+                 f"orphaned accepted calls: generation `{_llm_neg_info.get('orphaned_accepted_calls', 0)}`, "
+                 f"verification `{_llm_neg_info.get('verify_orphaned_accepted_calls', 0)}`")
     if _llm_per_n:
         lines.append("")
         lines.append(_md_table(
             ["n", "mode/value", "requested", "generated", "shortfall", "exhausted", "total combos", "combos attempted",
-             "attempts (calls)", "accepted/skipped/rejected calls", "orphaned accepted", "skips (reasons)", "bases covered",
-             "ops distribution"],
+             "generation attempts", "gen calls acc/skip/rej", "verifier attempts", "verify calls acc/skip/rej",
+             "orphaned gen/verify", "skips (reasons)", "bases covered", "ops distribution"],
             [[n, f"{st.get('mode')}={st.get('value')}", st.get("requested"), st.get("generated"), st.get("shortfall"),
               st.get("exhausted"), st.get("total_possible_combinations"), st.get("combinations_attempted"),
               st.get("attempts_total"),
               f"{((st.get('llm_calls') or {}).get('accepted', 0))}/{(st.get('llm_calls') or {}).get('skipped', 0)}/"
               f"{(st.get('llm_calls') or {}).get('rejected', 0)}",
-              st.get("orphaned_accepted_calls", 0), json.dumps(st.get("skip_counts") or {}), st.get("bases_covered"),
+              st.get("verify_attempts_total", 0),
+              f"{((st.get('verify_calls') or {}).get('accepted', 0))}/{(st.get('verify_calls') or {}).get('skipped', 0)}/"
+              f"{(st.get('verify_calls') or {}).get('rejected', 0)}",
+              f"{st.get('orphaned_accepted_calls', 0)}/{st.get('verify_orphaned_accepted_calls', 0)}",
+              json.dumps(st.get("skip_counts") or {}), st.get("bases_covered"),
               json.dumps(st.get("ops_distribution") or {})]
              for n, st in sorted(_llm_per_n.items(), key=lambda kv: int(kv[0]))],
         ))
         lines.append("")
     lines.append("- Pending-audit warning: all `llm_perturbed` candidate rows and `llm_negative` triplet payloads are "
-                 "**pending independent audit, not gold**; do not merge them into gold MQM statistics without stratification. "
-                 "Per-n details (per-base counts/attempts, skip reasons, combo distributions, call summary) are in "
+                 "**pending independent audit, not gold**; deterministic QC + optional verifier do not make labels gold; "
+                 "do not merge them into gold MQM statistics without stratification. Per-n details (per-base counts/"
+                 "attempts, skip reasons, combo distributions, generation/verification call summaries, orphans) are in "
                  "`manifest.json` → `negatives.llm_perturbation`.")
     lines.append("")
     lines.append("## Sampled language pairs (balanced, deterministic)")
@@ -3673,7 +3882,10 @@ def render_triplets_reader(out_dir: Path) -> Path:
                  f"requests {llm.get('requests', 0)} (accepted {llm.get('accepted', 0)}, rejected {llm.get('rejected', 0)}, cached {llm.get('cached_hits', 0)}) · "
                  f"cost USD {llm.get('cost_usd', 0.0)} · improve prompt {esc(manifest['prompt_versions']['improve'])} · "
                  f"perturb prompt {esc(manifest['prompt_versions'].get('perturb') or 'n/a')} · "
-                 f"LLM-perturb orphaned accepted calls {llm.get('llm_perturb_orphaned_accepted_calls', 0)} · judge not run (Phase 2)</p>")
+                 f"LLM-perturb orphaned accepted calls: generation {llm.get('llm_perturb_orphaned_accepted_calls', 0)}, "
+                 f"verification {llm.get('llm_perturb_verify_orphaned_accepted_calls', 0)} · "
+                 f"perturb verify prompt {esc(manifest['prompt_versions'].get('perturb_verify') or 'n/a')} · "
+                 "judge not run (Phase 2)</p>")
     subs = acq.get("substitutions") or []
     parts.append(f"<p>Human translations = current Wikipedia article revisions (plain-text extracts via MediaWiki API, snapshot {esc(acq.get('snapshot'))}); "
                  f"titles: {esc(', '.join(manifest['acquisition']['titles']))}"
@@ -3713,26 +3925,35 @@ def render_triplets_reader(out_dir: Path) -> Path:
     parts.append("<h3 class='sec-title'>LLM perturbation negatives (pending audit, NOT gold)</h3>")
     parts.append("<p class='note'><b>Pending audit:</b> LLM-perturbed negatives are labelled "
                  "<code>llm_generated_pending_audit</code> (non-English base rows only; n distinct LLM ops in canonical order; "
-                 "n=1 single edit, n&gt;=2 sequential composition with mapped spans). Requested LLM error types/spans/scores "
-                 "are mechanically verified and replayable from <code>annotations.llm.edits</code>, but they are "
-                 "<b>not gold_by_construction</b>. Triplets referencing these rows carry <code>llm_negative</code> (pending "
-                 "label) and no <code>gold_negative</code>. <code>all</code> can be enormous (combinations × LLM calls); "
-                 "numeric N samples distinct combos seeded round-robin without replacement (honest shortfall/exhausted). "
-                 f"Enabled: <code>{esc(llm_neg_r.get('enabled'))}</code> · generated: {llm_neg_r.get('total_generated', 0)} "
+                 "n=1 single edit, n&gt;=2 sequential composition with mapped spans). Deterministic MetaDocEval-inspired QC "
+                 "(per-op character Levenshtein-ratio thresholds, edit-shape/word-count checks) and optional independent "
+                 "second-pass verifier calls (<code>llm_perturb_verify</code>) are recorded per edit; requested LLM error "
+                 "types/spans/scores are mechanically verified and replayable from <code>annotations.llm.edits</code>, but "
+                 "they are <b>not gold_by_construction</b>. Triplets referencing these rows carry <code>llm_negative</code> "
+                 "(pending label) and no <code>gold_negative</code>. <code>all</code> can be enormous (combinations × "
+                 "generation/verifier calls); numeric N samples distinct combos seeded round-robin without replacement "
+                 "(honest shortfall/exhausted). "
+                 f"Enabled: <code>{esc(llm_neg_r.get('enabled'))}</code> · verify: <code>{esc(llm_neg_r.get('verify', (manifest.get('config') or {}).get('llm_perturbation', {}).get('verify')))}</code> · "
+                 f"generated: {llm_neg_r.get('total_generated', 0)} "
                  f"(single {llm_neg_r.get('total_generated_single', 0)}, multi {llm_neg_r.get('total_generated_multi', 0)}) · "
-                 f"orphaned accepted calls: {llm_neg_r.get('orphaned_accepted_calls', 0)}.</p>")
+                 f"orphaned accepted calls: generation {llm_neg_r.get('orphaned_accepted_calls', 0)}, "
+                 f"verification {llm_neg_r.get('verify_orphaned_accepted_calls', 0)}.</p>")
     if llm_per_n:
         parts.append("<table class='edits'><tr><th>n</th><th>mode/value</th><th>requested</th><th>generated</th><th>shortfall</th>"
-                     "<th>exhausted</th><th>total combos</th><th>combos attempted</th><th>sentence attempts</th>"
-                     "<th>accepted/skipped/rejected calls</th><th>orphaned accepted</th><th>bases covered</th><th>skip reasons</th></tr>")
+                     "<th>exhausted</th><th>total combos</th><th>combos attempted</th><th>generation attempts</th>"
+                     "<th>gen acc/skip/rej</th><th>verifier attempts</th><th>verify acc/skip/rej</th>"
+                     "<th>orphaned gen/verify</th><th>bases covered</th><th>skip reasons</th></tr>")
         for n_key, st in sorted(llm_per_n.items(), key=lambda kv: int(kv[0])):
             lc = st.get("llm_calls") or {}
+            vc = st.get("verify_calls") or {}
             parts.append(f"<tr><td>{esc(n_key)}</td><td>{esc(st.get('mode'))}={esc(st.get('value'))}</td>"
                          f"<td>{esc(st.get('requested'))}</td><td>{st.get('generated', 0)}</td><td>{st.get('shortfall', 0)}</td>"
                          f"<td>{esc(st.get('exhausted'))}</td><td>{st.get('total_possible_combinations', 0)}</td>"
                          f"<td>{st.get('combinations_attempted', 0)}</td><td>{st.get('attempts_total', 0)}</td>"
                          f"<td>{lc.get('accepted', 0)}/{lc.get('skipped', 0)}/{lc.get('rejected', 0)}</td>"
-                         f"<td>{st.get('orphaned_accepted_calls', 0)}</td>"
+                         f"<td>{st.get('verify_attempts_total', 0)}</td>"
+                         f"<td>{vc.get('accepted', 0)}/{vc.get('skipped', 0)}/{vc.get('rejected', 0)}</td>"
+                         f"<td>{st.get('orphaned_accepted_calls', 0)}/{st.get('verify_orphaned_accepted_calls', 0)}</td>"
                          f"<td>{st.get('bases_covered', 0)}</td>"
                          f"<td>{esc(json.dumps(st.get('skip_counts') or {}, ensure_ascii=False))}</td></tr>")
         parts.append("</table>")

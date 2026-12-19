@@ -79,9 +79,13 @@
       "mask_infill",
       "unit_substitution",
       "terminology_substitution",
-      "modality_change"
+      "modality_change",
+      "lexical_consistency",
+      "tense_consistency",
+      "conjunction_substitution"
     ],
-    "seed": 13
+    "seed": 13,
+    "verify": true
   },
   "triplets": {
     "source_roles": ["human", "better"],

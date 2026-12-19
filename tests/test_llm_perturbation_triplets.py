@@ -31,7 +31,12 @@ from test_triplets import (  # noqa: E402
 
 from synth_mqm import triplets  # noqa: E402
 from synth_mqm.llm import ChatResponse, LLMValidationError  # noqa: E402
-from synth_mqm.llm_perturb import LLM_OPS  # noqa: E402
+from synth_mqm.llm_perturb import (  # noqa: E402
+    LLM_OPS,
+    PERTURB_QC_VERSION,
+    PERTURB_VERIFY_PROMPT_VERSION,
+    levenshtein_ratio,
+)
 from synth_mqm.llm_perturb import lang_name as llm_lang_name  # noqa: E402
 from synth_mqm.perturb import word_count  # noqa: E402
 from synth_mqm.pipeline import IMPROVE_PROMPT_VERSION, PERTURB_PROMPT_VERSION  # noqa: E402
@@ -41,12 +46,13 @@ REPO = Path(__file__).resolve().parents[1]
 LLM_TEST_OPS = ["negation", "unit_substitution", "terminology_substitution", "modality_change"]
 
 
-def _llm_cfg(ops=None, counts=None, *, enabled=True, seed=13):
+def _llm_cfg(ops=None, counts=None, *, enabled=True, seed=13, verify=True):
     return {
         "enabled": enabled,
         "counts": dict(counts if counts is not None else {"1": "all", "2": "all"}),
         "ops": list(ops if ops is not None else LLM_TEST_OPS),
         "seed": seed,
+        "verify": verify,
     }
 
 
@@ -77,12 +83,52 @@ def _llm_unit_fixture():
     return anchors, base_rows, langs
 
 
-def _toy_llm_edit(sentence, request_id):
+def _toy_llm_edit(sentence, request_id, op="any"):
+    spec = LLM_OPS.get(op) if op else None
+    shape = str(spec.get("edit_shape") or "any") if spec else "any"
     token = "t" + hashlib.md5(request_id.encode("utf-8")).hexdigest()[:4]
+    if shape == "replacement":
+        # Replace one word/character with a same-length mutated token so QC shape+Levenshtein pass.
+        letters = "abcdefghijklmnopqrstuvwxyz"
+        digest = hashlib.md5(request_id.encode("utf-8")).hexdigest()
+        m = re.search(r"[A-Za-zÀ-ÖØ-öø-ÿ]+", sentence)
+        if m:
+            word = m.group()
+            repl = "".join(letters[int(digest[i % len(digest)], 16) % 26] for i in range(len(word)))
+            if word[0].isupper():
+                repl = repl[0].upper() + repl[1:]
+            if repl.lower() == word.lower():
+                repl = letters[(int(digest[:2], 16) + 1) % 26] + repl[1:]
+                if word[0].isupper():
+                    repl = repl[0].upper() + repl[1:]
+            return sentence[:m.start()] + repl + sentence[m.end():]
+        alpha_idx = [i for i, ch in enumerate(sentence) if ch.isalpha()]
+        idx = alpha_idx[int(digest[:4], 16) % len(alpha_idx)] if alpha_idx else len(sentence) // 2
+        ch = sentence[idx] if sentence else "a"
+        repl_char = letters[int(digest[4:8], 16) % 26]
+        if repl_char == ch.lower():
+            repl_char = letters[(int(digest[4:8], 16) + 1) % 26]
+        return sentence[:idx] + repl_char + sentence[idx + 1:]
+    if shape == "deletion":
+        m = re.search(r"[A-Za-zÀ-ÖØ-öø-ÿ]+", sentence)
+        if m and len(sentence) > len(m.group()) + 2:
+            return sentence[:m.start()] + sentence[m.end():]
+        return sentence[:-2] if len(sentence) > 2 else sentence[:-1]
     sp = sentence.find(" ")
     if 0 < sp < len(sentence) - 2:
         return sentence[:sp + 1] + token + " " + sentence[sp + 1:]
     return sentence[:-1] + " " + token + sentence[-1:]
+
+
+def _extract_target_sentence(user_prompt):
+    for line in user_prompt.splitlines():
+        if line.startswith("Target sentence ("):
+            q1, q2 = line.find('"'), line.rfind('"')
+            if 0 <= q1 < q2:
+                return line[q1 + 1:q2]
+    first_line = user_prompt.split("\n", 1)[0]
+    q1, q2 = first_line.find('"'), first_line.rfind('"')
+    return first_line[q1 + 1:q2] if 0 <= q1 < q2 else ""
 
 
 def _parse_llm_rid(rid):
@@ -104,19 +150,27 @@ class _FakeLLMBackend:
 
     def complete_json(self, request_id, system, user, *, schema_name, schema, validator=None, max_output_tokens=None):
         self.calls.append(request_id)
-        info = _parse_llm_rid(request_id)
-        first_line = user.split("\n", 1)[0]
-        q1, q2 = first_line.find('"'), first_line.rfind('"')
-        info["sentence"] = first_line[q1 + 1:q2] if 0 <= q1 < q2 else ""
+        is_verify = request_id.endswith(":verify")
+        base_rid = request_id[:-len(":verify")] if is_verify else request_id
+        info = _parse_llm_rid(base_rid)
+        info["verify"] = is_verify
         info["rid"] = request_id
-        outcome = self.handler(info, request_id) if self.handler else None
-        if isinstance(outcome, Exception):
-            raise outcome
-        if outcome is None:
-            payload = {"edited_sentence": _toy_llm_edit(info["sentence"], request_id),
-                       "note": f"test {info['op']}", "skip": False, "reason": None}
+        if is_verify:
+            info["sentence"] = ""
+            outcome = self.handler(info, request_id) if self.handler else None
+            if isinstance(outcome, Exception):
+                raise outcome
+            payload = {"valid": True, "reason": "ok"} if outcome is None else outcome
         else:
-            payload = outcome
+            info["sentence"] = _extract_target_sentence(user)
+            outcome = self.handler(info, request_id) if self.handler else None
+            if isinstance(outcome, Exception):
+                raise outcome
+            if outcome is None:
+                payload = {"edited_sentence": _toy_llm_edit(info["sentence"], request_id, info["op"]),
+                           "note": f"test {info['op']}", "skip": False, "reason": None}
+            else:
+                payload = outcome
         if validator is not None:
             ok, probs = validator(payload)
             if not ok:
@@ -136,15 +190,31 @@ def test_llm_perturbation_config_and_catalogue(tmp_path):
     lcfg = cfg["llm_perturbation"]
     assert lcfg["enabled"] is False
     assert lcfg["counts"] == {"1": 0, "2": 0}
-    assert lcfg["ops"] == list(LLM_OPS.keys()) and len(lcfg["ops"]) == 18
+    assert lcfg["ops"] == list(LLM_OPS.keys()) and len(lcfg["ops"]) == 21
     assert lcfg["seed"] == 13
-    for op in ("unit_substitution", "terminology_substitution", "modality_change"):
+    assert lcfg["verify"] is True
+    for op in ("unit_substitution", "terminology_substitution", "modality_change",
+               "lexical_consistency", "tense_consistency", "conjunction_substitution"):
         assert op in LLM_OPS
         spec = LLM_OPS[op]
-        assert set(spec) >= {"category", "subcategory", "severity", "description", "instruction", "research"}
-        assert spec["category"] == "accuracy" and spec["subcategory"] == "mistranslation"
-        assert spec["severity"] == "major"
+        assert set(spec) >= {"category", "subcategory", "severity", "description", "instruction", "research",
+                             "max_levenshtein_ratio", "edit_shape"}
         assert spec["description"] and spec["instruction"] and spec["research"]
+    assert LLM_OPS["lexical_consistency"]["subcategory"] == "terminology"
+    assert LLM_OPS["tense_consistency"]["severity"] == "major"
+    assert "MetaDocEval" in LLM_OPS["lexical_consistency"]["research"]
+    assert "MetaDocEval" in LLM_OPS["tense_consistency"]["research"]
+    assert "MetaDocEval" in LLM_OPS["conjunction_substitution"]["research"]
+    assert "MetaDocEval PRO" in LLM_OPS["gender_pronoun"]["research"]
+    # every op declares an explicit MetaDocEval Levenshtein threshold / shape
+    expected_ratios = {
+        "tense": 0.30, "aspect": 0.30, "tense_consistency": 0.30, "interrogative": 0.30,
+        "plausible_insert": 0.35, "mask_infill": 0.35, "omit_subject": 0.25, "omit_ne": 0.25,
+    }
+    for op, spec in LLM_OPS.items():
+        assert isinstance(spec.get("max_levenshtein_ratio"), float)
+        assert spec["max_levenshtein_ratio"] == expected_ratios.get(op, 0.20), op
+        assert spec.get("edit_shape") in ("any", "insertion", "deletion", "replacement"), op
     assert LLM_OPS["negation"]["severity"] == "critical"
     assert LLM_OPS["mask_infill"]["research"].startswith("SMAUG")
     for code, name in (("en", "English"), ("is", "Icelandic"), ("fr", "French"), ("de", "German"),
@@ -168,11 +238,13 @@ def test_llm_perturbation_config_and_catalogue(tmp_path):
         return p
 
     c0 = triplets.load_triplets_config(_base())
-    assert c0["llm_perturbation"] == {"enabled": False, "counts": {}, "ops": list(LLM_OPS.keys()), "seed": 13}
+    assert c0["llm_perturbation"] == {
+        "enabled": False, "counts": {}, "ops": list(LLM_OPS.keys()), "seed": 13, "verify": True,
+    }
     for counts in ({"1": 0, "2": 0}, {}, None):
         c = triplets.load_triplets_config(_base(llm_perturbation={
             "enabled": False, "counts": counts, "ops": list(LLM_OPS.keys()), "seed": None}))
-        assert c["llm_perturbation"]["enabled"] is False
+        assert c["llm_perturbation"]["enabled"] is False and c["llm_perturbation"]["verify"] is True
     for mcfg in ({"enabled": True, "count": 3, "min_errors": 2, "max_errors": 2, "ops": ["char_typo", "word_drop"]},
                  {"enabled": True, "counts": {"1": "all", "2": 1}, "ops": ["char_typo", "word_drop"]}):
         c = triplets.load_triplets_config(_base(
@@ -181,10 +253,12 @@ def test_llm_perturbation_config_and_catalogue(tmp_path):
                       "pairs_per_anchor": 4, "negatives_per_positive": 2,
                       "negative_ops": ["char_typo", "word_drop"]},
             llm_perturbation={"enabled": True, "counts": {"1": "all", "2": 2, "3": 0},
-                              "ops": ["negation", "unit_substitution", "modality_change"], "seed": 7},
+                              "ops": ["negation", "unit_substitution", "modality_change"], "seed": 7,
+                              "verify": False},
         ))
         assert c["llm_perturbation"]["counts"] == {"1": "all", "2": 2, "3": 0}
         assert c["llm_perturbation"]["seed"] == 7 and c["llm_perturbation"]["enabled"] is True
+        assert c["llm_perturbation"]["verify"] is False
 
     bad_cases = [
         ({"enabled": "yes"}, "enabled must be a boolean"),
@@ -205,9 +279,11 @@ def test_llm_perturbation_config_and_catalogue(tmp_path):
         ({"counts": {"1": "ALL"}}, "non-negative integer"),
         ({"seed": True}, "seed must be an integer or null"),
         ({"seed": "13"}, "seed must be an integer or null"),
+        ({"verify": "yes"}, "verify must be a boolean"),
+        ({"verify": 1}, "verify must be a boolean"),
     ]
     for patch, match in bad_cases:
-        block = {"enabled": False, "counts": {"1": 0}, "ops": list(LLM_TEST_OPS), "seed": 13}
+        block = {"enabled": False, "counts": {"1": 0}, "ops": list(LLM_TEST_OPS), "seed": 13, "verify": True}
         block.update(patch)
         with pytest.raises(ValueError, match=match):
             triplets.load_triplets_config(_base(llm_perturbation=block))
@@ -220,19 +296,44 @@ def _assert_llm_row_replays(row, base_rows):
     assert row["annotations"]["label_status"] == "llm_generated_pending_audit"
     llm = row["annotations"]["llm"]
     assert llm["prompt_version"] == PERTURB_PROMPT_VERSION
+    qc_summary = llm["quality_control"]
+    assert qc_summary["qc_version"] == PERTURB_QC_VERSION
+    assert qc_summary["verified"] == qc_summary["verify"]
+    assert qc_summary["ops"] == row["provenance"]["ops"]
     edits = llm["edits"]
     ops_full = row["perturbation_ops"]
     assert len(edits) == len(ops_full) == row["n_injected_errors"]
     assert [e["perturbation"] for e in edits] == ops_full
     assert [e["op"] for e in edits] == [p[4:] for p in ops_full]
     cur = row["base_text"]
-    for ed in edits:
+    for ed, op_full in zip(edits, ops_full, strict=True):
+        raw_op = op_full[4:]
         s, e = ed["orig_start"], ed["orig_end"]
         assert cur[s:e] == ed["original_sentence"]
         assert ed["provenance"]["request_id"] and not ed["provenance"]["cached"]
         assert set(ed["provenance"]) == {"provider", "model", "request_id", "cached"}
         sim = round(difflib.SequenceMatcher(None, ed["original_sentence"], ed["edited_sentence"], autojunk=False).ratio(), 4)
         assert ed["similarity"] == sim
+        qc = ed["qc"]
+        assert set(qc) == {"similarity", "levenshtein_ratio", "threshold", "checks"}
+        assert qc["similarity"] == sim
+        assert qc["threshold"] == LLM_OPS[raw_op]["max_levenshtein_ratio"]
+        assert qc["levenshtein_ratio"] == round(
+            levenshtein_ratio(ed["original_sentence"], ed["edited_sentence"]), 6
+        )
+        assert qc["levenshtein_ratio"] <= qc["threshold"]
+        assert qc["checks"]["levenshtein_ok"] is True and qc["checks"]["shape_ok"] is True
+        assert qc["checks"]["single_edit_region"] is True
+        if qc_summary["verified"]:
+            ver = ed["verifier"]
+            assert isinstance(ver, dict)
+            assert set(ver) == {"provider", "model", "request_id", "cached", "valid", "reason"}
+            assert ver["valid"] is True
+            assert ver["provider"] and ver["model"] and isinstance(ver["cached"], bool)
+            assert ver["request_id"] == ed["provenance"]["request_id"] + ":verify"
+            assert qc_summary["verify_prompt_version"] == PERTURB_VERIFY_PROMPT_VERSION
+        else:
+            assert ed["verifier"] is None
         cur = cur[:s] + ed["edited_sentence"] + cur[e:]
     assert cur == row["candidate_text"]
     errs = row["annotations"]["errors"]
@@ -291,12 +392,20 @@ def test_llm_perturbation_single_multi_all_numeric_shortfall():
     for n_key, st in per.items():
         assert sum(st["skip_counts"].values()) == st["combinations_attempted"] - st["generated"]
         assert st["orphaned_accepted_calls"] == 0
+        assert st["verify_orphaned_accepted_calls"] == 0
         assert st["llm_calls"]["requests"] == st["attempts_total"]
+        assert st["verify_calls"]["requests"] == st["verify_attempts_total"] == st["attempts_total"]
+        assert st["verify_calls"]["accepted"] == st["llm_calls"]["accepted"]
         assert sum(st["sentence_attempt_outcomes"].values()) == st["attempts_total"]
         assert st["k_distribution"] == ({n_key: st["generated"]} if st["generated"] else {})
         assert sum(st["per_base_counts"].values()) == st["generated"]
+    assert info["verify"] is True and info["config"]["verify"] is True
     assert info["call_summary"]["accepted"] == sum(len(r["annotations"]["llm"]["edits"]) for r in rows)
+    assert info["call_summary"]["verification"]["accepted"] == sum(
+        len(r["annotations"]["llm"]["edits"]) for r in rows
+    )
     assert info["orphaned_accepted_calls"] == 0 and info["orphaned_request_ids"] == []
+    assert info["verify_orphaned_accepted_calls"] == 0 and info["verify_orphaned_request_ids"] == []
     seen_raw_ops = {o[4:] for r in rows for o in r["perturbation_ops"]}
     assert {"unit_substitution", "terminology_substitution", "modality_change"} <= seen_raw_ops
     seen_texts: dict[str, set[str]] = {}
@@ -365,11 +474,13 @@ def test_llm_perturbation_skip_reject_retry_shortfall_no_sentence_and_orphans():
         f":negation:attempt2:{PERTURB_PROMPT_VERSION}")
     st = info["per_n"]["1"]
     assert st["llm_calls"] == {"requests": 3, "accepted": 1, "skipped": 1, "rejected": 1}
+    assert st["verify_calls"] == {"requests": 1, "accepted": 1, "skipped": 0, "rejected": 0}
+    assert st["verify_attempts_total"] == 1
     assert st["sentence_attempt_outcomes"].get("skipped") == 1
     assert st["sentence_attempt_outcomes"].get("rejected") == 1
     assert len(failures) == 2 and {f["status"] for f in failures} == {"skipped", "rejected"}
     assert all(f["request_id"] and f["op"] == "negation" and f["base_record_id"] for f in failures)
-    assert info["orphaned_accepted_calls"] == 0
+    assert info["orphaned_accepted_calls"] == 0 and info["verify_orphaned_accepted_calls"] == 0
 
     calls2, failures2 = [], []
     cfg2 = {"llm_perturbation": _llm_cfg(["negation", "unit_substitution"], {"2": "all"})}
@@ -390,12 +501,17 @@ def test_llm_perturbation_skip_reject_retry_shortfall_no_sentence_and_orphans():
     assert st2["mode"] == "all" and st2["exhausted"] is True and st2["shortfall"] == 0
     assert st2["skip_counts"].get("skipped") == 1
     assert st2["llm_calls"]["accepted"] == 1 and st2["llm_calls"]["skipped"] >= 2
-    assert st2["orphaned_accepted_calls"] == 1
+    assert st2["verify_calls"] == {"requests": 1, "accepted": 1, "skipped": 0, "rejected": 0}
+    assert st2["orphaned_accepted_calls"] == 1 and st2["verify_orphaned_accepted_calls"] == 1
     assert info2["orphaned_accepted_calls"] == 1 and len(info2["orphaned_request_ids"]) == 1
+    assert info2["verify_orphaned_accepted_calls"] == 1 and len(info2["verify_orphaned_request_ids"]) == 1
     assert any(c["kind"] == "llm_perturb" and c["status"] == "accepted" for c in calls2)
+    assert any(c["kind"] == "llm_perturb_verify" and c["status"] == "accepted" for c in calls2)
     assert all(f["request_id"] and f["op"] == "unit_substitution" and f["status"] == "skipped" for f in failures2)
     assert info2["call_summary"]["accepted_row_edits"] == 0
     assert info2["call_summary"]["accepted"] == 1
+    assert info2["call_summary"]["verification"]["accepted_row_verifications"] == 0
+    assert info2["call_summary"]["verification"]["accepted"] == 1
 
     # No eligible sentence: manifest-only skip stats; no failures with request_id=None.
     short_rows = [dict(next(b for b in base_rows if b["record_id"] == "en:test-article:fr:human"))]
@@ -437,6 +553,8 @@ def test_llm_perturbation_zero_disabled_and_no_llm():
     assert info["per_n"]["2"]["generated"] == 1 and info["per_n"]["2"]["shortfall"] == 0
     assert len(rows) == 1 and rows[0]["n_injected_errors"] == 2
     assert all(":n2:" in c["request_id"] for c in calls)
+    assert any(c["kind"] == "llm_perturb" for c in calls)
+    assert any(c["kind"] == "llm_perturb_verify" for c in calls)
     backend_off = _FakeLLMBackend()
     calls_off, failures_off = [], []
     rows_off, info_off = triplets.build_llm_perturb_rows(
@@ -459,7 +577,83 @@ def test_llm_perturbation_zero_disabled_and_no_llm():
     assert info_no["per_n"]["1"]["disabled"] is True and info_no["per_n"]["1"]["no_llm"] is True
 
 
-def _write_llm_replay_fixture(tmp_path, *, anchors_n=2, ops=None, counts=None, seed=13, reject=None):
+def test_llm_perturbation_metadoceval_new_ops_and_qc():
+    anchors, base_rows, langs = _llm_unit_fixture()
+    ops = ["lexical_consistency", "tense_consistency", "conjunction_substitution", "gender_pronoun"]
+    calls, failures = [], []
+    rows, info = triplets.build_llm_perturb_rows(
+        _FakeLLMBackend(), anchors, base_rows, langs,
+        {"llm_perturbation": _llm_cfg(ops, {"1": "all", "2": 1}, verify=True)}, 13,
+        calls=calls, failures=failures, concurrency=1,
+    )
+    assert failures == []
+    st = info["per_n"]
+    assert st["1"]["generated"] == 3 * len(ops) == 12
+    assert st["2"]["generated"] == 1
+    assert st["1"]["verify_calls"]["accepted"] == 12
+    assert st["2"]["verify_calls"]["accepted"] == 2  # two sequential edits for the multi row
+    seen = {o[4:] for r in rows for o in r["perturbation_ops"]}
+    assert seen == set(ops)
+    for r in rows:
+        _assert_llm_row_replays(r, base_rows)
+        assert r["annotations"]["llm"]["quality_control"]["verified"] is True
+        for ed in r["annotations"]["llm"]["edits"]:
+            assert ed["qc"]["checks"]["shape_ok"] is True
+            assert ed["qc"]["checks"]["levenshtein_ok"] is True
+            assert ed["qc"]["threshold"] == LLM_OPS[ed["op"]]["max_levenshtein_ratio"]
+            assert ed["verifier"]["valid"] is True
+            assert ed["verifier"]["request_id"] == ed["provenance"]["request_id"] + ":verify"
+    assert info["verify_orphaned_accepted_calls"] == 0
+    assert info["call_summary"]["verification"]["accepted_row_verifications"] == sum(
+        r["n_injected_errors"] for r in rows
+    )
+
+
+def test_llm_perturbation_verifier_reject_invalid_payload_retry_and_orphans():
+    anchors, base_rows, langs = _llm_unit_fixture()
+    bases_fr = [next(b for b in base_rows if b["record_id"] == "en:test-article:fr:human")]
+
+    def _handler(info, rid):
+        if not info["verify"]:
+            return None  # generation always succeeds (default shape-aware edit)
+        if info["attempt"] == "0":
+            return {"valid": "maybe", "reason": ""}  # invalid verifier payload
+        if info["attempt"] == "1":
+            return {"valid": False, "reason": "unrelated drift in edit"}
+        return {"valid": True, "reason": "ok"}
+
+    calls, failures = [], []
+    rows, info = triplets.build_llm_perturb_rows(
+        _FakeLLMBackend(_handler), anchors, bases_fr, langs,
+        {"llm_perturbation": _llm_cfg(["negation"], {"1": 1}, verify=True)}, 13,
+        calls=calls, failures=failures, concurrency=1,
+    )
+    assert len(rows) == 1
+    edits = rows[0]["annotations"]["llm"]["edits"]
+    assert edits[0]["provenance"]["request_id"].endswith(f":negation:attempt2:{PERTURB_PROMPT_VERSION}")
+    assert edits[0]["verifier"]["request_id"] == edits[0]["provenance"]["request_id"] + ":verify"
+    assert edits[0]["verifier"]["valid"] is True
+    st = info["per_n"]["1"]
+    assert st["attempts_total"] == 3 and st["verify_attempts_total"] == 3
+    assert st["llm_calls"] == {"requests": 3, "accepted": 3, "skipped": 0, "rejected": 0}
+    assert st["verify_calls"] == {"requests": 3, "accepted": 1, "skipped": 0, "rejected": 2}
+    assert st["sentence_attempt_outcomes"].get("accepted") == 1
+    assert st["sentence_attempt_outcomes"].get("verifier_rejected") == 2
+    assert st["orphaned_accepted_calls"] == 2 and st["verify_orphaned_accepted_calls"] == 0
+    assert info["orphaned_accepted_calls"] == 2 and len(info["orphaned_request_ids"]) == 2
+    assert info["verify_orphaned_accepted_calls"] == 0 and info["verify_orphaned_request_ids"] == []
+    assert len(failures) == 2
+    assert all(f["kind"] == "llm_perturb_verify" and f["status"] == "rejected"
+               and f["request_id"] and f["op"] == "negation" for f in failures)
+    assert any(c["kind"] == "llm_perturb_verify" and c["status"] == "rejected" for c in calls)
+    assert info["call_summary"]["verification"]["accepted"] == 1
+    assert info["call_summary"]["verification"]["accepted_row_verifications"] == 1
+    assert info["call_summary"]["verification"]["rejected"] == 2
+    _assert_llm_row_replays(rows[0], base_rows)
+
+
+def _write_llm_replay_fixture(tmp_path, *, anchors_n=2, ops=None, counts=None, seed=13, reject=None,
+                              verify=True):
     reject = {REJECTED_LANG} if reject is None else reject
     ops = list(ops if ops is not None else LLM_TEST_OPS)
     counts = dict(counts if counts is not None else {"1": "all", "2": "all"})
@@ -507,9 +701,12 @@ def _write_llm_replay_fixture(tmp_path, *, anchors_n=2, ops=None, counts=None, s
                     orig = str(sent.text)
                     s, e = int(sent.start), int(sent.end)
                     rid = triplets.llm_perturb_request_id(base_id, n, combo_label, step, op, 0)
-                    edited = _toy_llm_edit(orig, rid)
+                    edited = _toy_llm_edit(orig, rid, op)
                     entries.append({"request_id": rid, "response": {
                         "edited_sentence": edited, "note": f"test {op}", "skip": False, "reason": None}})
+                    if verify:
+                        entries.append({"request_id": rid + ":verify", "response": {
+                            "valid": True, "reason": "test verifier ok"}})
                     delta = len(edited) - len(orig)
                     regions = [
                         (rs + (delta if rs >= e else 0), re_ + (delta if re_ >= e else 0))
@@ -540,9 +737,12 @@ def test_triplets_build_e2e_llm_perturbation_replay_and_validator(tmp_path, monk
     trips = _jsonl(out / "triplets.jsonl")
     usage = json.loads((out / "usage.json").read_text(encoding="utf-8"))
     assert manifest["config"]["llm_perturbation"] == _llm_e2e_patch()["llm_perturbation"]
+    assert manifest["config"]["llm_perturbation"]["verify"] is True
     assert manifest["prompt_versions"]["perturb"] == PERTURB_PROMPT_VERSION
+    assert manifest["prompt_versions"]["perturb_verify"] == PERTURB_VERIFY_PROMPT_VERSION
     assert "llm_generated_pending_audit" in manifest["label_trust"]
     assert "not gold" in manifest["label_trust"]["llm_generated_pending_audit"].lower()
+    assert "metadoceval" in manifest["label_trust"]["llm_generated_pending_audit"].lower()
     llm_rows = [r for r in rows if r["candidate_kind"] == "llm_perturbed"]
     eligible_n = 13  # 7 non-EN human + 6 non-EN better (ja BETTER rejected)
     assert len(llm_rows) == eligible_n * len(LLM_TEST_OPS) + eligible_n * math.comb(len(LLM_TEST_OPS), 2)
@@ -550,21 +750,42 @@ def test_triplets_build_e2e_llm_perturbation_replay_and_validator(tmp_path, monk
     assert all(r["annotations"]["label_status"] == "llm_generated_pending_audit" for r in llm_rows)
     assert all(r["candidate_kind"] != "llm_perturbed" for r in rows if r["lang"] == "en")
     lneg = manifest["negatives"]["llm_perturbation"]
-    assert lneg["enabled"] is True and lneg["no_llm"] is False
+    assert lneg["enabled"] is True and lneg["no_llm"] is False and lneg["verify"] is True
     assert lneg["total_generated"] == len(llm_rows)
     assert lneg["per_n"]["1"]["generated"] == eligible_n * len(LLM_TEST_OPS)
     assert lneg["per_n"]["2"]["generated"] == eligible_n * math.comb(len(LLM_TEST_OPS), 2)
     generated_raw_ops = {o[4:] for r in llm_rows for o in r["perturbation_ops"]}
     assert {"unit_substitution", "terminology_substitution", "modality_change"} <= generated_raw_ops
-    assert lneg["orphaned_accepted_calls"] == 0
+    assert lneg["orphaned_accepted_calls"] == 0 and lneg["verify_orphaned_accepted_calls"] == 0
     assert lneg["call_summary"]["accepted"] == sum(len(r["annotations"]["llm"]["edits"]) for r in llm_rows)
+    assert lneg["call_summary"]["verification"]["accepted"] == sum(
+        len(r["annotations"]["llm"]["edits"]) for r in llm_rows
+    )
+    assert lneg["call_summary"]["verification"]["accepted_row_verifications"] == len(
+        [ed for r in llm_rows for ed in r["annotations"]["llm"]["edits"]]
+    )
+    assert all(r["annotations"]["llm"]["quality_control"]["verified"] is True for r in llm_rows)
+    assert all(r["annotations"]["llm"]["quality_control"]["qc_version"] == PERTURB_QC_VERSION for r in llm_rows)
+    assert all(ed["qc"]["checks"]["shape_ok"] and ed["qc"]["checks"]["levenshtein_ok"]
+               for r in llm_rows for ed in r["annotations"]["llm"]["edits"])
+    assert all(ed["verifier"]["valid"] is True and ed["verifier"]["request_id"].endswith(":verify")
+               for r in llm_rows for ed in r["annotations"]["llm"]["edits"])
     calls = usage["calls"]
-    assert {c["kind"] for c in calls} <= {"improve", "llm_perturb"}
+    assert {c["kind"] for c in calls} <= {"improve", "llm_perturb", "llm_perturb_verify"}
     acc_llm = [c for c in calls if c["kind"] == "llm_perturb" and c["status"] == "accepted"]
+    acc_verify = [c for c in calls if c["kind"] == "llm_perturb_verify" and c["status"] == "accepted"]
     edit_rids = {ed["provenance"]["request_id"] for r in llm_rows for ed in r["annotations"]["llm"]["edits"]}
+    verify_rids = {ed["verifier"]["request_id"] for r in llm_rows for ed in r["annotations"]["llm"]["edits"]}
     assert {c["request_id"] for c in acc_llm} == edit_rids
+    assert {c["request_id"] for c in acc_verify} == verify_rids == {rid + ":verify" for rid in edit_rids}
     n_improve_calls = len([c for c in calls if c["kind"] == "improve"])
-    assert usage["summary"]["by_kind"]["llm_perturb"]["requests"] == len(calls) - n_improve_calls
+    assert usage["summary"]["by_kind"]["llm_perturb"]["requests"] == len(calls) - n_improve_calls - len(acc_verify)
+    assert usage["summary"]["by_kind"]["llm_perturb_verify"]["requests"] == len(acc_verify)
+    assert manifest["llm"]["llm_perturb_requests"] == len(acc_llm)
+    assert manifest["llm"]["llm_perturb_verify_requests"] == len(acc_verify)
+    assert manifest["llm"]["llm_perturb_orphaned_accepted_calls"] == 0
+    assert manifest["llm"]["llm_perturb_verify_orphaned_accepted_calls"] == 0
+    assert manifest["llm"]["stages"] == ["improve", "llm_perturb", "llm_perturb_verify"]
     counts = manifest["counts"]
     assert counts["by_candidate_kind"].get("llm_perturbed") == len(llm_rows)
     assert counts["llm_perturbed_total"] == len(llm_rows)
@@ -614,6 +835,31 @@ def test_triplets_build_e2e_llm_perturbation_replay_and_validator(tmp_path, monk
     validator = _load_validator()
     errs = validator.validate(out)
     assert errs == [], errs[:10]
+
+    # verify=false: no verifier calls; rows store quality_control.verified=false and verifier=None.
+    patch_nv = _llm_e2e_patch()
+    patch_nv["llm_perturbation"] = _llm_cfg(
+        LLM_TEST_OPS, {"1": "all", "2": "all"}, enabled=True, seed=13, verify=False,
+    )
+    out_nv = _build_toy(tmp_path, monkeypatch, anchors_n=1, fixture=fixture, build_dir="out_no_verify",
+                        patch=patch_nv)
+    m_nv = json.loads((out_nv / "manifest.json").read_text(encoding="utf-8"))
+    rows_nv = _jsonl(out_nv / "candidates.jsonl")
+    usage_nv = json.loads((out_nv / "usage.json").read_text(encoding="utf-8"))
+    llm_nv = [r for r in rows_nv if r["candidate_kind"] == "llm_perturbed"]
+    assert llm_nv and m_nv["config"]["llm_perturbation"]["verify"] is False
+    assert not any(c["kind"] == "llm_perturb_verify" for c in usage_nv["calls"])
+    assert all(r["annotations"]["llm"]["quality_control"]["verified"] is False for r in llm_nv)
+    assert all(r["annotations"]["llm"]["quality_control"]["verify"] is False for r in llm_nv)
+    assert all(ed["verifier"] is None for r in llm_nv for ed in r["annotations"]["llm"]["edits"])
+    assert all(ed["qc"]["checks"]["shape_ok"] and ed["qc"]["checks"]["levenshtein_ok"]
+               for r in llm_nv for ed in r["annotations"]["llm"]["edits"])
+    lnv = m_nv["negatives"]["llm_perturbation"]
+    assert lnv["verify"] is False and lnv["verify_orphaned_accepted_calls"] == 0
+    assert all(st["verify_calls"]["requests"] == 0 and st["verify_attempts_total"] == 0
+               for st in lnv["per_n"].values())
+    assert m_nv["llm"]["stages"] == ["improve", "llm_perturb"]
+    assert validator.validate(out_nv) == []
 
     out_no = _build_toy(tmp_path, monkeypatch, anchors_n=1, fixture=None, no_llm=True, build_dir="out_no_llm",
                         patch={"llm_perturbation": _llm_cfg(LLM_TEST_OPS, {"1": "all", "2": "all"}, enabled=True)})
@@ -759,6 +1005,100 @@ def test_validator_llm_perturbation_tamper_cases(tmp_path, monkeypatch):
     (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
     verrs = validator.validate(d)
     assert any("is false" in e for e in verrs), verrs[:5]
+
+    # ---- MetaDocEval QC / verifier tamper cases ---------------------------------------------
+    d = _copy("llm_qc_ratio_tamper")
+    rows = _jsonl(d / "candidates.jsonl")
+    lrow = next(r for r in rows if r["candidate_kind"] == "llm_perturbed" and r["complexity"] == "single")
+    lrow["annotations"]["llm"]["edits"][0]["qc"]["levenshtein_ratio"] = 0.01
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any("qc.levenshtein_ratio != recomputed QC" in e for e in verrs), verrs[:5]
+
+    d = _copy("llm_qc_threshold_tamper")
+    rows = _jsonl(d / "candidates.jsonl")
+    lrow = next(r for r in rows if r["candidate_kind"] == "llm_perturbed")
+    lrow["annotations"]["llm"]["edits"][0]["qc"]["threshold"] = 0.99
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any("qc.threshold" in e for e in verrs), verrs[:5]
+
+    d = _copy("llm_qc_shape_tamper")
+    rows = _jsonl(d / "candidates.jsonl")
+    lrow = next(r for r in rows if r["candidate_kind"] == "llm_perturbed" and r["complexity"] == "single")
+    op_raw = lrow["perturbation_ops"][0][4:]
+    if LLM_OPS[op_raw]["edit_shape"] == "replacement":
+        # craft an edit with a shape not allowed for a replacement op (pure insertion)
+        sent = lrow["annotations"]["llm"]["edits"][0]["original_sentence"]
+        bad_edit = sent.replace(" ", " extra ", 1)
+        lrow["annotations"]["llm"]["edits"][0]["edited_sentence"] = bad_edit
+    else:
+        lrow["annotations"]["llm"]["edits"][0]["qc"]["checks"]["shape_ok"] = False
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any(
+        "not a valid single-edit payload" in e or "qc.checks != recomputed QC" in e
+        or "replay" in e.lower() for e in verrs
+    ), verrs[:5]
+
+    d = _copy("llm_verifier_missing")
+    rows = _jsonl(d / "candidates.jsonl")
+    lrow = next(r for r in rows if r["candidate_kind"] == "llm_perturbed")
+    lrow["annotations"]["llm"]["edits"][0]["verifier"] = None
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any("verifier missing when verify=true" in e for e in verrs), verrs[:5]
+
+    d = _copy("llm_verifier_invalid_true")
+    rows = _jsonl(d / "candidates.jsonl")
+    lrow = next(r for r in rows if r["candidate_kind"] == "llm_perturbed")
+    lrow["annotations"]["llm"]["edits"][0]["verifier"]["valid"] = False
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any("verifier.valid must be True" in e for e in verrs), verrs[:5]
+
+    d = _copy("llm_verifier_bad_rid")
+    rows = _jsonl(d / "candidates.jsonl")
+    lrow = next(r for r in rows if r["candidate_kind"] == "llm_perturbed")
+    lrow["annotations"]["llm"]["edits"][0]["verifier"]["request_id"] = "wrong:verify"
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any("verifier.request_id must equal <generation_rid>:verify" in e for e in verrs), verrs[:5]
+
+    d = _copy("llm_qc_summary_tamper")
+    rows = _jsonl(d / "candidates.jsonl")
+    lrow = next(r for r in rows if r["candidate_kind"] == "llm_perturbed")
+    lrow["annotations"]["llm"]["quality_control"]["verified"] = False
+    lrow["annotations"]["llm"]["quality_control"]["thresholds"][lrow["perturbation_ops"][0][4:]] = 0.99
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any("quality_control.verified != config verify" in e for e in verrs), verrs[:5]
+    assert any("quality_control.thresholds != per-op LLM_OPS thresholds" in e for e in verrs), verrs[:5]
+
+    d = _copy("llm_usage_verify_tamper")
+    usage = json.loads((d / "usage.json").read_text(encoding="utf-8"))
+    vcall = next(c for c in usage["calls"] if c["kind"] == "llm_perturb_verify" and c["status"] == "accepted")
+    vcall["status"] = "rejected"
+    (d / "usage.json").write_text(json.dumps(usage, ensure_ascii=False), encoding="utf-8")
+    verrs = validator.validate(d)
+    assert any("llm_perturb_verify rejected call" in e and "missing from failures" in e for e in verrs), verrs[:10]
+    assert any("verifier request_id" in e and "does not correspond to an accepted" in e for e in verrs), verrs[:10]
+
+    d = _copy("llm_manifest_verify_stats")
+    manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    ln = manifest["negatives"]["llm_perturbation"]
+    ln["verify_orphaned_accepted_calls"] = 5
+    ln["per_n"]["1"]["verify_calls"]["accepted"] = 999
+    ln["call_summary"]["verification"]["accepted"] = 999
+    manifest["prompt_versions"]["perturb_verify"] = "bad-verify-version"
+    manifest["config"]["llm_perturbation"]["verify"] = "yes"
+    (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    verrs = validator.validate(d)
+    assert any("llm_perturbation.verify must be boolean" in e for e in verrs), verrs[:5]
+    assert any("prompt_versions.perturb_verify" in e for e in verrs), verrs[:5]
+    assert any("verify_orphaned_accepted_calls" in e for e in verrs), verrs[:10]
+    assert any("verify_calls.accepted != actual usage calls" in e for e in verrs), verrs[:10]
+    assert any("call_summary.verification.accepted != actual" in e for e in verrs), verrs[:10]
 
 
 def test_validator_llm_replay_rejects_reediting_previously_edited_sentence(tmp_path, monkeypatch):

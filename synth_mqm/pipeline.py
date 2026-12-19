@@ -64,6 +64,7 @@ from .llm_perturb import (
     build_perturb_system_prompt,
     build_perturb_user_prompt,
     select_op_sentences,
+    select_sentence_context,
     validate_llm_perturb_payload,
 )
 from .perturb import PERTURBATIONS, apply_perturbation, extract_entities, is_junk_sentence, split_sentences
@@ -419,10 +420,14 @@ def run_llm_perturbations(backend, selected: list[dict[str, Any]], lp: str, src:
                                  "reason": "no unique prose sentence of eligible length in this document"})
                 continue
             request_id = f"perturb:{lp}:{did}:{op}:{PERTURB_PROMPT_VERSION}"
-            user = build_perturb_user_prompt(op, sentence, tgt)
+            user = build_perturb_user_prompt(
+                op, sentence, tgt, context=select_sentence_context(doc["target_text"], sentence),
+            )
 
             def validator(payload: dict[str, Any], _op: str = op, _sent: str = sentence) -> tuple[bool, Any]:
-                ok, problems, _ = validate_llm_perturb_payload(_op, _sent, payload)
+                # Classic pipeline keeps legacy replay-fixture compatibility; MetaDocEval QC/verifier is
+                # enforced in the triplet LLM tier.
+                ok, problems, _ = validate_llm_perturb_payload(_op, _sent, payload, enforce_qc=False)
                 return ok, problems
 
             requests.append(JSONRequest(
@@ -450,7 +455,7 @@ def run_llm_perturbations(backend, selected: list[dict[str, Any]], lp: str, src:
             failures.append({"request_id": request_id, "kind": "llm_perturb", "doc_id": did, "op": op, "status": "skipped",
                              "reason": str(payload.get("reason") or "")[:300], "target_sentence": sentence})
             continue
-        ok, problems, info = validate_llm_perturb_payload(op, sentence, payload)
+        ok, problems, info = validate_llm_perturb_payload(op, sentence, payload, enforce_qc=False)
         if not ok:
             _log_call(calls, request_id=request_id, kind="llm_perturb", doc_id=did, op=op, status="rejected", resp=resp, problems=problems)
             failures.append({"request_id": request_id, "kind": "llm_perturb", "doc_id": did, "op": op, "status": "rejected", "problems": problems})

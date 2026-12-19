@@ -52,6 +52,8 @@ if str(REPO_ROOT) not in sys.path:
 from synth_mqm.llm import load_env  # noqa: E402
 from synth_mqm.llm_perturb import (  # noqa: E402
     LLM_OPS,
+    PERTURB_QC_VERSION,
+    PERTURB_VERIFY_PROMPT_VERSION,
     single_edit_region,
     validate_llm_perturb_payload,
 )
@@ -376,12 +378,15 @@ def _check_llm_error_semantics(rid: str, raw_op: str, cand: str, err: dict[str, 
 def _check_llm_row_replay(
     rid: str, base_text: str, cand_text: str, row: dict[str, Any], errors: list[Any],
     raw_ops: list[str], pv_perturb: str,
+    *, llm_verify: bool = False, verify_explicit: bool = False, pv_perturb_verify: str = "",
 ) -> list[str]:
     """Independently replay annotations.llm.edits from base_text and verify edits/errors/candidate.
 
     Mirrors the generator contract: each step's original sentence must be unique and must not overlap
     previous error spans or previously edited sentence intervals (tracked in current-text coordinates and
     shifted by the splice delta on each edit); any re-edit inside an already-edited sentence is rejected.
+    Also validates MetaDocEval-inspired QC metadata (`edits[i].qc`, `annotations.llm.quality_control`) and
+    verifier provenance/validity (`edits[i].verifier`) when configured.
     """
     problems: list[str] = []
     ann = row.get("annotations") or {}
@@ -442,7 +447,12 @@ def _check_llm_row_replay(
             "note": edit.get("note") if isinstance(edit.get("note"), str) else None,
             "skip": False, "reason": None,
         }
-        ok, probs, info = validate_llm_perturb_payload(raw_op, orig_sent, payload)
+        qc_edit = edit.get("qc")
+        verifier_edit = edit.get("verifier")
+        legacy_no_qc = (not verify_explicit) and qc_edit is None and verifier_edit is None
+        ok, probs, info = validate_llm_perturb_payload(
+            raw_op, orig_sent, payload, enforce_qc=not legacy_no_qc,
+        )
         if not ok:
             problems.append(f"{rid}: LLM edit[{i}] is not a valid single-edit payload: {probs}")
             break
@@ -450,6 +460,48 @@ def _check_llm_row_replay(
             problems.append(f"{rid}: LLM edit[{i}] edited_sentence is not normalized/stripped")
         if edit.get("similarity") != info.get("similarity"):
             problems.append(f"{rid}: LLM edit[{i}].similarity {edit.get('similarity')!r} != {info.get('similarity')!r}")
+        if qc_edit is not None or verify_explicit:
+            if not isinstance(qc_edit, dict):
+                problems.append(f"{rid}: LLM edit[{i}].qc missing/invalid")
+            else:
+                exp_qc = {
+                    "similarity": info.get("similarity"),
+                    "levenshtein_ratio": info.get("levenshtein_ratio"),
+                    "threshold": info.get("max_levenshtein_ratio"),
+                    "checks": info.get("qc_checks"),
+                }
+                for qk, qv in exp_qc.items():
+                    if qk not in qc_edit:
+                        problems.append(f"{rid}: LLM edit[{i}].qc.{qk} missing")
+                    elif qc_edit.get(qk) != qv:
+                        problems.append(f"{rid}: LLM edit[{i}].qc.{qk} != recomputed QC")
+                exp_threshold = float(LLM_OPS[raw_op]["max_levenshtein_ratio"])
+                if isinstance(qc_edit.get("threshold"), (int, float)) and abs(
+                    float(qc_edit["threshold"]) - exp_threshold
+                ) > 1e-12:
+                    problems.append(f"{rid}: LLM edit[{i}].qc.threshold != LLM_OPS[{raw_op!r}] threshold")
+        if llm_verify:
+            if not isinstance(verifier_edit, dict):
+                problems.append(f"{rid}: LLM edit[{i}].verifier missing when verify=true")
+            else:
+                for vk in ("provider", "model", "request_id", "cached", "valid", "reason"):
+                    if vk not in verifier_edit:
+                        problems.append(f"{rid}: LLM edit[{i}].verifier.{vk} missing")
+                if verifier_edit.get("valid") is not True:
+                    problems.append(f"{rid}: LLM edit[{i}].verifier.valid must be True for an accepted edit")
+                if not str(verifier_edit.get("provider") or "") or not str(verifier_edit.get("model") or ""):
+                    problems.append(f"{rid}: LLM edit[{i}].verifier provider/model missing")
+                if not isinstance(verifier_edit.get("cached"), bool):
+                    problems.append(f"{rid}: LLM edit[{i}].verifier.cached must be boolean")
+                if not isinstance(verifier_edit.get("reason"), str):
+                    problems.append(f"{rid}: LLM edit[{i}].verifier.reason must be a string")
+                gen_rid_exp = str((edit.get("provenance") or {}).get("request_id") or "")
+                if verifier_edit.get("request_id") != f"{gen_rid_exp}:verify":
+                    problems.append(
+                        f"{rid}: LLM edit[{i}].verifier.request_id must equal <generation_rid>:verify"
+                    )
+        elif verifier_edit is not None:
+            problems.append(f"{rid}: LLM edit[{i}].verifier must be null when llm_perturbation.verify is false/absent")
         prov = edit.get("provenance")
         if not isinstance(prov, dict) or not all(k in prov for k in ("provider", "model", "request_id", "cached")):
             problems.append(f"{rid}: LLM edit[{i}] provenance missing required keys")
@@ -523,6 +575,33 @@ def _check_llm_row_replay(
                 problems.append(f"{rid}: LLM error[{i}].original_span_text does not match replayed edit")
             if (err.get("removed_text") or None) != exp["removed_text"]:
                 problems.append(f"{rid}: LLM error[{i}].removed_text does not match replayed edit")
+    # MetaDocEval-inspired quality-control summary + verifier prompt version.
+    qc_summary = llm.get("quality_control")
+    if qc_summary is not None or verify_explicit:
+        if not isinstance(qc_summary, dict):
+            problems.append(f"{rid}: annotations.llm.quality_control missing/invalid")
+        else:
+            if qc_summary.get("qc_version") != PERTURB_QC_VERSION:
+                problems.append(
+                    f"{rid}: quality_control.qc_version {qc_summary.get('qc_version')!r} != {PERTURB_QC_VERSION!r}"
+                )
+            if qc_summary.get("verified") != llm_verify:
+                problems.append(f"{rid}: quality_control.verified != config verify ({llm_verify})")
+            if qc_summary.get("verify") != llm_verify:
+                problems.append(f"{rid}: quality_control.verify != config verify ({llm_verify})")
+            if qc_summary.get("ops") != raw_ops:
+                problems.append(f"{rid}: quality_control.ops != perturbation raw ops")
+            exp_thresholds = {o: float(LLM_OPS[o]["max_levenshtein_ratio"]) for o in raw_ops}
+            if qc_summary.get("thresholds") != exp_thresholds:
+                problems.append(f"{rid}: quality_control.thresholds != per-op LLM_OPS thresholds")
+            exp_shapes = {o: str(LLM_OPS[o].get("edit_shape") or "any") for o in raw_ops}
+            if "edit_shapes" in qc_summary and qc_summary.get("edit_shapes") != exp_shapes:
+                problems.append(f"{rid}: quality_control.edit_shapes != per-op LLM_OPS edit shapes")
+            exp_pv_verify = (pv_perturb_verify or PERTURB_VERIFY_PROMPT_VERSION) if llm_verify else None
+            if qc_summary.get("verify_prompt_version") != exp_pv_verify:
+                problems.append(f"{rid}: quality_control.verify_prompt_version mismatch")
+            if llm.get("verify_prompt_version") != exp_pv_verify:
+                problems.append(f"{rid}: annotations.llm.verify_prompt_version mismatch")
     return problems
 
 
@@ -658,6 +737,8 @@ def validate(dataset_dir: Path) -> list[str]:
     new_llm_schema = "llm_perturbation" in cfg
     lcfg = cfg.get("llm_perturbation")
     llm_enabled = False
+    llm_verify = False
+    llm_verify_explicit = False
     llm_ops_cfg: list[str] = list(LLM_OPS.keys())
     llm_counts_valid: dict[str, Any] | None = None
     if lcfg is not None:
@@ -665,12 +746,20 @@ def validate(dataset_dir: Path) -> list[str]:
             errors.append("manifest config.llm_perturbation must be an object")
             lcfg = {}
         else:
-            bad_lkeys = sorted(set(lcfg) - {"enabled", "counts", "ops", "seed"})
+            bad_lkeys = sorted(set(lcfg) - {"enabled", "counts", "ops", "seed", "verify"})
             if bad_lkeys:
                 errors.append(f"manifest config.llm_perturbation has unknown key(s): {bad_lkeys}")
             if not isinstance(lcfg.get("enabled"), bool):
                 errors.append("manifest config.llm_perturbation.enabled must be boolean")
             llm_enabled = bool(lcfg.get("enabled")) if isinstance(lcfg.get("enabled"), bool) else False
+            llm_verify_explicit = "verify" in lcfg
+            if llm_verify_explicit:
+                if not isinstance(lcfg.get("verify"), bool):
+                    errors.append("manifest config.llm_perturbation.verify must be boolean")
+                else:
+                    llm_verify = bool(lcfg.get("verify"))
+            else:
+                llm_verify = False
             lops_raw = lcfg.get("ops")
             if not isinstance(lops_raw, list) or not lops_raw:
                 errors.append("manifest config.llm_perturbation.ops must be a non-empty list")
@@ -717,6 +806,7 @@ def validate(dataset_dir: Path) -> list[str]:
         errors.append("manifest config.llm_perturbation must be an object")
     pv_cfg = manifest.get("prompt_versions") or {}
     pv_perturb = str(pv_cfg.get("perturb") or "")
+    pv_perturb_verify = str(pv_cfg.get("perturb_verify") or "")
     if new_llm_schema:
         if pv_perturb != PERTURB_PROMPT_VERSION:
             errors.append(
@@ -724,6 +814,15 @@ def validate(dataset_dir: Path) -> list[str]:
             )
     elif pv_perturb and pv_perturb != PERTURB_PROMPT_VERSION:
         errors.append(f"manifest prompt_versions.perturb {pv_perturb!r} != {PERTURB_PROMPT_VERSION!r}")
+    if llm_verify_explicit:
+        if pv_perturb_verify != PERTURB_VERIFY_PROMPT_VERSION:
+            errors.append(
+                f"manifest prompt_versions.perturb_verify {pv_perturb_verify!r} != {PERTURB_VERIFY_PROMPT_VERSION!r}"
+            )
+    elif pv_perturb_verify and pv_perturb_verify != PERTURB_VERIFY_PROMPT_VERSION:
+        errors.append(
+            f"manifest prompt_versions.perturb_verify {pv_perturb_verify!r} != {PERTURB_VERIFY_PROMPT_VERSION!r}"
+        )
     ecfg = cfg.get("evaluation")
     if ecfg is not None:
         if not isinstance(ecfg, dict):
@@ -1226,7 +1325,11 @@ def validate(dataset_dir: Path) -> list[str]:
             except (TypeError, ValueError):
                 errors.append(f"{rid}: cannot verify score penalty sum")
             errors.extend(_check_scores(rid, r, text, errs))
-            for prob in _check_llm_row_replay(rid, base_text, text, r, errs, raw_ops, pv_perturb):
+            for prob in _check_llm_row_replay(
+                rid, base_text, text, r, errs, raw_ops, pv_perturb,
+                llm_verify=llm_verify, verify_explicit=llm_verify_explicit,
+                pv_perturb_verify=pv_perturb_verify,
+            ):
                 errors.append(prob if prob.startswith(rid) else f"{rid}: {prob}")
         else:
             errors.append(f"{rid}: unknown candidate_kind {kind!r}")
@@ -1980,6 +2083,8 @@ def validate(dataset_dir: Path) -> list[str]:
             errors.append("manifest negatives.llm_perturbation.ops != config.llm_perturbation.ops")
         if lneg.get("seed") != lcfg_v.get("seed"):
             errors.append("manifest negatives.llm_perturbation.seed != config.llm_perturbation.seed")
+        if llm_verify_explicit and lneg.get("verify") != llm_verify:
+            errors.append("manifest negatives.llm_perturbation.verify != config.llm_perturbation.verify")
         if lneg.get("base_rows_total") != len(eligible_bases_llm):
             errors.append("manifest negatives.llm_perturbation.base_rows_total != non-English base rows")
         lper_n = lneg.get("per_n")
@@ -2116,6 +2221,30 @@ def validate(dataset_dir: Path) -> list[str]:
                     exp_orph = max(0, int(lcalls.get("accepted", 0)) - n * gen)
                     if st.get("orphaned_accepted_calls") != exp_orph:
                         errors.append(f"llm per_n[{n_key}].orphaned_accepted_calls != accepted calls - row edits")
+                if llm_verify_explicit:
+                    vcalls = st.get("verify_calls")
+                    if not isinstance(vcalls, dict):
+                        errors.append(f"llm per_n[{n_key}].verify_calls missing")
+                        vcalls = {}
+                    else:
+                        for ck in ("requests", "accepted", "skipped", "rejected"):
+                            if not isinstance(vcalls.get(ck), int) or isinstance(vcalls.get(ck), bool) or vcalls.get(ck, -1) < 0:
+                                errors.append(f"llm per_n[{n_key}].verify_calls.{ck} invalid")
+                        if sum(int(vcalls.get(ck, 0) or 0) for ck in ("accepted", "skipped", "rejected")) != vcalls.get("requests"):
+                            errors.append(f"llm per_n[{n_key}].verify_calls statuses sum != requests")
+                    vatt = st.get("verify_attempts_total")
+                    if not isinstance(vatt, int) or isinstance(vatt, bool) or vatt < 0:
+                        errors.append(f"llm per_n[{n_key}].verify_attempts_total invalid")
+                    elif isinstance(vcalls, dict) and vatt != vcalls.get("requests"):
+                        errors.append(f"llm per_n[{n_key}].verify_attempts_total != verify_calls.requests")
+                    if not llm_verify and isinstance(vcalls, dict) and vcalls.get("requests") != 0:
+                        errors.append(f"llm per_n[{n_key}].verify_calls must be zero when verify=false")
+                    if isinstance(vcalls, dict) and isinstance(vcalls.get("accepted"), int):
+                        exp_v_orph = max(0, int(vcalls.get("accepted", 0)) - n * gen) if llm_verify else 0
+                        if st.get("verify_orphaned_accepted_calls") != exp_v_orph:
+                            errors.append(
+                                f"llm per_n[{n_key}].verify_orphaned_accepted_calls != accepted verifier calls - row verifications"
+                            )
                 k_dist = Counter(str(int(r.get("n_injected_errors", 0))) for r in n_rows)
                 if st.get("k_distribution") != dict(sorted(k_dist.items())):
                     errors.append(f"llm per_n[{n_key}].k_distribution != actual rows")
@@ -2157,6 +2286,47 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append("manifest negatives.llm_perturbation orphan count mismatch with call_summary")
             if cs.get("orphaned_request_ids") != lneg.get("orphaned_request_ids"):
                 errors.append("manifest negatives.llm_perturbation orphan request_ids mismatch with call_summary")
+            if llm_verify_explicit:
+                gen_sum = cs.get("generation")
+                if not isinstance(gen_sum, dict):
+                    errors.append("manifest negatives.llm_perturbation.call_summary.generation missing")
+                else:
+                    for ck in ("requests", "accepted", "skipped", "rejected", "accepted_row_edits",
+                               "orphaned_accepted_calls", "orphaned_request_ids"):
+                        if gen_sum.get(ck) != cs.get(ck):
+                            errors.append(
+                                f"manifest negatives.llm_perturbation.call_summary.generation.{ck} != flat summary"
+                            )
+                ver_sum = cs.get("verification")
+                if not isinstance(ver_sum, dict):
+                    errors.append("manifest negatives.llm_perturbation.call_summary.verification missing")
+                else:
+                    for ck in ("requests", "accepted", "skipped", "rejected"):
+                        if not isinstance(ver_sum.get(ck), int) or isinstance(ver_sum.get(ck), bool) or ver_sum.get(ck, -1) < 0:
+                            errors.append(
+                                f"manifest negatives.llm_perturbation.call_summary.verification.{ck} invalid"
+                            )
+                    if sum(int(ver_sum.get(ck, 0) or 0) for ck in ("accepted", "skipped", "rejected")) != ver_sum.get("requests"):
+                        errors.append(
+                            "manifest negatives.llm_perturbation.call_summary.verification statuses sum != requests"
+                        )
+                    if ver_sum.get("orphaned_accepted_calls") != lneg.get("verify_orphaned_accepted_calls"):
+                        errors.append(
+                            "manifest negatives.llm_perturbation verification orphan count mismatch with call_summary"
+                        )
+                    if ver_sum.get("orphaned_request_ids") != lneg.get("verify_orphaned_request_ids"):
+                        errors.append(
+                            "manifest negatives.llm_perturbation verification orphan request_ids mismatch with call_summary"
+                        )
+                    row_ver_count = sum(
+                        1 for r in llm_rows_all
+                        for ed in (((r.get("annotations") or {}).get("llm") or {}).get("edits") or [])
+                        if isinstance(ed, dict) and isinstance(ed.get("verifier"), dict)
+                    )
+                    if ver_sum.get("accepted_row_verifications") != row_ver_count:
+                        errors.append(
+                            "manifest negatives.llm_perturbation.call_summary.verification.accepted_row_verifications != row verifications"
+                        )
     if new_llm_schema:
         lt = manifest.get("label_trust") or {}
         if "llm_generated_pending_audit" not in lt:
@@ -2192,11 +2362,15 @@ def validate(dataset_dir: Path) -> list[str]:
     rej_improve = [c for c in calls if c.get("kind") == "improve" and c.get("status") == "rejected"]
     improve_calls_u = [c for c in calls if c.get("kind") == "improve"]
     llm_calls_u = [c for c in calls if c.get("kind") == "llm_perturb"]
+    verify_calls_u = [c for c in calls if c.get("kind") == "llm_perturb_verify"]
     if len(acc_improve) != len(better_rows):
         errors.append(f"usage accepted improve calls {len(acc_improve)} != better rows {len(better_rows)}")
     for c in calls:
-        if c.get("kind") not in ("improve", "llm_perturb"):
-            errors.append(f"usage contains non-improve calls outside allowed kinds (improve/llm_perturb): kind={c.get('kind')!r}")
+        if c.get("kind") not in ("improve", "llm_perturb", "llm_perturb_verify"):
+            errors.append(
+                "usage contains non-improve calls outside allowed kinds "
+                f"(improve/llm_perturb/llm_perturb_verify): kind={c.get('kind')!r}"
+            )
     if len(acc_improve) + len(rej_improve) != len(improve_calls_u):
         errors.append("usage improve calls must be accepted or rejected only")
     seen_call_rids: set[str] = set()
@@ -2210,19 +2384,21 @@ def validate(dataset_dir: Path) -> list[str]:
     if accepted_rids != row_rids:
         errors.append("accepted improve call request_ids != better row provenance.request_ids")
     rej_fail_rids = {str(f.get("request_id")) for f in (usage.get("failures") or [])
-                     if f.get("status") == "rejected" and f.get("kind") != "llm_perturb"}
+                     if f.get("status") == "rejected" and f.get("kind") == "improve"}
     rej_call_rids = {str(c.get("request_id")) for c in rej_improve}
     if rej_call_rids != rej_fail_rids:
         errors.append("rejected improve calls != rejected failures request_ids")
     if not llm_enabled and llm_calls_u:
         errors.append("usage has llm_perturb calls but manifest config.llm_perturbation.enabled is false")
+    if verify_calls_u and not (llm_enabled and llm_verify):
+        errors.append("usage has llm_perturb_verify calls but config verify is false/absent or llm_perturbation disabled")
     pv = manifest.get("prompt_versions") or {}
     pv_improve = str(pv.get("improve") or "")
     if not pv_improve:
         errors.append("manifest prompt_versions.improve missing")
     if pv.get("judge") is not None:
         errors.append("manifest prompt_versions.judge should be null (MQM judge not run in Phase 1)")
-    # ---- llm_perturb calls / failures / edits / orphan accounting ----------------------------
+    # ---- llm_perturb / llm_perturb_verify calls, failures, edits, QC/verifier & orphan accounting ----
     for c in llm_calls_u:
         rid = str(c.get("request_id") or "")
         if c.get("status") not in ("accepted", "skipped", "rejected"):
@@ -2233,53 +2409,109 @@ def validate(dataset_dir: Path) -> list[str]:
             errors.append(f"usage call {rid!r}: llm_perturb prompt version mismatch (expected {pv_perturb!r})")
     usage_failures_all = usage.get("failures") or []
     llm_fail = [f for f in usage_failures_all if f.get("kind") == "llm_perturb"]
+    verify_fail = [f for f in usage_failures_all if f.get("kind") == "llm_perturb_verify"]
     call_by_rid: dict[str, dict[str, Any]] = {}
     for c in llm_calls_u:
         call_by_rid[str(c.get("request_id"))] = c
-    fail_by_rid: dict[str, dict[str, Any]] = {}
-    for f in llm_fail:
-        fr = str(f.get("request_id") or "")
-        if not fr:
-            errors.append("llm_perturb failure without request_id (no-call sentence skips must be manifest-only)")
+    for c in verify_calls_u:
+        rid = str(c.get("request_id") or "")
+        if c.get("status") not in ("accepted", "skipped", "rejected"):
+            errors.append(f"llm_perturb_verify call {rid!r}: invalid status {c.get('status')!r}")
+        if not rid.startswith("perturb:llm:") or not rid.endswith(":verify"):
+            errors.append(f"llm_perturb_verify call {rid!r}: request_id must be 'perturb:llm:...:verify'")
             continue
-        if not f.get("op"):
-            errors.append(f"llm_perturb failure {fr!r} missing op")
-        if f.get("status") not in ("skipped", "rejected"):
-            errors.append(f"llm_perturb failure {fr!r} invalid status {f.get('status')!r}")
-        if fr in fail_by_rid:
-            errors.append(f"llm_perturb failure duplicate request_id {fr!r}")
-        fail_by_rid[fr] = f
-        c = call_by_rid.get(fr)
-        if c is None:
-            errors.append(f"llm_perturb failure request_id {fr!r} not found in usage calls")
+        base_rid = rid[:-len(":verify")]
+        if pv_perturb and not base_rid.endswith(":" + pv_perturb):
+            errors.append(
+                f"usage call {rid!r}: llm_perturb_verify generation request id/prompt version mismatch"
+            )
+        base_call = call_by_rid.get(base_rid)
+        if base_call is None:
+            errors.append(f"llm_perturb_verify call {rid!r}: base generation call {base_rid!r} not found")
         else:
-            if c.get("status") != f.get("status"):
-                errors.append(f"llm_perturb failure {fr!r}: status != call status")
-            if f.get("op") and c.get("op") != f.get("op"):
-                errors.append(f"llm_perturb failure {fr!r}: op != call op")
-    for c in llm_calls_u:
-        cr = str(c.get("request_id"))
-        if c.get("status") in ("skipped", "rejected"):
-            f = fail_by_rid.get(cr)
-            if f is None:
-                errors.append(f"llm_perturb {c.get('status')} call {cr!r} missing from failures")
-            elif f.get("op") != c.get("op"):
-                errors.append(f"llm_perturb call {cr!r}: failure op != call op")
+            if base_call.get("op") != c.get("op"):
+                errors.append(f"llm_perturb_verify call {rid!r}: op != base generation call op")
+            if base_call.get("status") != "accepted":
+                errors.append(f"llm_perturb_verify call {rid!r}: base generation call is not accepted")
+
+    def _validate_failure_pairs(
+        kind_label: str, call_items: list[dict[str, Any]], fail_items: list[dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        c_by = {str(c.get("request_id")): c for c in call_items}
+        f_by: dict[str, dict[str, Any]] = {}
+        for f in fail_items:
+            fr = str(f.get("request_id") or "")
+            if not fr:
+                errors.append(f"{kind_label} failure without request_id (no-call sentence skips must be manifest-only)")
+                continue
+            if not f.get("op"):
+                errors.append(f"{kind_label} failure {fr!r} missing op")
+            if f.get("status") not in ("skipped", "rejected"):
+                errors.append(f"{kind_label} failure {fr!r} invalid status {f.get('status')!r}")
+            if fr in f_by:
+                errors.append(f"{kind_label} failure duplicate request_id {fr!r}")
+            f_by[fr] = f
+            c = c_by.get(fr)
+            if c is None:
+                errors.append(f"{kind_label} failure request_id {fr!r} not found in usage calls")
+            else:
+                if c.get("status") != f.get("status"):
+                    errors.append(f"{kind_label} failure {fr!r}: status != call status")
+                if f.get("op") and c.get("op") != f.get("op"):
+                    errors.append(f"{kind_label} failure {fr!r}: op != call op")
+        for c in call_items:
+            cr = str(c.get("request_id"))
+            if c.get("status") in ("skipped", "rejected"):
+                f = f_by.get(cr)
+                if f is None:
+                    errors.append(f"{kind_label} {c.get('status')} call {cr!r} missing from failures")
+                elif f.get("op") != c.get("op"):
+                    errors.append(f"{kind_label} call {cr!r}: failure op != call op")
+        return f_by
+
+    _validate_failure_pairs("llm_perturb", llm_calls_u, llm_fail)
+    _validate_failure_pairs("llm_perturb_verify", verify_calls_u, verify_fail)
     edit_rids_llm: list[str] = []
+    verify_edit_rids_llm: list[str] = []
     for r in llm_rows_all:
         llm_det = ((r.get("annotations") or {}).get("llm") or {})
         for ed in llm_det.get("edits") or []:
             if isinstance(ed, dict):
-                edit_rids_llm.append(str((ed.get("provenance") or {}).get("request_id") or ""))
+                gen_rid = str((ed.get("provenance") or {}).get("request_id") or "")
+                edit_rids_llm.append(gen_rid)
+                ver = ed.get("verifier")
+                if isinstance(ver, dict):
+                    ver_rid = str(ver.get("request_id") or "")
+                    verify_edit_rids_llm.append(ver_rid)
+                    if llm_verify and ver_rid != f"{gen_rid}:verify":
+                        errors.append(
+                            f"{r.get('record_id')}: LLM edit verifier.request_id {ver_rid!r} != <gen_rid>:verify"
+                        )
     if len(edit_rids_llm) != len(set(edit_rids_llm)):
         errors.append("llm_perturbed rows have duplicate edit provenance request_ids")
+    if len(verify_edit_rids_llm) != len(set(verify_edit_rids_llm)):
+        errors.append("llm_perturbed rows have duplicate edit verifier request_ids")
     accepted_llm_ids = [str(c.get("request_id")) for c in llm_calls_u if c.get("status") == "accepted"]
     accepted_llm_set = set(accepted_llm_ids)
     for erid in edit_rids_llm:
         if not erid or erid not in accepted_llm_set:
             errors.append(f"LLM edit request_id {erid!r} does not correspond to an accepted llm_perturb call")
+    accepted_verify_ids = [str(c.get("request_id")) for c in verify_calls_u if c.get("status") == "accepted"]
+    accepted_verify_set = set(accepted_verify_ids)
+    if llm_verify:
+        for vrid in verify_edit_rids_llm:
+            if not vrid or vrid not in accepted_verify_set:
+                errors.append(
+                    f"LLM edit verifier request_id {vrid!r} does not correspond to an accepted llm_perturb_verify call"
+                )
+        if len(verify_edit_rids_llm) != len(edit_rids_llm):
+            errors.append("LLM edits verifier count != edit count when verify=true")
+    elif verify_edit_rids_llm:
+        errors.append("LLM edits have verifier provenance while config verify is false/absent")
     edit_set_llm = set(edit_rids_llm)
     orphan_ids = [rid for rid in accepted_llm_ids if rid not in edit_set_llm]
+    verify_edit_set_llm = set(verify_edit_rids_llm)
+    verify_orphan_ids = [rid for rid in accepted_verify_ids if rid not in verify_edit_set_llm]
     if isinstance(lneg, dict):
         if lneg.get("orphaned_accepted_calls") != len(orphan_ids):
             errors.append(
@@ -2288,6 +2520,16 @@ def validate(dataset_dir: Path) -> list[str]:
             )
         if lneg.get("orphaned_request_ids") != orphan_ids:
             errors.append("manifest negatives.llm_perturbation.orphaned_request_ids != actual accepted orphan calls")
+        if llm_verify_explicit:
+            if lneg.get("verify_orphaned_accepted_calls") != len(verify_orphan_ids):
+                errors.append(
+                    "manifest negatives.llm_perturbation.verify_orphaned_accepted_calls "
+                    f"{lneg.get('verify_orphaned_accepted_calls')} != actual {len(verify_orphan_ids)}"
+                )
+            if lneg.get("verify_orphaned_request_ids") != verify_orphan_ids:
+                errors.append(
+                    "manifest negatives.llm_perturbation.verify_orphaned_request_ids != actual accepted orphan verify calls"
+                )
         cs = lneg.get("call_summary")
         if isinstance(cs, dict):
             exp_cs = {
@@ -2302,6 +2544,30 @@ def validate(dataset_dir: Path) -> list[str]:
             for ck, cv in exp_cs.items():
                 if cs.get(ck) != cv:
                     errors.append(f"manifest negatives.llm_perturbation.call_summary.{ck} != actual")
+            if llm_verify_explicit:
+                gen_sum = cs.get("generation")
+                if isinstance(gen_sum, dict):
+                    for ck, cv in exp_cs.items():
+                        if gen_sum.get(ck) != cv:
+                            errors.append(
+                                f"manifest negatives.llm_perturbation.call_summary.generation.{ck} != actual"
+                            )
+                ver_sum = cs.get("verification")
+                exp_vs = {
+                    "requests": len(verify_calls_u),
+                    "accepted": sum(1 for c in verify_calls_u if c.get("status") == "accepted"),
+                    "skipped": sum(1 for c in verify_calls_u if c.get("status") == "skipped"),
+                    "rejected": sum(1 for c in verify_calls_u if c.get("status") == "rejected"),
+                    "accepted_row_verifications": len(verify_edit_rids_llm),
+                    "orphaned_accepted_calls": len(verify_orphan_ids),
+                    "orphaned_request_ids": verify_orphan_ids,
+                }
+                if isinstance(ver_sum, dict):
+                    for vk, vv in exp_vs.items():
+                        if ver_sum.get(vk) != vv:
+                            errors.append(
+                                f"manifest negatives.llm_perturbation.call_summary.verification.{vk} != actual"
+                            )
         lper_n_u = lneg.get("per_n") if isinstance(lneg.get("per_n"), dict) else {}
         for n_key, st in lper_n_u.items():
             if not isinstance(st, dict):
@@ -2318,12 +2584,34 @@ def validate(dataset_dir: Path) -> list[str]:
             for ck, cv in exp_lc.items():
                 if lc.get(ck) != cv:
                     errors.append(f"llm per_n[{n_key}].llm_calls.{ck} != actual usage calls")
+            if llm_verify_explicit:
+                cv_n = [c for c in verify_calls_u if tag in str(c.get("request_id") or "")]
+                vc = st.get("verify_calls") or {}
+                exp_vc = {
+                    "requests": len(cv_n),
+                    "accepted": sum(1 for c in cv_n if c.get("status") == "accepted"),
+                    "skipped": sum(1 for c in cv_n if c.get("status") == "skipped"),
+                    "rejected": sum(1 for c in cv_n if c.get("status") == "rejected"),
+                }
+                for ck, cv in exp_vc.items():
+                    if vc.get(ck) != cv:
+                        errors.append(f"llm per_n[{n_key}].verify_calls.{ck} != actual usage calls")
+                if st.get("verify_attempts_total") != len(cv_n):
+                    errors.append(f"llm per_n[{n_key}].verify_attempts_total != actual verify calls")
             try:
                 n_int = int(n_key)
                 rows_n = [r for r in llm_rows_all if r.get("n_injected_errors") == n_int]
                 exp_orph_n = max(0, exp_lc["accepted"] - n_int * len(rows_n))
                 if st.get("orphaned_accepted_calls") != exp_orph_n:
                     errors.append(f"llm per_n[{n_key}].orphaned_accepted_calls != actual accepted calls - edits")
+                if llm_verify_explicit:
+                    cv_n2 = [c for c in verify_calls_u if tag in str(c.get("request_id") or "")]
+                    acc_v = sum(1 for c in cv_n2 if c.get("status") == "accepted")
+                    exp_v_orph_n = max(0, acc_v - n_int * len(rows_n)) if llm_verify else 0
+                    if st.get("verify_orphaned_accepted_calls") != exp_v_orph_n:
+                        errors.append(
+                            f"llm per_n[{n_key}].verify_orphaned_accepted_calls != actual accepted verify calls - edits"
+                        )
             except (TypeError, ValueError):
                 pass
     for c in calls:
@@ -2348,7 +2636,19 @@ def validate(dataset_dir: Path) -> list[str]:
             errors.append("manifest llm.llm_perturb_orphaned_accepted_calls != actual accepted orphan calls")
         if llm_logged.get("llm_perturb_requests") != len(llm_calls_u):
             errors.append("manifest llm.llm_perturb_requests != actual llm_perturb calls")
-        exp_stages = ["improve"] + (["llm_perturb"] if (llm_enabled and not cfg.get("no_llm")) else [])
+        if llm_verify_explicit:
+            if llm_logged.get("llm_perturb_verify_orphaned_accepted_calls") != len(verify_orphan_ids):
+                errors.append(
+                    "manifest llm.llm_perturb_verify_orphaned_accepted_calls != actual accepted orphan verify calls"
+                )
+            if llm_logged.get("llm_perturb_verify_requests") != len(verify_calls_u):
+                errors.append("manifest llm.llm_perturb_verify_requests != actual llm_perturb_verify calls")
+        active_llm = llm_enabled and not cfg.get("no_llm")
+        exp_stages = ["improve"]
+        if active_llm:
+            exp_stages.append("llm_perturb")
+        if active_llm and llm_verify:
+            exp_stages.append("llm_perturb_verify")
         if "stages" in llm_logged and llm_logged.get("stages") != exp_stages:
             errors.append(f"manifest llm.stages != {exp_stages!r}")
     if cfg.get("no_llm") and (calls or better_rows):
