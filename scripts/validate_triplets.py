@@ -377,7 +377,12 @@ def _check_llm_row_replay(
     rid: str, base_text: str, cand_text: str, row: dict[str, Any], errors: list[Any],
     raw_ops: list[str], pv_perturb: str,
 ) -> list[str]:
-    """Independently replay annotations.llm.edits from base_text and verify edits/errors/candidate."""
+    """Independently replay annotations.llm.edits from base_text and verify edits/errors/candidate.
+
+    Mirrors the generator contract: each step's original sentence must be unique and must not overlap
+    previous error spans or previously edited sentence intervals (tracked in current-text coordinates and
+    shifted by the splice delta on each edit); any re-edit inside an already-edited sentence is rejected.
+    """
     problems: list[str] = []
     ann = row.get("annotations") or {}
     llm = ann.get("llm")
@@ -396,6 +401,7 @@ def _check_llm_row_replay(
         problems.append(f"{rid}: annotations.llm.edits length {len(edits)} != errors length {len(errors)}")
     current = base_text
     expected_errs: list[dict[str, Any]] = []
+    edited_intervals: list[tuple[int, int]] = []
     for i, edit in enumerate(edits):
         raw_op = raw_ops[i] if i < len(raw_ops) else None
         if not isinstance(edit, dict):
@@ -419,6 +425,15 @@ def _check_llm_row_replay(
             break
         if current[s:e] != orig_sent:
             problems.append(f"{rid}: LLM edit[{i}] original_sentence does not match current text at {s}:{e}")
+            break
+        overlap_iv = next(
+            ((is_, ie_) for is_, ie_ in edited_intervals if _spans_conflict(s, e, is_, ie_)), None
+        )
+        if overlap_iv is not None:
+            problems.append(
+                f"{rid}: LLM edit[{i}] original sentence {s}:{e} overlaps previously edited sentence "
+                f"interval {overlap_iv[0]}:{overlap_iv[1]}"
+            )
             break
         if current.count(orig_sent) != 1:
             problems.append(f"{rid}: LLM edit[{i}] original_sentence is not unique in current text")
@@ -444,6 +459,22 @@ def _check_llm_row_replay(
         orig_mid, edit_mid = orig_sent[o_s:o_e], edited_sent[e_s:e_e]
         ns, ne = s + e_s, s + e_e
         delta = len(edited_sent) - len(orig_sent)
+        mapped_iv: list[tuple[int, int]] = []
+        map_ok = True
+        for is_, ie_ in edited_intervals:
+            if ie_ <= s:
+                mapped_iv.append((is_, ie_))
+            elif is_ >= e:
+                mapped_iv.append((is_ + delta, ie_ + delta))
+            else:
+                problems.append(
+                    f"{rid}: LLM edit[{i}] original sentence {s}:{e} overlaps previously edited sentence "
+                    f"interval {is_}:{ie_}"
+                )
+                map_ok = False
+                break
+        if not map_ok:
+            break
         mapped: list[dict[str, Any]] = []
         map_ok = True
         for pe in expected_errs:
@@ -474,6 +505,7 @@ def _check_llm_row_replay(
                 "raw_op": raw_op,
             },
         ]
+        edited_intervals = [*mapped_iv, (s, s + len(edited_sent))]
         current = current[:s] + edited_sent + current[e:]
     if current != cand_text:
         problems.append(f"{rid}: replaying annotations.llm.edits does not reproduce candidate_text")

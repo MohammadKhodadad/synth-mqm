@@ -38,7 +38,7 @@ from synth_mqm.pipeline import IMPROVE_PROMPT_VERSION, PERTURB_PROMPT_VERSION  #
 from synth_mqm.scoring import error_weight, score_errors  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
-LLM_TEST_OPS = ["negation", "unit_substitution", "modality_change"]
+LLM_TEST_OPS = ["negation", "unit_substitution", "terminology_substitution", "modality_change"]
 
 
 def _llm_cfg(ops=None, counts=None, *, enabled=True, seed=13):
@@ -199,7 +199,7 @@ def test_llm_perturbation_config_and_catalogue(tmp_path):
         ({"counts": {"0": 1}}, "key '0' invalid"),
         ({"counts": {"01": 1}}, "key '01' invalid"),
         ({"counts": {"x": 1}}, "invalid"),
-        ({"counts": {"4": 1}}, "error count 4 exceeds len"),
+        ({"counts": {"5": 1}}, "error count 5 exceeds len"),
         ({"counts": {"1": -1}}, "non-negative integer"),
         ({"counts": {"1": True}}, "non-negative integer"),
         ({"counts": {"1": "ALL"}}, "non-negative integer"),
@@ -277,16 +277,17 @@ def test_llm_perturbation_single_multi_all_numeric_shortfall():
     assert {r["base_record_id"] for r in rows} <= {
         "en:test-article:fr:human", "en:test-article:de:human", "en:test-article:fr:better"}
     per = info["per_n"]
-    assert per["1"]["generated"] == 9 and per["1"]["mode"] == "all"
-    assert per["1"]["total_possible_combinations"] == 9 and per["1"]["combinations_attempted"] == 9
+    n_base = 3  # non-English bases: fr human, de human, fr better
+    assert per["1"]["generated"] == n_base * len(LLM_TEST_OPS) == 12 and per["1"]["mode"] == "all"
+    assert per["1"]["total_possible_combinations"] == 12 and per["1"]["combinations_attempted"] == 12
     assert per["1"]["shortfall"] == 0 and per["1"]["exhausted"] is True
-    assert per["2"]["generated"] == 9
-    assert per["2"]["total_possible_combinations"] == 9 and per["2"]["combinations_attempted"] == 9
+    assert per["2"]["generated"] == n_base * math.comb(len(LLM_TEST_OPS), 2) == 18
+    assert per["2"]["total_possible_combinations"] == 18 and per["2"]["combinations_attempted"] == 18
     assert per["3"]["mode"] == "numeric" and per["3"]["requested"] == 99
-    assert per["3"]["total_possible_combinations"] == 3
-    assert per["3"]["generated"] <= 3 and per["3"]["shortfall"] == 99 - per["3"]["generated"]
+    assert per["3"]["total_possible_combinations"] == n_base * math.comb(len(LLM_TEST_OPS), 3) == 12
+    assert per["3"]["generated"] <= 12 and per["3"]["shortfall"] == 99 - per["3"]["generated"]
     assert per["3"]["exhausted"] is True
-    assert per["3"]["combinations_attempted"] >= per["3"]["generated"]
+    assert per["3"]["generated"] == 12 and per["3"]["combinations_attempted"] == 12
     for n_key, st in per.items():
         assert sum(st["skip_counts"].values()) == st["combinations_attempted"] - st["generated"]
         assert st["orphaned_accepted_calls"] == 0
@@ -296,6 +297,8 @@ def test_llm_perturbation_single_multi_all_numeric_shortfall():
         assert sum(st["per_base_counts"].values()) == st["generated"]
     assert info["call_summary"]["accepted"] == sum(len(r["annotations"]["llm"]["edits"]) for r in rows)
     assert info["orphaned_accepted_calls"] == 0 and info["orphaned_request_ids"] == []
+    seen_raw_ops = {o[4:] for r in rows for o in r["perturbation_ops"]}
+    assert {"unit_substitution", "terminology_substitution", "modality_change"} <= seen_raw_ops
     seen_texts: dict[str, set[str]] = {}
     seen_subsets = set()
     for r in rows:
@@ -337,35 +340,35 @@ def test_llm_perturbation_single_multi_all_numeric_shortfall():
 
 def test_llm_perturbation_skip_reject_retry_shortfall_no_sentence_and_orphans():
     anchors, base_rows, langs = _llm_unit_fixture()
+    # Deterministically target one scheduled base: fr human only.
+    bases_fr = [next(b for b in base_rows if b["record_id"] == "en:test-article:fr:human")]
 
     def _skip_then_reject(info, rid):
-        if info["op"] == "negation" and info["base"].endswith(":fr:human"):
-            if info["step"] == "0" and info["attempt"] == "0":
-                return {"edited_sentence": None, "note": None, "skip": True, "reason": "no locus here"}
-            if info["step"] == "0" and info["attempt"] == "1":
-                return {"edited_sentence": info["sentence"], "note": "noop", "skip": False, "reason": None}
+        if info["base"] != "en:test-article:fr:human":
+            raise AssertionError(f"unexpected base {info['base']!r}")
+        if info["attempt"] == "0":
+            return {"edited_sentence": None, "note": None, "skip": True, "reason": "no locus here"}
+        if info["attempt"] == "1":
+            return {"edited_sentence": info["sentence"], "note": "noop", "skip": False, "reason": None}
         return None
 
     calls, failures = [], []
     cfg = {"llm_perturbation": _llm_cfg(["negation"], {"1": 1})}
     rows, info = triplets.build_llm_perturb_rows(
-        _FakeLLMBackend(_skip_then_reject), anchors, base_rows, langs, cfg, 13,
+        _FakeLLMBackend(_skip_then_reject), anchors, bases_fr, langs, cfg, 13,
         calls=calls, failures=failures, concurrency=1,
     )
-    # first scheduled job may be a base other than fr:human; require at least the fr:human retry pattern globally
-    fr_rows = [r for r in rows if r["base_record_id"] == "en:test-article:fr:human"]
-    if fr_rows:
-        assert fr_rows[0]["annotations"]["llm"]["edits"][0]["provenance"]["request_id"].endswith(
-            f":negation:attempt2:{PERTURB_PROMPT_VERSION}")
+    assert len(rows) == 1
+    assert rows[0]["base_record_id"] == "en:test-article:fr:human"
+    edits = rows[0]["annotations"]["llm"]["edits"]
+    assert edits[0]["provenance"]["request_id"].endswith(
+        f":negation:attempt2:{PERTURB_PROMPT_VERSION}")
     st = info["per_n"]["1"]
-    assert st["llm_calls"]["skipped"] >= (1 if fr_rows else 0)
-    if fr_rows:
-        assert st["llm_calls"]["rejected"] >= 1
-        assert st["sentence_attempt_outcomes"].get("skipped", 0) >= 1
-        assert st["sentence_attempt_outcomes"].get("rejected") == 1
-        assert any(f["status"] == "skipped" and f["request_id"] for f in failures)
-        assert any(f["status"] == "rejected" and f["request_id"] for f in failures)
-        assert all(f["request_id"] and f["op"] == "negation" and f["base_record_id"] for f in failures)
+    assert st["llm_calls"] == {"requests": 3, "accepted": 1, "skipped": 1, "rejected": 1}
+    assert st["sentence_attempt_outcomes"].get("skipped") == 1
+    assert st["sentence_attempt_outcomes"].get("rejected") == 1
+    assert len(failures) == 2 and {f["status"] for f in failures} == {"skipped", "rejected"}
+    assert all(f["request_id"] and f["op"] == "negation" and f["base_record_id"] for f in failures)
     assert info["orphaned_accepted_calls"] == 0
 
     calls2, failures2 = [], []
@@ -418,35 +421,6 @@ def test_llm_perturbation_skip_reject_retry_shortfall_no_sentence_and_orphans():
     assert len(rows4) == 1 and st4["total_possible_combinations"] == 1
     assert st4["generated"] == 1 and st4["shortfall"] == 98 and st4["exhausted"] is True
     assert st4["combinations_attempted"] == 1 and st4["unattempted_combinations"] == 0
-
-
-def test_llm_perturbation_retry_deterministic_target_base():
-    anchors, base_rows, langs = _llm_unit_fixture()
-    bases = [next(b for b in base_rows if b["record_id"] == "en:test-article:fr:human")]
-
-    def _skip_then_reject(info, rid):
-        if info["attempt"] == "0":
-            return {"edited_sentence": None, "note": None, "skip": True, "reason": "no locus here"}
-        if info["attempt"] == "1":
-            return {"edited_sentence": info["sentence"], "note": "noop", "skip": False, "reason": None}
-        return None
-
-    calls, failures = [], []
-    rows, info = triplets.build_llm_perturb_rows(
-        _FakeLLMBackend(_skip_then_reject), anchors, bases, langs,
-        {"llm_perturbation": _llm_cfg(["negation"], {"1": 1})}, 13,
-        calls=calls, failures=failures, concurrency=1,
-    )
-    assert len(rows) == 1
-    edits = rows[0]["annotations"]["llm"]["edits"]
-    assert edits[0]["provenance"]["request_id"].endswith(f":negation:attempt2:{PERTURB_PROMPT_VERSION}")
-    st = info["per_n"]["1"]
-    assert st["llm_calls"] == {"requests": 3, "accepted": 1, "skipped": 1, "rejected": 1}
-    assert st["sentence_attempt_outcomes"].get("skipped") == 1
-    assert st["sentence_attempt_outcomes"].get("rejected") == 1
-    assert len(failures) == 2 and {f["status"] for f in failures} == {"skipped", "rejected"}
-    assert all(f["request_id"] and f["op"] == "negation" and f["base_record_id"] for f in failures)
-    assert info["orphaned_accepted_calls"] == 0
 
 
 def test_llm_perturbation_zero_disabled_and_no_llm():
@@ -580,6 +554,8 @@ def test_triplets_build_e2e_llm_perturbation_replay_and_validator(tmp_path, monk
     assert lneg["total_generated"] == len(llm_rows)
     assert lneg["per_n"]["1"]["generated"] == eligible_n * len(LLM_TEST_OPS)
     assert lneg["per_n"]["2"]["generated"] == eligible_n * math.comb(len(LLM_TEST_OPS), 2)
+    generated_raw_ops = {o[4:] for r in llm_rows for o in r["perturbation_ops"]}
+    assert {"unit_substitution", "terminology_substitution", "modality_change"} <= generated_raw_ops
     assert lneg["orphaned_accepted_calls"] == 0
     assert lneg["call_summary"]["accepted"] == sum(len(r["annotations"]["llm"]["edits"]) for r in llm_rows)
     calls = usage["calls"]
@@ -783,3 +759,55 @@ def test_validator_llm_perturbation_tamper_cases(tmp_path, monkeypatch):
     (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
     verrs = validator.validate(d)
     assert any("is false" in e for e in verrs), verrs[:5]
+
+
+def test_validator_llm_replay_rejects_reediting_previously_edited_sentence(tmp_path, monkeypatch):
+    fixture = _write_llm_replay_fixture(tmp_path, anchors_n=1)
+    out = _build_toy(tmp_path, monkeypatch, anchors_n=1, fixture=fixture, patch=_llm_e2e_patch())
+    validator = _load_validator()
+    # Baseline: all rows valid, including multi-edit LLM rows on distinct sentences.
+    assert validator.validate(out) == []
+    rows = _jsonl(out / "candidates.jsonl")
+    multi = next(
+        r for r in rows
+        if r["candidate_kind"] == "llm_perturbed" and r["complexity"] == "multi"
+        and len(r["annotations"]["llm"]["edits"]) == 2
+    )
+    e0, e1 = multi["annotations"]["llm"]["edits"]
+    base = multi["base_text"]
+    current1 = base[:e0["orig_start"]] + e0["edited_sentence"] + base[e0["orig_end"]:]
+    interval0 = (e0["orig_start"], e0["orig_start"] + len(e0["edited_sentence"]))
+    assert current1[e1["orig_start"]:e1["orig_end"]] == e1["original_sentence"]
+    assert e1["original_sentence"] != e0["original_sentence"]
+    assert not (e1["orig_start"] < interval0[1] and interval0[0] < e1["orig_end"])
+
+    # Tamper: second edit targets the whole previously edited sentence interval (re-edit inside it).
+    d = tmp_path / "llm_reedit_overlap"
+    shutil.copytree(out, d)
+    rows = _jsonl(d / "candidates.jsonl")
+    multi = next(
+        r for r in rows
+        if r["candidate_kind"] == "llm_perturbed" and r["complexity"] == "multi"
+        and len(r["annotations"]["llm"]["edits"]) == 2
+    )
+    e0, e1 = multi["annotations"]["llm"]["edits"]
+    base = multi["base_text"]
+    current1 = base[:e0["orig_start"]] + e0["edited_sentence"] + base[e0["orig_end"]:]
+    s0 = e0["orig_start"]
+    edited0 = e0["edited_sentence"]
+    interval0 = (s0, s0 + len(edited0))
+    assert current1[s0:interval0[1]] == edited0
+    reedited = _toy_llm_edit(edited0, "reedit-overlap")
+    e1_t = dict(e1)
+    e1_t.update({
+        "original_sentence": edited0,
+        "edited_sentence": reedited,
+        "orig_start": interval0[0],
+        "orig_end": interval0[1],
+        "similarity": round(difflib.SequenceMatcher(None, edited0, reedited, autojunk=False).ratio(), 4),
+        "provenance": dict(e1["provenance"]),
+    })
+    multi["annotations"]["llm"]["edits"][1] = e1_t
+    _write_jsonl(d / "candidates.jsonl", rows)
+    verrs = validator.validate(d)
+    assert any("overlaps previously edited sentence interval" in e for e in verrs), verrs[:10]
