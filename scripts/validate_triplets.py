@@ -77,6 +77,12 @@ from synth_mqm.llm_perturb import (  # noqa: E402
 from synth_mqm.llm_perturb import levenshtein_ratio as llm_levenshtein_ratio  # noqa: E402
 from synth_mqm.perturb import PERTURBATIONS, word_count  # noqa: E402
 from synth_mqm.pipeline import PERTURB_PROMPT_VERSION  # noqa: E402
+from synth_mqm.rtt_perturb import (  # noqa: E402
+    RTT_ALLOWED_HOPS,
+    RTT_TYPES,
+    plan_rtt_slots,
+    validate_rtt_config,
+)
 from synth_mqm.scoring import error_weight, score_errors  # noqa: E402
 
 # Load .env (if present) so the secret-leak scan below can see OPENAI_API_KEY.
@@ -95,7 +101,7 @@ ADDITION_OPS = {"sentence_duplicate", "unrelated_insert"}
 TRUNCATE_OPS = {"sentence_truncate"}
 ALLOWED_EVAL_STRATA = (
     "source_role", "positive_tier", "negative_complexity", "source_lang", "target_lang", "negative_op",
-    "anchor_id", "direction",
+    "anchor_id", "direction", "rtt_type", "rtt_hops",
 )
 CANDIDATE_GROUPS = (
     "positive",
@@ -121,6 +127,7 @@ RTT_BASE_TIERS = ("better", "human", "both")
 RTT_CONFIG_KEYS = {
     "enabled", "count", "base_tier", "provider", "pivots", "min_levenshtein_ratio",
     "max_levenshtein_ratio", "min_word_length_ratio", "max_word_length_ratio", "seed",
+    "types", "max_attempts_per_row",
 }
 DOCUMENT_GROUPS_FILE = "subsets/document_groups.jsonl"
 
@@ -923,15 +930,51 @@ def validate(dataset_dir: Path) -> list[str]:
     rtt_enabled = False
     rtt_count = 0
     rtt_base_tier = "better"
-    rtt_pivots = ["en", "fr"]
+    rtt_pivots: list[str] = ["en", "fr"]
     rtt_min_lev = 0.01
     rtt_max_lev = 0.35
     rtt_min_wl = 0.6
     rtt_max_wl = 1.7
+    rtt_typed_cfg = False
+    rtt_types_cfg: dict[str, dict[str, Any]] = {}
+    rtt_max_attempts = 12
     if rtt_cfg_present:
         if not isinstance(rcfg, dict):
             errors.append("manifest config.rtt_perturbation must be an object")
             rcfg = {}
+        elif "types" in rcfg:
+            rtt_typed_cfg = True
+            try:
+                norm_rtt = validate_rtt_config(rcfg, config_seed=int(manifest.get("seed", 13) or 13))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"manifest config.rtt_perturbation invalid: {exc}")
+                norm_rtt = rcfg if isinstance(rcfg, dict) else {}
+            else:
+                if norm_rtt != rcfg:
+                    errors.append(
+                        "manifest config.rtt_perturbation is not canonical normalized typed config"
+                    )
+            rtt_enabled = norm_rtt.get("enabled") is True
+            rtt_base_tier = str(norm_rtt.get("base_tier", "better"))
+            rtt_types_cfg = (
+                dict(norm_rtt.get("types") or {}) if isinstance(norm_rtt.get("types"), dict) else {}
+            )
+            rtt_count = sum(
+                int(e.get("count", 0)) for e in rtt_types_cfg.values()
+                if isinstance(e, dict) and e.get("enabled", True)
+            )
+            rtt_pivots = []
+            for e in rtt_types_cfg.values():
+                if not isinstance(e, dict):
+                    continue
+                for p in e.get("pivots") or []:
+                    if isinstance(p, str) and p not in rtt_pivots:
+                        rtt_pivots.append(p)
+            rtt_max_attempts = int(norm_rtt.get("max_attempts_per_row", 12))
+            rtt_min_lev = float(norm_rtt.get("min_levenshtein_ratio", 0.01))
+            rtt_max_lev = float(norm_rtt.get("max_levenshtein_ratio", 0.35))
+            rtt_min_wl = float(norm_rtt.get("min_word_length_ratio", 0.6))
+            rtt_max_wl = float(norm_rtt.get("max_word_length_ratio", 1.7))
         else:
             bad_rkeys = sorted(set(rcfg) - RTT_CONFIG_KEYS)
             if bad_rkeys:
@@ -993,6 +1036,12 @@ def validate(dataset_dir: Path) -> list[str]:
             rs = rcfg.get("seed")
             if rs is not None and (not isinstance(rs, int) or isinstance(rs, bool)):
                 errors.append("manifest config.rtt_perturbation.seed must be an integer or null")
+            if "max_attempts_per_row" in rcfg:
+                rma = rcfg.get("max_attempts_per_row")
+                if not isinstance(rma, int) or isinstance(rma, bool) or rma < 1:
+                    errors.append("manifest config.rtt_perturbation.max_attempts_per_row must be an integer >= 1")
+                else:
+                    rtt_max_attempts = int(rma)
     pv_cfg = manifest.get("prompt_versions") or {}
     pv_perturb = str(pv_cfg.get("perturb") or "")
     pv_perturb_verify = str(pv_cfg.get("perturb_verify") or "")
@@ -1681,6 +1730,18 @@ def validate(dataset_dir: Path) -> list[str]:
             back = rtt_blk.get("back_translated_sentence")
             pivot = rtt_blk.get("pivot")
             seg_s, seg_e = rtt_blk.get("segment_start"), rtt_blk.get("segment_end")
+            rtt_type_v = rtt_blk.get("rtt_type")
+            rtt_hops_v = rtt_blk.get("hops")
+            pivot_chain_v = rtt_blk.get("pivot_chain")
+            hop_dirs_v = rtt_blk.get("hop_directions")
+            hop_outputs_v = rtt_blk.get("hop_outputs")
+            row_typed = any(
+                k in rtt_blk for k in ("rtt_type", "hops", "pivot_chain", "hop_directions", "hop_outputs")
+            )
+            if rtt_typed_cfg and not row_typed:
+                errors.append(
+                    f"{rid}: typed RTT config requires row metadata rtt_type/hops/pivot_chain/hop_directions/hop_outputs"
+                )
             if not isinstance(src_sent, str) or not src_sent or "\n" in src_sent or "\r" in src_sent:
                 errors.append(f"{rid}: RTT source_sentence missing/invalid")
                 src_sent = ""
@@ -1689,13 +1750,102 @@ def validate(dataset_dir: Path) -> list[str]:
             if not isinstance(back, str) or not back or "\n" in back or "\r" in back:
                 errors.append(f"{rid}: RTT back_translated_sentence missing/invalid")
                 back = ""
-            if not isinstance(pivot, str) or pivot not in rtt_pivots or pivot == lg:
-                errors.append(f"{rid}: RTT pivot {pivot!r} invalid or not in configured rtt_perturbation.pivots")
+            exp_dirs: list[str] | None = None
+            if row_typed:
+                if not isinstance(rtt_type_v, str) or rtt_type_v not in RTT_TYPES:
+                    errors.append(f"{rid}: RTT rtt_type {rtt_type_v!r} invalid (allowed: {list(RTT_TYPES)})")
+                    typed_entries = []
+                else:
+                    typed_entries = [
+                        e for e in rtt_types_cfg.values()
+                        if isinstance(e, dict) and e.get("type") == rtt_type_v and e.get("enabled", True)
+                    ]
+                    if not typed_entries:
+                        errors.append(f"{rid}: RTT rtt_type {rtt_type_v!r} has no configured typed entry")
+                allowed_typed_pivots: list[str] = []
+                for e in typed_entries:
+                    for p in e.get("pivots") or []:
+                        if p not in allowed_typed_pivots:
+                            allowed_typed_pivots.append(p)
+                allowed_hops = RTT_ALLOWED_HOPS.get(str(rtt_type_v), ())
+                hops_ok = isinstance(rtt_hops_v, int) and not isinstance(rtt_hops_v, bool) and rtt_hops_v in allowed_hops
+                if not hops_ok:
+                    errors.append(
+                        f"{rid}: RTT hops {rtt_hops_v!r} invalid for rtt_type {rtt_type_v!r}; allowed: {list(allowed_hops)}"
+                    )
+                if not isinstance(pivot_chain_v, list):
+                    errors.append(f"{rid}: RTT pivot_chain must be a list")
+                    pivot_chain_v = []
+                if hops_ok and len(pivot_chain_v) != int(rtt_hops_v):
+                    errors.append(
+                        f"{rid}: RTT pivot_chain length {len(pivot_chain_v)} != hops {rtt_hops_v}"
+                    )
+                chain_ok = True
+                for p in pivot_chain_v:
+                    if not isinstance(p, str) or not p:
+                        errors.append(f"{rid}: RTT pivot_chain entry {p!r} invalid")
+                        chain_ok = False
+                    elif p == lg:
+                        errors.append(f"{rid}: RTT pivot_chain contains target language {lg!r}")
+                        chain_ok = False
+                    elif p not in allowed_typed_pivots:
+                        errors.append(
+                            f"{rid}: RTT pivot_chain pivot {p!r} not in configured pivots for {rtt_type_v!r}: "
+                            f"{allowed_typed_pivots}"
+                        )
+                        chain_ok = False
+                if len(set(p for p in pivot_chain_v if isinstance(p, str))) != len(pivot_chain_v):
+                    errors.append(f"{rid}: RTT pivot_chain pivots must be distinct")
+                    chain_ok = False
+                if chain_ok and pivot_chain_v:
+                    if pivot != pivot_chain_v[0]:
+                        errors.append(
+                            f"{rid}: RTT pivot {pivot!r} != pivot_chain[0] {pivot_chain_v[0]!r}"
+                        )
+                    exp_dirs = (
+                        [f"{lg}->{pivot_chain_v[0]}"]
+                        + [f"{pivot_chain_v[k]}->{pivot_chain_v[k + 1]}" for k in range(len(pivot_chain_v) - 1)]
+                        + [f"{pivot_chain_v[-1]}->{lg}"]
+                    )
+                    if hop_dirs_v != exp_dirs:
+                        errors.append(
+                            f"{rid}: RTT hop_directions {hop_dirs_v!r} != expected {exp_dirs!r}"
+                        )
+                    if not isinstance(hop_outputs_v, list) or len(hop_outputs_v) != len(exp_dirs):
+                        errors.append(
+                            f"{rid}: RTT hop_outputs must be a list of length {len(exp_dirs)}"
+                        )
+                    else:
+                        if any(
+                            not isinstance(x, str) or not x or "\n" in x or "\r" in x
+                            for x in hop_outputs_v
+                        ):
+                            errors.append(f"{rid}: RTT hop_outputs entries must be non-empty single-line strings")
+                        else:
+                            if hop_outputs_v[0] != pivot_text:
+                                errors.append(f"{rid}: RTT pivot_text != hop_outputs[0]")
+                            if hop_outputs_v[-1] != back:
+                                errors.append(f"{rid}: RTT back_translated_sentence != hop_outputs[-1]")
+                # Extended metadata is rejected on legacy (non-typed) configs.
+                if not rtt_typed_cfg:
+                    errors.append(f"{rid}: RTT row carries typed metadata but config has no rtt_perturbation.types")
+            else:
+                if not isinstance(pivot, str) or pivot not in rtt_pivots or pivot == lg:
+                    errors.append(f"{rid}: RTT pivot {pivot!r} invalid or not in configured rtt_perturbation.pivots")
             if rtt_blk.get("provider") != "argos":
                 errors.append(f"{rid}: RTT provider must be 'argos'")
             rtt_models = rtt_blk.get("models")
             if not isinstance(rtt_models, dict):
                 errors.append(f"{rid}: RTT models must be an object")
+            elif row_typed:
+                if exp_dirs is not None:
+                    if set(rtt_models) != set(exp_dirs):
+                        errors.append(
+                            f"{rid}: RTT models keys {sorted(rtt_models)} != hop_directions {sorted(exp_dirs)}"
+                        )
+                    for dir_key in exp_dirs:
+                        if not isinstance(rtt_models.get(dir_key), str) or not rtt_models.get(dir_key):
+                            errors.append(f"{rid}: RTT models missing version for {dir_key!r}")
             elif isinstance(pivot, str) and pivot:
                 for dir_key in (f"{lg}->{pivot}", f"{pivot}->{lg}"):
                     if not isinstance(rtt_models.get(dir_key), str) or not rtt_models.get(dir_key):
@@ -1768,6 +1918,16 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append(f"{rid}: RTT provenance.base_record_id mismatch")
                 if prov_rtt.get("models") != rtt_models:
                     errors.append(f"{rid}: RTT provenance.models != annotations.rtt.models")
+                if row_typed:
+                    for field, exp_val in (
+                        ("rtt_type", rtt_type_v), ("hops", rtt_hops_v),
+                        ("pivot_chain", pivot_chain_v), ("pivots", pivot_chain_v),
+                        ("hop_directions", hop_dirs_v), ("hop_outputs", hop_outputs_v),
+                    ):
+                        if prov_rtt.get(field) != exp_val:
+                            errors.append(
+                                f"{rid}: RTT provenance.{field} != annotations.rtt.{field}"
+                            )
         else:
             errors.append(f"{rid}: unknown candidate_kind {kind!r}")
 
@@ -2183,11 +2343,32 @@ def validate(dataset_dir: Path) -> list[str]:
                 if rtt_neg.get("scores") is not None or nann.get("scores") is not None:
                     errors.append(f"{tid}: rtt_negative.scores must be null (no typed MQM gold scores)")
                 exp_pivot = str((nann.get("rtt") or {}).get("pivot") or "")
+                rtt_row_blk = nann.get("rtt") or {}
+                row_is_typed_rtt = "rtt_type" in rtt_row_blk
                 if rtt_neg.get("pivot") != exp_pivot:
                     errors.append(f"{tid}: rtt_negative.pivot {rtt_neg.get('pivot')!r} != negative row RTT pivot {exp_pivot!r}")
-                if set(rtt_neg) != {"label_status", "errors", "scores", "pivot"}:
+                exp_rtt_keys = {"label_status", "errors", "scores", "pivot"}
+                if row_is_typed_rtt:
+                    exp_rtt_keys |= {"rtt_type", "hops", "pivot_chain"}
+                    for field in ("rtt_type", "hops", "pivot_chain"):
+                        exp_val = rtt_row_blk.get(field)
+                        if rtt_neg.get(field) != exp_val:
+                            errors.append(
+                                f"{tid}: rtt_negative.{field} {rtt_neg.get(field)!r} != negative row annotations.rtt.{field} {exp_val!r}"
+                            )
+                        t_field = field
+                        if t.get(t_field) != exp_val:
+                            errors.append(
+                                f"{tid}: triplet row-level {t_field} {t.get(t_field)!r} != negative row annotations.rtt.{field} {exp_val!r}"
+                            )
+                else:
+                    if any(f in t for f in ("rtt_type", "hops", "pivot_chain")):
+                        errors.append(
+                            f"{tid}: legacy RTT triplet must not carry rtt_type/hops/pivot_chain row fields"
+                        )
+                if set(rtt_neg) != exp_rtt_keys:
                     errors.append(
-                        f"{tid}: rtt_negative keys {sorted(rtt_neg)} != ['errors', 'label_status', 'pivot', 'scores']"
+                        f"{tid}: rtt_negative keys {sorted(rtt_neg)} != {sorted(exp_rtt_keys)}"
                     )
             else:
                 if "llm_negative" in t:
@@ -2456,6 +2637,14 @@ def validate(dataset_dir: Path) -> list[str]:
         )),
         "llm_negative_triplets": sum(1 for t in triplets if isinstance(t.get("llm_negative"), dict)),
         "rtt_negative_triplets": sum(1 for t in triplets if isinstance(t.get("rtt_negative"), dict)),
+        "by_rtt_type": dict(sorted(Counter(
+            str(t.get("rtt_type")) for t in triplets if t.get("rtt_type") is not None
+        ).items())),
+        "by_rtt_hops": {
+            k: v for k, v in sorted(Counter(
+                str(t.get("hops")) for t in triplets if t.get("hops") is not None
+            ).items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0)
+        },
         "by_negative_error_count": {
             str(k): v for k, v in sorted(Counter(
                 int(t["negative_injected_error_count"]) for t in triplets
@@ -2466,7 +2655,10 @@ def validate(dataset_dir: Path) -> list[str]:
     }
     required_count_keys = [
         k for k in actual_counts
-        if not k.startswith(("by_negative_kind", "llm_negative_triplets", "rtt_negative_triplets"))
+        if not k.startswith((
+            "by_negative_kind", "llm_negative_triplets", "rtt_negative_triplets",
+            "by_rtt_type", "by_rtt_hops",
+        ))
     ]
     for key in required_count_keys:
         if scounts.get(key) != actual_counts[key]:
@@ -2478,6 +2670,10 @@ def validate(dataset_dir: Path) -> list[str]:
     if "rtt_negative_triplets" in scounts or rtt_cfg_present:
         if scounts.get("rtt_negative_triplets") != actual_counts["rtt_negative_triplets"]:
             errors.append("manifest sampling.counts.rtt_negative_triplets != actual triplets")
+    if rtt_typed_cfg or "by_rtt_type" in scounts or "by_rtt_hops" in scounts:
+        for key in ("by_rtt_type", "by_rtt_hops"):
+            if scounts.get(key) != actual_counts[key]:
+                errors.append(f"manifest sampling.counts.{key} != actual triplets")
     if samp.get("multi_negatives_per_positive") != mnegpp:
         errors.append("manifest sampling.multi_negatives_per_positive != config.multi_negatives_per_positive")
     if "rtt_negatives_per_positive" in samp or rtt_cfg_present:
@@ -2536,6 +2732,14 @@ def validate(dataset_dir: Path) -> list[str]:
         "by_triplet_negative_complexity": actual_counts["by_negative_complexity"],
         "by_triplet_negative_error_count": actual_counts["by_negative_error_count"],
     }
+    rtt_type_counts: Counter = Counter()
+    rtt_hop_counts: Counter = Counter()
+    for r in rtt_rows_c:
+        rblk_c = (r.get("annotations") or {}).get("rtt") or {}
+        if "rtt_type" in rblk_c:
+            rtt_type_counts[str(rblk_c.get("rtt_type"))] += 1
+        if "hops" in rblk_c:
+            rtt_hop_counts[str(rblk_c.get("hops"))] += 1
     new_c = {
         "llm_perturbed_total": len(llm_rows_c),
         "negatives_total": len(neg_rows_c),
@@ -2546,6 +2750,8 @@ def validate(dataset_dir: Path) -> list[str]:
         "rtt_perturbed_total": len(rtt_rows_c),
         "by_base_tier_rtt_perturbed": dict(Counter(r.get("base_tier") for r in rtt_rows_c)),
         "rtt_negative_triplets": actual_counts["rtt_negative_triplets"],
+        "by_rtt_type": dict(sorted(rtt_type_counts.items())),
+        "by_rtt_hops": {k: rtt_hop_counts[k] for k in sorted(rtt_hop_counts, key=int)},
         "by_group": dict(actual_group_counts),
         "by_triplet_negative_group": dict(Counter(t.get("negative_group") for t in triplets)),
         "by_negative_family": dict(Counter(r.get("negative_family") for r in rows if r.get("negative_family"))),
@@ -2555,10 +2761,13 @@ def validate(dataset_dir: Path) -> list[str]:
             errors.append(f"manifest counts.{key} != actual")
     group_count_keys = {"by_group", "by_triplet_negative_group", "by_negative_family"}
     rtt_count_keys = {"rtt_perturbed_total", "by_base_tier_rtt_perturbed", "rtt_negative_triplets"}
+    rtt_typed_count_keys = {"by_rtt_type", "by_rtt_hops"}
     for key, val in new_c.items():
         if key in group_count_keys:
             # Group count keys exist only in grouped datasets; pre-group LLM datasets must still validate.
             required = grouped_schema or key in counts
+        elif key in rtt_typed_count_keys:
+            required = key in counts or rtt_typed_cfg
         elif key in rtt_count_keys:
             required = key in counts or rtt_cfg_present
         else:
@@ -3124,6 +3333,11 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append("manifest negatives.rtt_perturbation.provider must be 'argos'")
             if rtt_neg_info.get("pivots") != rtt_pivots:
                 errors.append("manifest negatives.rtt_perturbation.pivots != config.rtt_perturbation.pivots")
+            if rtt_typed_cfg and rtt_neg_info.get("max_attempts_per_row") != rtt_max_attempts:
+                errors.append(
+                    f"manifest negatives.rtt_perturbation.max_attempts_per_row {rtt_neg_info.get('max_attempts_per_row')!r} "
+                    f"!= config {rtt_max_attempts}"
+                )
         active_rtt = rtt_enabled and rtt_count > 0
         if rtt_neg_info.get("total_generated") != len(rtt_rows_c):
             errors.append("manifest negatives.rtt_perturbation.total_generated != actual RTT rows")
@@ -3148,6 +3362,24 @@ def validate(dataset_dir: Path) -> list[str]:
             errors.append("manifest negatives.rtt_perturbation.by_lang != actual RTT rows")
         if rtt_neg_info.get("by_base_tier") != exp_by_tier:
             errors.append("manifest negatives.rtt_perturbation.by_base_tier != actual RTT rows")
+        if rtt_typed_cfg:
+            exp_by_type_c: Counter = Counter()
+            exp_by_hops_c: Counter = Counter()
+            exp_by_chain_c: Counter = Counter()
+            for r in rtt_rows_c:
+                rblk_m = (r.get("annotations") or {}).get("rtt") or {}
+                if "rtt_type" in rblk_m:
+                    exp_by_type_c[str(rblk_m.get("rtt_type"))] += 1
+                    exp_by_chain_c["->".join(str(p) for p in (rblk_m.get("pivot_chain") or []))] += 1
+                if "hops" in rblk_m:
+                    exp_by_hops_c[str(rblk_m.get("hops"))] += 1
+            if rtt_neg_info.get("by_type") != dict(sorted(exp_by_type_c.items())):
+                errors.append("manifest negatives.rtt_perturbation.by_type != actual RTT rows")
+            exp_hops_map = {k: exp_by_hops_c[k] for k in sorted(exp_by_hops_c, key=int)}
+            if rtt_neg_info.get("by_hops") != exp_hops_map:
+                errors.append("manifest negatives.rtt_perturbation.by_hops != actual RTT rows")
+            if rtt_neg_info.get("by_pivot_chain") != dict(sorted(exp_by_chain_c.items())):
+                errors.append("manifest negatives.rtt_perturbation.by_pivot_chain != actual RTT rows")
         mv = rtt_neg_info.get("model_versions")
         if not isinstance(mv, dict):
             errors.append("manifest negatives.rtt_perturbation.model_versions must be an object")
@@ -3159,6 +3391,18 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append(
                         f"{r.get('record_id')}: RTT model version for {dkey!r} {dver!r} != manifest model_versions {mv.get(dkey)!r}"
                     )
+        if rtt_typed_cfg:
+            for dkey, dver in mv.items():
+                if isinstance(dver, str) and dver.startswith("composite:") and isinstance(dkey, str) and "->" in dkey:
+                    a_l, _, b_l = dkey.partition("->")
+                    va = mv.get(f"{a_l}->en")
+                    vb = mv.get(f"en->{b_l}")
+                    exp_comp = f"composite:{a_l}->en@{va}+en->{b_l}@{vb}"
+                    if dver != exp_comp:
+                        errors.append(
+                            f"manifest negatives.rtt_perturbation.model_versions[{dkey!r}] composite descriptor "
+                            f"{dver!r} != deterministic {exp_comp!r}"
+                        )
         cache_info = rtt_neg_info.get("cache")
         if not isinstance(cache_info, dict) or any(
             not isinstance(cache_info.get(k), int) or isinstance(cache_info.get(k), bool) or cache_info.get(k) < 0
@@ -3180,7 +3424,8 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append(f"rtt per_doc[{did}]: missing/invalid stats object")
                     continue
                 rows_doc = [r for r in rtt_rows_c if str(r.get("doc_id")) == did]
-                req = rtt_count
+                plan_doc = plan_rtt_slots(rcfg, did) if rtt_typed_cfg else []
+                req = len(plan_doc) if rtt_typed_cfg else rtt_count
                 gen = len(rows_doc)
                 if st.get("requested") != req:
                     errors.append(f"rtt per_doc[{did}].requested {st.get('requested')!r} != {req}")
@@ -3206,12 +3451,133 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append(f"rtt per_doc[{did}].record_ids != actual RTT rows")
                 if not isinstance(st.get("base_record_ids"), list) or not st.get("base_record_ids"):
                     errors.append(f"rtt per_doc[{did}].base_record_ids missing")
+                if rtt_typed_cfg:
+                    exp_by_type_d: dict[str, dict[str, int]] = {}
+                    exp_by_hops_d: dict[str, dict[str, int]] = {}
+                    for slot in plan_doc:
+                        kt, kh = str(slot["rtt_type"]), str(slot["hops"])
+                        exp_by_type_d.setdefault(kt, {"requested": 0, "generated": 0})["requested"] += 1
+                        exp_by_hops_d.setdefault(kh, {"requested": 0, "generated": 0})["requested"] += 1
+                    exp_pivot_counts_d: Counter = Counter()
+                    exp_chain_counts_d: Counter = Counter()
+                    for r in rows_doc:
+                        rb = (r.get("annotations") or {}).get("rtt") or {}
+                        kt, kh = str(rb.get("rtt_type")), str(rb.get("hops"))
+                        if kt in exp_by_type_d:
+                            exp_by_type_d[kt]["generated"] += 1
+                        else:
+                            errors.append(f"rtt per_doc[{did}]: row {r.get('record_id')} has unexpected rtt_type {kt!r}")
+                        if kh in exp_by_hops_d:
+                            exp_by_hops_d[kh]["generated"] += 1
+                        else:
+                            errors.append(f"rtt per_doc[{did}]: row {r.get('record_id')} has unexpected hops {kh!r}")
+                        exp_pivot_counts_d[str(rb.get("pivot"))] += 1
+                        exp_chain_counts_d["->".join(str(p) for p in (rb.get("pivot_chain") or []))] += 1
+                    if st.get("pivot_counts") != dict(sorted(exp_pivot_counts_d.items())):
+                        errors.append(f"rtt per_doc[{did}].pivot_counts != actual RTT rows")
+                    if st.get("pivot_chain_counts") != dict(sorted(exp_chain_counts_d.items())):
+                        errors.append(f"rtt per_doc[{did}].pivot_chain_counts != actual RTT rows")
+
+                    def _check_detail_map(
+                        field: str, exp_map: dict[str, dict[str, int]], actual: Any,
+                        _did: str = did,
+                    ) -> None:
+                        if not isinstance(actual, dict):
+                            errors.append(f"rtt per_doc[{_did}].{field} missing/invalid")
+                            return
+                        if set(actual) != set(exp_map):
+                            errors.append(
+                                f"rtt per_doc[{_did}].{field} keys {sorted(actual)} != expected {sorted(exp_map)}"
+                            )
+                        for k, exp in exp_map.items():
+                            det = actual.get(k)
+                            if not isinstance(det, dict):
+                                errors.append(f"rtt per_doc[{_did}].{field}[{k}] missing/invalid")
+                                continue
+                            exp_short = max(0, exp["requested"] - exp["generated"])
+                            if det.get("requested") != exp["requested"]:
+                                errors.append(
+                                    f"rtt per_doc[{_did}].{field}[{k}].requested {det.get('requested')!r} != {exp['requested']}"
+                                )
+                            if det.get("generated") != exp["generated"]:
+                                errors.append(
+                                    f"rtt per_doc[{_did}].{field}[{k}].generated {det.get('generated')!r} != {exp['generated']}"
+                                )
+                            if det.get("shortfall") != exp_short:
+                                errors.append(
+                                    f"rtt per_doc[{_did}].{field}[{k}].shortfall {det.get('shortfall')!r} != {exp_short}"
+                                )
+                            datt = det.get("attempts_total")
+                            if not isinstance(datt, int) or isinstance(datt, bool) or datt < exp["generated"]:
+                                errors.append(
+                                    f"rtt per_doc[{_did}].{field}[{k}].attempts_total invalid"
+                                )
+                                datt = exp["generated"]
+                            dsk = det.get("skip_counts")
+                            if not isinstance(dsk, dict) or any(
+                                not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in dsk.values()
+                            ):
+                                errors.append(f"rtt per_doc[{_did}].{field}[{k}].skip_counts invalid")
+                                dsk = {}
+                            if sum(int(v) for v in dsk.values()) != datt - exp["generated"]:
+                                errors.append(
+                                    f"rtt per_doc[{_did}].{field}[{k}]: sum(skip_counts) != attempts_total - generated"
+                                )
+
+                    _check_detail_map("by_type", exp_by_type_d, st.get("by_type"))
+                    _check_detail_map("by_hops", exp_by_hops_d, st.get("by_hops"))
+                    for detail_field in ("by_type", "by_hops"):
+                        det_map = st.get(detail_field)
+                        if isinstance(det_map, dict):
+                            att_sum = sum(
+                                int(d.get("attempts_total", 0))
+                                for d in det_map.values() if isinstance(d, dict)
+                                and isinstance(d.get("attempts_total"), int)
+                                and not isinstance(d.get("attempts_total"), bool)
+                            )
+                            if att_sum != att:
+                                errors.append(
+                                    f"rtt per_doc[{did}].{detail_field} attempts_total sum {att_sum} != attempts_total {att}"
+                                )
                 agg_attempts_check += att
                 agg_skips_check.update({str(k): int(v) for k, v in skips.items()})
             if rtt_neg_info.get("attempts_total") != agg_attempts_check:
                 errors.append("manifest negatives.rtt_perturbation.attempts_total != sum(per_doc.attempts_total)")
             if rtt_neg_info.get("skip_counts") != dict(sorted(agg_skips_check.items())):
                 errors.append("manifest negatives.rtt_perturbation.skip_counts != sum(per_doc.skip_counts)")
+            if rtt_typed_cfg:
+                def _agg_detail(doc_field: str) -> dict[str, dict[str, Any]]:
+                    out_agg: dict[str, dict[str, Any]] = {}
+                    for _did_a, st_a in rtt_per_doc.items():
+                        if not isinstance(st_a, dict):
+                            continue
+                        for k, det in (st_a.get(doc_field) or {}).items():
+                            if not isinstance(det, dict):
+                                continue
+                            ag = out_agg.setdefault(k, {
+                                "requested": 0, "generated": 0, "shortfall": 0,
+                                "attempts_total": 0, "skip_counts": {},
+                            })
+                            for f in ("requested", "generated", "shortfall", "attempts_total"):
+                                if isinstance(det.get(f), int) and not isinstance(det.get(f), bool):
+                                    ag[f] += int(det[f])
+                            for sk, sv in (det.get("skip_counts") or {}).items():
+                                if isinstance(sv, int) and not isinstance(sv, bool):
+                                    ag["skip_counts"][str(sk)] = int(ag["skip_counts"].get(str(sk), 0)) + int(sv)
+                    for k in out_agg:
+                        out_agg[k]["skip_counts"] = dict(sorted(out_agg[k]["skip_counts"].items()))
+                    return {k: out_agg[k] for k in sorted(out_agg)}
+
+                exp_type_stats = _agg_detail("by_type")
+                exp_hop_stats_raw = _agg_detail("by_hops")
+                exp_hop_stats = {
+                    k: exp_hop_stats_raw[k]
+                    for k in sorted(exp_hop_stats_raw, key=lambda x: int(x) if str(x).isdigit() else 0)
+                }
+                if rtt_neg_info.get("type_stats") != exp_type_stats:
+                    errors.append("manifest negatives.rtt_perturbation.type_stats != sum(per_doc.by_type)")
+                if rtt_neg_info.get("hop_stats") != exp_hop_stats:
+                    errors.append("manifest negatives.rtt_perturbation.hop_stats != sum(per_doc.by_hops)")
         else:
             if rtt_rows_c:
                 errors.append("RTT rows present but rtt_perturbation disabled/count=0")

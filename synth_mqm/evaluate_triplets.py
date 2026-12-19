@@ -65,7 +65,7 @@ DEFAULT_EVALUATION_CONFIG: dict[str, Any] = {
 }
 ALLOWED_EVALUATION_STRATA = (
     "source_role", "positive_tier", "negative_complexity", "source_lang", "target_lang", "negative_op",
-    "anchor_id", "direction",
+    "anchor_id", "direction", "rtt_type", "rtt_hops",
 )
 
 
@@ -190,11 +190,27 @@ def _triplet_negative_error_count(t: dict[str, Any]) -> int | None:
     return len(str(n).split("+")) if n else 1
 
 
+def _triplet_rtt_metadata(t: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
+    """Return (rtt_type, hops, pivot_chain, pivot) for RTT triplets, else Nones."""
+    rn = t.get("rtt_negative")
+    if not isinstance(rn, dict):
+        return None, None, None, None
+    rtt_type = t.get("rtt_type") if t.get("rtt_type") is not None else rn.get("rtt_type")
+    hops = t.get("hops") if t.get("hops") is not None else rn.get("hops")
+    chain = t.get("pivot_chain") if t.get("pivot_chain") is not None else rn.get("pivot_chain")
+    pivot = rn.get("pivot")
+    return rtt_type, hops, chain, pivot
+
+
 def _triplet_stratum_value(t: dict[str, Any], key: str) -> str:
     if key == "direction":
         return direction_of(str(t.get("source_lang")), str(t.get("target_lang")))
     if key == "negative_complexity":
         return _triplet_negative_complexity(t)
+    if key in ("rtt_type", "rtt_hops"):
+        rtt_type, hops, _chain, _pivot = _triplet_rtt_metadata(t)
+        val = rtt_type if key == "rtt_type" else hops
+        return "n/a" if val is None else str(val)
     val = t.get(key)
     return "n/a" if val is None else str(val)
 
@@ -1048,8 +1064,11 @@ def evaluate_triplet_dataset(
             gmax = max(gsevs, key=lambda s: SEVERITY_ORDER.get(s, 0)) if gsevs else None
             label_status = "gold_by_construction"
             negative_kind = "deterministic_gold"
+        rtt_type_meta, rtt_hops_meta, rtt_chain_meta, rtt_pivot_meta = _triplet_rtt_metadata(t)
         trip_rows.append({
             "triplet_id": tid, "anchor_id": t.get("anchor_id"), "topic": t.get("topic"),
+            "rtt_type": rtt_type_meta, "rtt_hops": rtt_hops_meta,
+            "rtt_pivot_chain": rtt_chain_meta, "rtt_pivot": rtt_pivot_meta,
             "source_lang": t.get("source_lang"), "target_lang": t.get("target_lang"),
             "source_role": t.get("source_role"), "positive_tier": t.get("positive_tier"),
             "negative_op": t.get("negative_op"), "negative_record_id": t.get("negative_record_id"),
@@ -1191,6 +1210,15 @@ def evaluate_triplet_dataset(
     by_anchor = group_triplet_table(trip_rows, ["anchor_id"])
     by_tier_dir = group_triplet_table(trip_rows, ["positive_tier", "direction"])
     by_neg_complexity = group_triplet_table(trip_rows, ["negative_complexity"])
+    by_rtt_type = group_triplet_table(
+        [r for r in trip_rows if r.get("rtt_type") is not None], ["rtt_type"]
+    )
+    by_rtt_hops = group_triplet_table(
+        [r for r in trip_rows if r.get("rtt_hops") is not None], ["rtt_hops"]
+    )
+    by_rtt_pivot = group_triplet_table(
+        [r for r in trip_rows if r.get("rtt_pivot") is not None], ["rtt_pivot"]
+    )
     by_neg_error_count = group_triplet_table(
         [r for r in trip_rows if r.get("negative_injected_error_count") is not None],
         ["negative_injected_error_count"],
@@ -1266,6 +1294,9 @@ def evaluate_triplet_dataset(
             "by_negative_group": by_neg_group,
             "by_negative_op": by_op,
             "by_negative_complexity": by_neg_complexity,
+            "by_rtt_type": by_rtt_type,
+            "by_rtt_hops": by_rtt_hops,
+            "by_rtt_pivot": by_rtt_pivot,
             "by_negative_injected_error_count": by_neg_error_count,
             "by_source_lang": by_src,
             "by_target_lang": by_tgt,
@@ -1853,6 +1884,19 @@ def triplet_summary_to_markdown(summary: dict[str, Any]) -> str:
     lines.append("### By negative complexity (single vs multi)")
     lines.append("")
     lines.append(_triplet_table(tr.get("by_negative_complexity") or [], ["negative_complexity"], ["negative_complexity"]))
+    if tr.get("by_rtt_type") or tr.get("by_rtt_hops") or tr.get("by_rtt_pivot"):
+        lines.append("")
+        lines.append("### RTT triplets by RTT type / hops / pivot (pending audit; not gold)")
+        lines.append("")
+        if tr.get("by_rtt_type"):
+            lines.append(_triplet_table(tr["by_rtt_type"], ["rtt_type"], ["rtt_type"]))
+            lines.append("")
+        if tr.get("by_rtt_hops"):
+            lines.append(_triplet_table(tr["by_rtt_hops"], ["rtt_hops"], ["rtt_hops"]))
+            lines.append("")
+        if tr.get("by_rtt_pivot"):
+            lines.append(_triplet_table(tr["by_rtt_pivot"], ["rtt_pivot"], ["rtt_pivot"]))
+            lines.append("")
     lines.append("")
     lines.append("### By negative error count (injected errors)")
     lines.append("")

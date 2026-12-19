@@ -285,7 +285,7 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
 
 def test_triplets_config_file_and_validation(tmp_path):
     cfg = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang.json")
-    assert cfg["name"] == "triplets-8lang-5docs-v1"
+    assert cfg["name"] == "triplets-8lang-5docs-v2"
     assert cfg["languages"] == LANGS
     assert cfg["seed"] == 13
     assert cfg["acquisition"]["source"] == "wikipedia_pages"
@@ -315,6 +315,30 @@ def test_triplets_config_file_and_validation(tmp_path):
     assert cfg["llm_perturbation"]["verify"] is True
     assert len(cfg["llm_perturbation"]["ops"]) == 21
     assert cfg["rtt_perturbation"] == {
+        "enabled": True, "base_tier": "better", "provider": "argos",
+        "types": {
+            "single": {
+                "enabled": True, "type": "single_round", "pivots": ["en", "fr"],
+                "count": 2, "hops": [1],
+            },
+            "multi_hop": {
+                "enabled": True, "type": "multi_hop",
+                "pivots": ["en", "fr", "de", "pt", "es", "zh", "ja", "ru"],
+                "count": 3, "hops": {"2": 1, "3": 1, "4": 1},
+            },
+            "low_resource": {
+                "enabled": True, "type": "low_resource",
+                "pivots": ["hi", "sw", "bn", "id"], "count": 2, "hops": [1],
+            },
+        },
+        "max_attempts_per_row": 24,
+        "min_levenshtein_ratio": 0.01, "max_levenshtein_ratio": 0.35,
+        "min_word_length_ratio": 0.6, "max_word_length_ratio": 1.7, "seed": 13,
+    }
+    # The pre-v2 config is preserved as a legacy (top-level count/pivots) config snapshot.
+    cfg_v1 = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang-5docs-v1.json")
+    assert cfg_v1["name"] == "triplets-8lang-5docs-v1"
+    assert cfg_v1["rtt_perturbation"] == {
         "enabled": True, "count": 2, "base_tier": "better", "provider": "argos",
         "pivots": ["en", "fr"], "min_levenshtein_ratio": 0.01, "max_levenshtein_ratio": 0.35,
         "min_word_length_ratio": 0.6, "max_word_length_ratio": 1.7, "seed": 13,

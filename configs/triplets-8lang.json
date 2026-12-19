@@ -1,5 +1,5 @@
 {
-  "name": "triplets-8lang-5docs-v1",
+  "name": "triplets-8lang-5docs-v2",
   "languages": ["en", "fr", "de", "pt", "es", "zh", "ja", "ru"],
   "seed": 13,
   "acquisition": {
@@ -90,10 +90,30 @@
   },
   "rtt_perturbation": {
     "enabled": true,
-    "count": 2,
     "base_tier": "better",
     "provider": "argos",
-    "pivots": ["en", "fr"],
+    "types": {
+      "single": {
+        "enabled": true,
+        "type": "single_round",
+        "count": 2,
+        "pivots": ["en", "fr"]
+      },
+      "multi_hop": {
+        "enabled": true,
+        "type": "multi_hop",
+        "hops": {"2": 1, "3": 1, "4": 1},
+        "pivots": ["en", "fr", "de", "pt", "es", "zh", "ja", "ru"]
+      },
+      "low_resource": {
+        "enabled": true,
+        "type": "low_resource",
+        "count": 2,
+        "hops": [1],
+        "pivots": ["hi", "sw", "bn", "id"]
+      }
+    },
+    "max_attempts_per_row": 24,
     "min_levenshtein_ratio": 0.01,
     "max_levenshtein_ratio": 0.35,
     "min_word_length_ratio": 0.6,

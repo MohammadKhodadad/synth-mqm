@@ -131,7 +131,7 @@ EXCLUDED_NEGATIVE_OPS = {"untranslated_insert": "source-language-specific across
 KIND_ORDER = {"human": 0, "better": 1, "perturbed": 2, "llm_perturbed": 3, "rtt_perturbed": 4}
 ALLOWED_EVAL_STRATA = (
     "source_role", "positive_tier", "negative_complexity", "source_lang", "target_lang", "negative_op", "anchor_id",
-    "direction",
+    "direction", "rtt_type", "rtt_hops",
 )
 DEFAULT_EVAL_STRATA = ["source_role", "positive_tier", "negative_complexity", "target_lang"]
 MULTI_VISIT_ATTEMPTS = 8
@@ -2940,12 +2940,23 @@ def build_triplets(
                                     "independent audit); NOT gold_by_construction. No gold_negative field.",
                         }
                     elif neg_is_rtt:
-                        triplet_row["rtt_negative"] = {
+                        rtt_blk_t = neg["annotations"].get("rtt") or {}
+                        rtt_neg_payload = {
                             "label_status": RTT_LABEL_STATUS,
                             "errors": neg["annotations"]["errors"],
                             "scores": neg_scores,
-                            "pivot": (neg["annotations"].get("rtt") or {}).get("pivot"),
+                            "pivot": rtt_blk_t.get("pivot"),
                         }
+                        if "rtt_type" in rtt_blk_t:
+                            rtt_neg_payload.update({
+                                "rtt_type": rtt_blk_t.get("rtt_type"),
+                                "hops": rtt_blk_t.get("hops"),
+                                "pivot_chain": list(rtt_blk_t.get("pivot_chain") or []),
+                            })
+                            triplet_row["rtt_type"] = rtt_blk_t.get("rtt_type")
+                            triplet_row["hops"] = rtt_blk_t.get("hops")
+                            triplet_row["pivot_chain"] = list(rtt_blk_t.get("pivot_chain") or [])
+                        triplet_row["rtt_negative"] = rtt_neg_payload
                     else:
                         triplet_row["gold_negative"] = {
                             "penalty_total": neg_scores["penalty_total"],
@@ -2992,6 +3003,16 @@ def build_sampling_manifest(
             fallbacks["rtt_filling_single_quota"] += int(c.get("fallback_rtt_for_single", 0))
             fallbacks["single_filling_rtt_quota"] += int(c.get("fallback_single_for_rtt", 0))
             fallbacks["multi_filling_rtt_quota"] += int(c.get("fallback_multi_for_rtt", 0))
+    typed_rtt_cfg = isinstance((cfg.get("rtt_perturbation") or {}).get("types"), dict)
+    rtt_trip_type_counts = Counter(
+        str(t.get("rtt_type")) for t in triplets if t.get("rtt_type") is not None
+    )
+    rtt_trip_hop_raw = Counter(
+        str(t.get("hops")) for t in triplets if t.get("hops") is not None
+    )
+    rtt_trip_hop_counts = {
+        k: rtt_trip_hop_raw[k] for k in sorted(rtt_trip_hop_raw, key=lambda x: int(x) if x.isdigit() else 0)
+    }
     return {
         "seed": seed,
         "rule": "For each anchor, ordered pairs (s,t), s!=t, are sampled greedily: prefer source/target not yet used in "
@@ -3040,6 +3061,10 @@ def build_sampling_manifest(
             )),
             "llm_negative_triplets": sum(1 for t in triplets if isinstance(t.get("llm_negative"), dict)),
             "rtt_negative_triplets": sum(1 for t in triplets if isinstance(t.get("rtt_negative"), dict)),
+            **({
+                "by_rtt_type": dict(sorted(rtt_trip_type_counts.items())),
+                "by_rtt_hops": rtt_trip_hop_counts,
+            } if typed_rtt_cfg else {}),
             "by_negative_error_count": {
                 str(k): v for k, v in sorted(Counter(
                     t.get("negative_injected_error_count") for t in triplets
@@ -3242,17 +3267,23 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
         neg_rows = [*neg_rows, *rtt_neg_rows]
     if not cfg["rtt_perturbation"]["enabled"]:
         print("[negatives] rtt_perturbation disabled (enabled=false): 0 RTT rows", flush=True)
-    elif int(cfg["rtt_perturbation"]["count"]) == 0:
+    elif int(rtt_info.get("total_requested", 0)) == 0:
         print("[negatives] rtt_perturbation count=0: 0 RTT rows", flush=True)
     else:
         rtt_cache = rtt_info.get("cache") or {}
+        rtt_typed_extra = ""
+        if "types" in cfg["rtt_perturbation"]:
+            rtt_typed_extra = (
+                f", by_type={rtt_info.get('by_type')}, by_hops={rtt_info.get('by_hops')}, "
+                f"max_attempts_per_row={rtt_info.get('max_attempts_per_row')}"
+            )
         print(
             f"[negatives] {len(rtt_neg_rows)} RTT perturbed rows (pending audit) = "
             f"{rtt_info.get('total_generated')}/{rtt_info.get('total_requested')} requested "
             f"(shortfall {rtt_info.get('total_shortfall')}, base_tier={rtt_info.get('base_tier')}, "
-            f"pivots={rtt_info.get('pivots')}, attempts={rtt_info.get('attempts_total')}, "
+            f"attempts={rtt_info.get('attempts_total')}, "
             f"cache hits/misses={rtt_cache.get('hits')}/{rtt_cache.get('misses')}, "
-            f"models={len(rtt_info.get('model_versions') or {})})",
+            f"models={len(rtt_info.get('model_versions') or {})}{rtt_typed_extra})",
             flush=True,
         )
 
@@ -3547,6 +3578,21 @@ def _write_triplet_outputs(
     by_base_tier = dict(Counter(r.get("base_tier") for r in pert_rows_all))
     by_base_tier_llm = dict(Counter(r.get("base_tier") for r in llm_rows_all))
     by_base_tier_rtt = dict(Counter(r.get("base_tier") for r in rtt_rows_all))
+    rtt_typed_cfg = "types" in (cfg.get("rtt_perturbation") or {})
+    by_rtt_type = {
+        str(k): v for k, v in sorted(Counter(
+            str(((r.get("annotations") or {}).get("rtt") or {}).get("rtt_type"))
+            for r in rtt_rows_all
+            if "rtt_type" in ((r.get("annotations") or {}).get("rtt") or {})
+        ).items())
+    } if rtt_typed_cfg else {}
+    by_rtt_hops = {
+        str(k): v for k, v in sorted(Counter(
+            str(((r.get("annotations") or {}).get("rtt") or {}).get("hops"))
+            for r in rtt_rows_all
+            if "hops" in ((r.get("annotations") or {}).get("rtt") or {})
+        ).items(), key=lambda kv: int(kv[0]))
+    } if rtt_typed_cfg else {}
     by_base_tier_neg = dict(Counter(r.get("base_tier") for r in neg_rows_all))
     by_perturbation = dict(Counter(r.get("perturbation") for r in neg_rows_all))
     by_complexity = dict(Counter(r.get("complexity", "single") for r in neg_rows_all))
@@ -3748,6 +3794,7 @@ def _write_triplet_outputs(
             "by_base_tier_llm_perturbed": by_base_tier_llm,
             "by_base_tier_rtt_perturbed": by_base_tier_rtt,
             "by_base_tier_negatives": by_base_tier_neg,
+            **({"by_rtt_type": by_rtt_type, "by_rtt_hops": by_rtt_hops} if rtt_typed_cfg else {}),
             "by_perturbation": by_perturbation,
             "by_complexity": by_complexity, "by_error_count": by_error_count,
             "by_triplet_source_lang": trip_src, "by_triplet_target_lang": trip_tgt,
@@ -4118,6 +4165,16 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
     lines.append("")
     _rtt_cfg_rep = _rtt_neg_info.get("config") or (manifest.get("config") or {}).get("rtt_perturbation") or {}
     _rtt_per_doc = _rtt_neg_info.get("per_doc") or {}
+    _rtt_typed = isinstance(_rtt_cfg_rep.get("types"), dict)
+    _rtt_typed_sentence = (
+        " Configured `rtt_perturbation.types` entries support `single_round` (one pivot), `multi_hop` "
+        "(hops = 2-4 intermediate distinct pivots; chain lang->p1->...->ph->lang; h+1 translation legs) and "
+        "`low_resource` (single hop through curated low-resource Argos pivots; non-English pairs relay through "
+        "installed a->en + en->b packs and record deterministic composite model descriptors). Each row's "
+        "`annotations.rtt` records `rtt_type`, `hops`, `pivot_chain`, `hop_directions`, `hop_outputs` and per-hop "
+        "`models`; triplets copy `rtt_type`/`hops`/`pivot_chain` into row-level fields and `rtt_negative`."
+        if _rtt_typed else ""
+    )
     lines.append("Round-trip-translation negatives are generated with the local Argos Translate provider (no API cost; "
                  "NOT disabled by `--no-llm`): for each target document, eligible base rows follow `rtt_perturbation.base_tier` "
                  "(`better` = better row when available else human, so English uses its human/anchor row; `human` = human rows "
@@ -4131,27 +4188,57 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
                  "`annotations.scores=null`, and `annotations.rtt` with source sentence, pivot text, back-translated sentence, "
                  "segment offsets, pivot/provider/models, ratios and attempt/cache info. Labels are pending audit, never gold. "
                  "Triplets referencing RTT rows carry `rtt_negative` (pending label, no typed errors/scores) and no `gold_negative` "
-                 "or `llm_negative`.")
+                 "or `llm_negative`." + _rtt_typed_sentence)
     lines.append("")
-    lines.append(f"- Enabled: `{_rtt_cfg_rep.get('enabled')}` · provider: `{_rtt_cfg_rep.get('provider')}` · "
-                 f"base_tier: `{_rtt_cfg_rep.get('base_tier')}` · count/doc: `{_rtt_cfg_rep.get('count')}` · "
-                 f"pivots: `{json.dumps(_rtt_cfg_rep.get('pivots') or [], ensure_ascii=False)}` · "
-                 f"generated: `{_rtt_neg_info.get('total_generated', 0)}` / requested `{_rtt_neg_info.get('total_requested', 0)}` "
-                 f"(shortfall `{_rtt_neg_info.get('total_shortfall', 0)}`) · docs covered: `{_rtt_neg_info.get('docs_covered', 0)}`/"
-                 f"`{_rtt_neg_info.get('docs_total', 0)}` · attempts: `{_rtt_neg_info.get('attempts_total', 0)}` · "
-                 f"cache hits/misses: `{( _rtt_neg_info.get('cache') or {}).get('hits', 0)}`/"
-                 f"`{( _rtt_neg_info.get('cache') or {}).get('misses', 0)}` · skips: `{json.dumps(_rtt_neg_info.get('skip_counts') or {})}`")
+    if _rtt_typed:
+        lines.append(
+            f"- Enabled: `{_rtt_cfg_rep.get('enabled')}` · provider: `{_rtt_cfg_rep.get('provider')}` · "
+            f"base_tier: `{_rtt_cfg_rep.get('base_tier')}` · max_attempts_per_row: `{_rtt_cfg_rep.get('max_attempts_per_row')}` · "
+            f"types: `{json.dumps(_rtt_cfg_rep.get('types') or {}, ensure_ascii=False)}` · "
+            f"generated: `{_rtt_neg_info.get('total_generated', 0)}` / requested `{_rtt_neg_info.get('total_requested', 0)}` "
+            f"(shortfall `{_rtt_neg_info.get('total_shortfall', 0)}`) · docs covered: `{_rtt_neg_info.get('docs_covered', 0)}`/"
+            f"`{_rtt_neg_info.get('docs_total', 0)}` · attempts: `{_rtt_neg_info.get('attempts_total', 0)}` · "
+            f"cache hits/misses: `{( _rtt_neg_info.get('cache') or {}).get('hits', 0)}`/"
+            f"`{( _rtt_neg_info.get('cache') or {}).get('misses', 0)}` · skips: `{json.dumps(_rtt_neg_info.get('skip_counts') or {})}`"
+        )
+    else:
+        lines.append(f"- Enabled: `{_rtt_cfg_rep.get('enabled')}` · provider: `{_rtt_cfg_rep.get('provider')}` · "
+                     f"base_tier: `{_rtt_cfg_rep.get('base_tier')}` · count/doc: `{_rtt_cfg_rep.get('count')}` · "
+                     f"pivots: `{json.dumps(_rtt_cfg_rep.get('pivots') or [], ensure_ascii=False)}` · "
+                     f"generated: `{_rtt_neg_info.get('total_generated', 0)}` / requested `{_rtt_neg_info.get('total_requested', 0)}` "
+                     f"(shortfall `{_rtt_neg_info.get('total_shortfall', 0)}`) · docs covered: `{_rtt_neg_info.get('docs_covered', 0)}`/"
+                     f"`{_rtt_neg_info.get('docs_total', 0)}` · attempts: `{_rtt_neg_info.get('attempts_total', 0)}` · "
+                     f"cache hits/misses: `{( _rtt_neg_info.get('cache') or {}).get('hits', 0)}`/"
+                     f"`{( _rtt_neg_info.get('cache') or {}).get('misses', 0)}` · skips: `{json.dumps(_rtt_neg_info.get('skip_counts') or {})}`")
     lines.append(f"- Model versions ({len(_rtt_neg_info.get('model_versions') or {})} direction(s)): "
                  f"`{json.dumps(_rtt_neg_info.get('model_versions') or {}, ensure_ascii=False)}` · by pivot: "
                  f"`{json.dumps(_rtt_neg_info.get('by_pivot') or {})}` · by base tier: `{json.dumps(_rtt_neg_info.get('by_base_tier') or {})}`")
+    if _rtt_typed:
+        lines.append(
+            f"- Typed RTT breakdown: by type `{json.dumps(_rtt_neg_info.get('by_type') or {})}` · by hops "
+            f"`{json.dumps(_rtt_neg_info.get('by_hops') or {})}` · by pivot chain `{json.dumps(_rtt_neg_info.get('by_pivot_chain') or {})}` · "
+            f"by lang `{json.dumps(_rtt_neg_info.get('by_lang') or {})}` · type stats `{json.dumps(_rtt_neg_info.get('type_stats') or {})}` · "
+            f"hop stats `{json.dumps(_rtt_neg_info.get('hop_stats') or {})}`"
+        )
     if _rtt_per_doc:
         lines.append("")
-        lines.append(_md_table(
-            ["doc_id", "lang", "requested", "generated", "shortfall", "attempts", "skip reasons", "pivots", "record ids"],
-            [[did, st.get("lang"), st.get("requested"), st.get("generated"), st.get("shortfall"), st.get("attempts_total"),
-              json.dumps(st.get("skip_counts") or {}), json.dumps(st.get("pivot_counts") or {}), ", ".join(st.get("record_ids") or [])]
-             for did, st in sorted(_rtt_per_doc.items())],
-        ))
+        if _rtt_typed:
+            lines.append(_md_table(
+                ["doc_id", "lang", "requested", "generated", "shortfall", "attempts", "skip reasons",
+                 "pivots", "pivot chains", "by type", "by hops", "record ids"],
+                [[did, st.get("lang"), st.get("requested"), st.get("generated"), st.get("shortfall"), st.get("attempts_total"),
+                  json.dumps(st.get("skip_counts") or {}), json.dumps(st.get("pivot_counts") or {}),
+                  json.dumps(st.get("pivot_chain_counts") or {}), json.dumps(st.get("by_type") or {}),
+                  json.dumps(st.get("by_hops") or {}), ", ".join(st.get("record_ids") or [])]
+                 for did, st in sorted(_rtt_per_doc.items())],
+            ))
+        else:
+            lines.append(_md_table(
+                ["doc_id", "lang", "requested", "generated", "shortfall", "attempts", "skip reasons", "pivots", "record ids"],
+                [[did, st.get("lang"), st.get("requested"), st.get("generated"), st.get("shortfall"), st.get("attempts_total"),
+                  json.dumps(st.get("skip_counts") or {}), json.dumps(st.get("pivot_counts") or {}), ", ".join(st.get("record_ids") or [])]
+                 for did, st in sorted(_rtt_per_doc.items())],
+            ))
         lines.append("")
     lines.append("- Pending-audit warning: all `rtt_perturbed` rows and `rtt_negative` triplet payloads are **pending "
                  "independent audit, not gold**, with no typed MQM error labels or scores; never merge them into gold MQM "
@@ -4193,6 +4280,16 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
     lines.append("")
     lines.append(_md_table(["negative errors", "triplets"], [[k, v] for k, v in sorted(manifest["counts"].get("by_triplet_negative_error_count", {}).items())]))
     lines.append("")
+    _scounts_rep = samp.get("counts") or {}
+    if _scounts_rep.get("by_rtt_type") or _scounts_rep.get("by_rtt_hops"):
+        lines.append(_md_table(["RTT type (triplets)", "triplets"], [
+            [k, v] for k, v in sorted((_scounts_rep.get("by_rtt_type") or {}).items())
+        ]))
+        lines.append("")
+        lines.append(_md_table(["RTT hops (triplets)", "triplets"], [
+            [k, v] for k, v in sorted((_scounts_rep.get("by_rtt_hops") or {}).items(), key=lambda kv: int(kv[0]))
+        ]))
+        lines.append("")
     lines.append(f"- Negative quota: `negatives_per_positive={samp.get('negatives_per_positive', 0)}` · `multi_negatives_per_positive={samp.get('multi_negatives_per_positive', 0)}` · `rtt_negatives_per_positive={samp.get('rtt_negatives_per_positive', 0)}` · quota fallbacks: {json.dumps(samp.get('quota_fallbacks', {}))}")
     _tk = manifest['counts'].get('by_triplet_negative_kind') or {}
     lines.append(f"- Triplet negative kind: deterministic gold `{_tk.get('deterministic_gold', 0)}` · "
@@ -4412,7 +4509,18 @@ def render_triplets_reader(out_dir: Path) -> Path:
         parts.append("</table>")
     rtt_neg_r = neg_obj.get("rtt_perturbation") or {}
     rtt_per_doc = rtt_neg_r.get("per_doc") or {}
+    rtt_typed_reader = isinstance((rtt_neg_r.get("config") or {}).get("types"), dict)
     parts.append("<h3 class='sec-title'>Round-trip-translation (RTT) negatives (pending audit, NOT gold)</h3>")
+    rtt_typed_html = (
+        " Typed entries (<code>rtt_perturbation.types</code>): <code>single_round</code> (1 pivot), "
+        "<code>multi_hop</code> (2-4 intermediate distinct pivots; chain lang→p1→…→ph→lang), and "
+        "<code>low_resource</code> (1 hop through curated low-resource Argos pivots; non-English pairs relay via "
+        "installed a→en + en→b packs with deterministic composite model descriptors). Rows store "
+        "<code>rtt_type</code>, <code>hops</code>, <code>pivot_chain</code>, <code>hop_directions</code>, "
+        "<code>hop_outputs</code>, and per-hop <code>models</code>; triplets copy <code>rtt_type</code>/"
+        "<code>hops</code>/<code>pivot_chain</code> into <code>rtt_negative</code>."
+        if rtt_typed_reader else ""
+    )
     parts.append("<p class='note'><b>Pending audit:</b> local Argos round-trip-translation negatives "
                  "(<code>candidate_kind=rtt_perturbed</code>, <code>group=negative_rtt</code>, "
                  "<code>label_status=rtt_generated_pending_audit</code>) translate a deterministic prose sentence "
@@ -4420,6 +4528,7 @@ def render_triplets_reader(out_dir: Path) -> Path:
                  "word-length filters, script sanity and per-base uniqueness. They carry <b>no typed MQM error labels or "
                  "scores</b> (<code>errors=[]</code>, <code>scores=null</code>) and are <b>not gold_by_construction</b>. "
                  "Triplets referencing them carry <code>rtt_negative</code> (pending label) and no <code>gold_negative</code>. "
+                 + rtt_typed_html + " "
                  f"Enabled: <code>{esc(rtt_neg_r.get('enabled'))}</code> · provider: <code>{esc(rtt_neg_r.get('provider'))}</code> · "
                  f"base_tier: <code>{esc(rtt_neg_r.get('base_tier'))}</code> · count/doc: <code>{esc(rtt_neg_r.get('count'))}</code> · "
                  f"pivots: <code>{esc(json.dumps(rtt_neg_r.get('pivots') or [], ensure_ascii=False))}</code> · "
@@ -4428,16 +4537,38 @@ def render_triplets_reader(out_dir: Path) -> Path:
                  f"{rtt_neg_r.get('docs_total', 0)} · attempts: {rtt_neg_r.get('attempts_total', 0)} · "
                  f"cache hits/misses: {(rtt_neg_r.get('cache') or {}).get('hits', 0)}/{(rtt_neg_r.get('cache') or {}).get('misses', 0)} · "
                  f"model versions: <code>{esc(json.dumps(rtt_neg_r.get('model_versions') or {}, ensure_ascii=False))}</code>.</p>")
+    if rtt_typed_reader:
+        parts.append(
+            "<p class='note'>Typed RTT breakdown: by type <code>"
+            f"{esc(json.dumps(rtt_neg_r.get('by_type') or {}, ensure_ascii=False))}</code> · by hops <code>"
+            f"{esc(json.dumps(rtt_neg_r.get('by_hops') or {}, ensure_ascii=False))}</code> · by pivot chain <code>"
+            f"{esc(json.dumps(rtt_neg_r.get('by_pivot_chain') or {}, ensure_ascii=False))}</code> · type stats <code>"
+            f"{esc(json.dumps(rtt_neg_r.get('type_stats') or {}, ensure_ascii=False))}</code> · hop stats <code>"
+            f"{esc(json.dumps(rtt_neg_r.get('hop_stats') or {}, ensure_ascii=False))}</code>.</p>"
+        )
     if rtt_per_doc:
-        parts.append("<table class='edits'><tr><th>doc_id</th><th>lang</th><th>requested</th><th>generated</th>"
-                     "<th>shortfall</th><th>attempts</th><th>skip reasons</th><th>pivots</th><th>record ids</th></tr>")
+        if rtt_typed_reader:
+            parts.append("<table class='edits'><tr><th>doc_id</th><th>lang</th><th>requested</th><th>generated</th>"
+                         "<th>shortfall</th><th>attempts</th><th>skip reasons</th><th>pivots</th><th>pivot chains</th>"
+                         "<th>by type</th><th>by hops</th><th>record ids</th></tr>")
+        else:
+            parts.append("<table class='edits'><tr><th>doc_id</th><th>lang</th><th>requested</th><th>generated</th>"
+                         "<th>shortfall</th><th>attempts</th><th>skip reasons</th><th>pivots</th><th>record ids</th></tr>")
         for did, st in sorted(rtt_per_doc.items()):
-            parts.append(f"<tr><td><code>{esc(did)}</code></td><td>{esc(st.get('lang'))}</td>"
-                         f"<td>{st.get('requested', 0)}</td><td>{st.get('generated', 0)}</td>"
-                         f"<td>{st.get('shortfall', 0)}</td><td>{st.get('attempts_total', 0)}</td>"
-                         f"<td>{esc(json.dumps(st.get('skip_counts') or {}, ensure_ascii=False))}</td>"
-                         f"<td>{esc(json.dumps(st.get('pivot_counts') or {}, ensure_ascii=False))}</td>"
-                         f"<td>{esc(', '.join(st.get('record_ids') or []))}</td></tr>")
+            base_cells = (
+                f"<tr><td><code>{esc(did)}</code></td><td>{esc(st.get('lang'))}</td>"
+                f"<td>{st.get('requested', 0)}</td><td>{st.get('generated', 0)}</td>"
+                f"<td>{st.get('shortfall', 0)}</td><td>{st.get('attempts_total', 0)}</td>"
+                f"<td>{esc(json.dumps(st.get('skip_counts') or {}, ensure_ascii=False))}</td>"
+                f"<td>{esc(json.dumps(st.get('pivot_counts') or {}, ensure_ascii=False))}</td>"
+            )
+            if rtt_typed_reader:
+                base_cells += (
+                    f"<td>{esc(json.dumps(st.get('pivot_chain_counts') or {}, ensure_ascii=False))}</td>"
+                    f"<td>{esc(json.dumps(st.get('by_type') or {}, ensure_ascii=False))}</td>"
+                    f"<td>{esc(json.dumps(st.get('by_hops') or {}, ensure_ascii=False))}</td>"
+                )
+            parts.append(base_cells + f"<td>{esc(', '.join(st.get('record_ids') or []))}</td></tr>")
         parts.append("</table>")
     parts.append("<div class='note'><b>Roles.</b> Source role <code>anchor</code> = English anchor article (only when source lang is en). "
                  "Non-English sources are <code>human</code> (Wikipedia translation) or <code>better</code> (LLM minimal-edit improvement against the English anchor). "
@@ -4517,7 +4648,14 @@ def render_triplets_reader(out_dir: Path) -> Path:
             e = errs_src[0] if errs_src else {}
             gold = scores_src
             if rtt_neg is not None:
-                weight_txt = f"RTT pivot {esc(rtt_neg.get('pivot'))} · pending audit (no typed MQM errors/scores)"
+                if "rtt_type" in rtt_neg or "pivot_chain" in rtt_neg:
+                    weight_txt = (
+                        f"RTT {esc(rtt_neg.get('rtt_type'))} hops={esc(rtt_neg.get('hops'))} "
+                        f"chain={'→'.join(str(p) for p in (rtt_neg.get('pivot_chain') or []))} · "
+                        "pending audit (no typed MQM errors/scores)"
+                    )
+                else:
+                    weight_txt = f"RTT pivot {esc(rtt_neg.get('pivot'))} · pending audit (no typed MQM errors/scores)"
                 meta_txt = (f"negative row <code>{esc(t['negative_record_id'])}</code> · RTT pending-audit negative "
                             f"(no typed error span/weight) · ")
             else:
