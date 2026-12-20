@@ -44,9 +44,6 @@ _WORD_RE = re.compile(r"\S+")
 _ALPHA_RE = re.compile(r"^[^\W\d_]+$", re.UNICODE)
 _LATIN_UPPER = "A-ZÀ-ÖØ-Þ"
 _UPPER = "A-ZÀ-ÖØ-ÞА-ЯЁ"
-_ENTITY_RE = re.compile(
-    rf"[{_UPPER}][\w'’\-]+(?:\s+(?:[{_UPPER}][\w'’\-]+|of|the|and|de|van|von|der|da|del|la)){{0,3}}"
-)
 
 
 def has_cjk(text: str) -> bool:
@@ -193,43 +190,421 @@ def prose_ratio(text: str) -> float:
     return (prose / total) if total else 0.0
 
 
-# Common capitalised function words / sentence adverbs that are not named entities.
-_ENTITY_STOPWORDS = {
-    "Þegar", "Hann", "Hún", "Þeir", "Þær", "Það", "Þessi", "Þetta", "Eins", "Auk", "Með", "Eftir",
-    "Frá", "Árið", "Fyrir", "Einnig", "Síðan", "Áður", "Allt", "Bæði", "Aðeins", "Flestir", "Annar",
-    "Önnur", "Fyrsti", "Fyrsta", "Seint", "Nú", "Hér", "Þar", "Svo", "En", "Og", "Sem", "Til", "Við",
-    "Yfir", "Undir", "Milli", "Innan", "Utan", "Samkvæmt", "Samt", "Hjá", "Gegnum", "Rétt", "Nokkrir",
-    "Nokkur", "Margir", "Mikill", "Lítill", "Stór", "Hæsti", "Lægsti", "Mikilfenglegast", "Loks", "Aftur",
-    "Saman", "Oft", "Stundum", "Aldrei", "Bara", "Einn", "Ein", "Eitt", "The", "This", "That", "These",
-    "Those", "When", "While", "However", "Also", "In", "On", "At", "By", "For", "From", "With", "And",
-    "But", "Or", "As", "It", "He", "She", "They", "We", "You", "His", "Her", "Their", "Its", "A", "An",
+# Strict deterministic ne_swap policy (P1-3). This is a deterministic heuristic proper-name
+# filter, NOT a full NER system: capitalized-token shape + multilingual function/common-word
+# lexicons + script/length bounds. Public helpers are reused by the generator and validator.
+NE_SWAP_STRICT_POLICY = "strict_v1"
+NE_SWAP_STRICT_NOTE = "proper-name entity replaced by a different entity"
+ENTITY_MAX_TOKENS = 4
+ENTITY_MAX_CHARS = 45
+
+# Internal particles are allowed ONLY lowercase between two capitalized name tokens.
+# Leading/trailing particles are rejected (e.g. "Blinder and", "Production of", "Préparer la").
+_ENTITY_PARTICLES = {
+    "of", "the", "and", "de", "von", "van", "der", "den", "da", "do", "dos", "das", "di",
+    "du", "des", "la", "le", "les", "el", "al", "del", "della", "delle", "dei", "degli",
+    "y", "e", "und", "zu", "zum", "zur", "am", "im", "ten", "ter", "dem",
 }
+
+# Lowercase function words / sentence adverbs / determiners / pronouns that cannot be a
+# substantive token of a strict proper-name entity.
+_ENTITY_STOPWORDS_LOWER = {
+    # Icelandic capitalized sentence adverbs from the existing pilot lexicon
+    "þegar", "hann", "hún", "þeir", "þær", "það", "þessi", "þetta", "eins", "auk", "með",
+    "eftir", "frá", "árið", "fyrir", "einnig", "síðan", "áður", "allt", "bæði", "aðeins",
+    "flestir", "annar", "önnur", "fyrsti", "fyrsta", "seint", "nú", "hér", "þar", "svo",
+    "en", "og", "sem", "til", "við", "yfir", "undir", "milli", "innan", "utan", "samkvæmt",
+    "samt", "hjá", "gegnum", "rétt", "nokkrir", "nokkur", "margir", "mikill", "lítill",
+    "stór", "hæsti", "lægsti", "mikilfenglegast", "loks", "aftur", "saman", "oft",
+    "stundum", "aldrei", "bara", "einn", "ein", "eitt",
+    # English
+    "the", "this", "that", "these", "those", "when", "while", "however", "also", "in", "on",
+    "at", "by", "for", "from", "with", "and", "but", "or", "as", "it", "he", "she", "they",
+    "we", "you", "his", "her", "their", "its", "a", "an", "thus", "then", "there", "here",
+    "no", "not", "if", "of", "to", "into", "than", "so", "such", "many", "most", "some",
+    "all", "one", "two", "three", "first", "second", "third", "during", "after", "before",
+    "later", "earlier", "meanwhile", "only", "even", "who", "whom", "whose", "which", "what",
+    "where", "why", "how", "because", "although", "though", "since", "until", "upon", "per",
+    # French
+    "le", "les", "un", "une", "et", "ou", "mais", "dans", "sur", "sous", "avec", "sans",
+    "pour", "par", "au", "aux", "ce", "cet", "cette", "ces", "qui", "que", "quoi",
+    "dont", "où", "quand", "si", "comme", "plus", "moins", "très", "tout", "tous", "toute",
+    "toutes", "elle", "il", "ils", "elles", "nous", "vous", "je", "tu", "son", "sa", "ses",
+    "leur", "leurs", "cependant", "toutefois", "ainsi", "donc", "alors", "puis", "aussi",
+    "encore", "déjà", "ne", "se", "me", "te", "à", "été", "être", "avoir", "fait", "faire",
+    "peut", "doit", "selon", "entre", "vers", "chez", "depuis", "pendant", "avant", "après",
+    "contre", "des", "du",
+    # German
+    "der", "die", "das", "den", "dem", "eine", "eines", "einem", "einer", "einen",
+    "oder", "aber", "wenn", "als", "wie", "wo", "was", "wer", "mit", "von", "zu", "zur",
+    "zum", "aus", "bei", "nach", "vor", "über", "unter", "zwischen", "durch", "für",
+    "gegen", "ohne", "um", "ist", "sind", "war", "waren", "wird", "werden", "hat", "haben",
+    "sich", "nicht", "auch", "nur", "noch", "schon", "während", "jedoch", "deshalb",
+    "darum", "diese", "dieser", "dieses", "diesen", "denen", "deren", "man", "er", "sie",
+    "es", "wir", "ihr", "ich", "sein", "seine", "seinen", "ihre", "ihren", "kein",
+    "keine",
+    # Portuguese
+    "o", "os", "uma", "uns", "umas", "do", "da", "dos", "em", "na", "nos", "nas", "por", "pelo", "pela", "pelos", "pelas", "para", "com", "sobre", "como", "quando", "enquanto", "porém", "quem", "onde", "não",
+    "muito", "muita", "muitos", "muitas", "menos", "todo", "toda", "todos", "todas",
+    "esta", "este", "estes", "estas", "esse", "essa", "esses", "essas", "seu", "sua",
+    "seus", "suas", "ao", "aos", "às", "também", "além", "assim", "então", "depois",
+    "antes", "após", "desde", "até", "contra", "sob", "são", "foi", "foram", "ser",
+    "estar", "tem", "têm", "ele", "ela", "eles", "elas", "nós", "eu", "você",
+    # Spanish
+    "el", "la", "los", "las", "unos", "unas", "del", "y", "u", "al", "con", "sin", "cuando",
+    "mientras", "pero", "sino", "quien", "quienes", "donde", "muy", "más", "estos", "ese", "esa", "esos", "esas", "su", "sus", "mi",
+    "mis", "tus", "lo", "ya", "además", "así", "entonces", "después",
+    "hasta", "bajo", "fue", "fueron", "tiene", "tienen", "él", "ella",
+    "ellos", "ellas", "nosotros", "yo", "tú",
+    # Russian
+    "и", "в", "во", "не", "на", "но", "что", "как", "он", "она", "они", "мы", "вы", "я",
+    "ты", "с", "со", "по", "к", "ко", "у", "о", "об", "от", "до", "за", "из", "для",
+    "без", "при", "над", "под", "про", "через", "между", "если", "когда", "пока", "хотя",
+    "чтобы", "или", "либо", "а", "же", "бы", "ли", "это", "этот", "эта", "эти", "тот",
+    "та", "те", "все", "всё", "уже", "ещё", "также", "только", "его", "её", "их", "был",
+    "была", "было", "были", "есть", "быть", "может", "можно", "нужно", "так", "там",
+    "здесь", "где", "почему", "потому", "поэтому", "затем", "после", "перед", "среди",
+    "около", "более", "менее", "очень", "сам", "сама", "само", "сами", "свой", "своя",
+    "свои",
+}
+# Keep the historical capitalised stopword set for anchored.py compatibility.
+_ENTITY_STOPWORDS = {w[:1].upper() + w[1:] for w in _ENTITY_STOPWORDS_LOWER if w}
+
+# Frequent ordinary/common words (nouns, adjectives, verbs, months/days, nationalities, generic
+# titles/institution words) that are not proper names on their own. Multiword names need at least
+# one substantive token outside this lexicon and outside _ENTITY_STOPWORDS_LOWER.
+_COMMON_NON_ENTITY_WORDS = {
+    # English
+    "january", "february", "march", "april", "may", "june", "july", "august", "september",
+    "october", "november", "december", "monday", "tuesday", "wednesday", "thursday", "friday",
+    "saturday", "sunday", "english", "french", "german", "portuguese", "spanish", "chinese",
+    "japanese", "russian", "american", "british", "european", "african", "asian", "indian",
+    "italian", "polish", "ukrainian", "israeli", "first", "second", "third", "fourth",
+    "fifth", "new", "old", "north", "south", "east", "west", "government", "police", "army",
+    "navy", "war", "world", "state", "university", "institute", "committee", "company",
+    "ministry", "court", "party", "union", "council", "bureau", "department", "society",
+    "association", "organization", "organisation", "production", "poetry", "earth",
+    "history", "making", "modern", "book", "title", "report", "study", "research", "system",
+    "model", "market", "price", "value", "rate", "public", "good", "goods", "example",
+    "function", "positive", "negative", "economist", "economists", "theory", "concept",
+    "change", "increase", "decrease", "result", "results", "effect", "effects", "level",
+    "point", "points", "part", "parts", "form", "forms", "type", "types", "kind", "time",
+    "times", "year", "years", "day", "days", "week", "weeks", "month", "months", "century",
+    "centuries", "people", "person", "man", "woman", "child", "children", "country",
+    "countries", "city", "cities", "place", "places", "area", "areas", "case", "cases",
+    "fact", "facts", "group", "groups", "number", "numbers", "line", "lines", "side",
+    "sides", "end", "ends", "start", "beginning", "process", "processes", "method",
+    "methods", "problem", "problems", "question", "answer", "idea", "ideas", "reason",
+    "reasons", "difference", "differences", "figure", "figures", "studies", "essays",
+    "heartbeat", "structure", "manual", "prosody", "ear", "deaths", "measles", "web",
+    "systematically", "poet", "unlocking", "press", "ed", "co", "ltd", "black",
+    # French
+    "préparer", "préparation", "salade", "demande", "puissance", "disponible", "limitée",
+    "réalité", "monde", "entreprise", "entreprises", "mesure", "poésie", "ouvrage", "thèse",
+    "économiste", "société", "coût", "coûts", "histoire", "guerre", "état", "internet",
+    "livre", "livres", "théorie", "changement", "augmentation", "diminution", "résultat",
+    "résultats", "effet", "niveau", "partie", "exemple", "exemples", "liste", "tableau",
+    "temps", "année", "années", "jour", "jours", "homme", "femme",
+    "personne", "personnes", "pays", "ville", "villes", "université", "groupe", "groupes",
+    "problème", "problèmes", "réponse", "idée", "raison", "différence",
+    # Portuguese / Spanish
+    "figura", "febre", "lei", "historia", "história", "tirania", "oriental", "holocausto",
+    "guerra", "mundo", "país", "pais", "cidade", "cidades", "universidade", "universidad",
+    "sociedade", "sociedad", "governo", "gobierno", "estado", "produção", "producción",
+    "custos", "costos", "custo", "costo", "preço", "precio", "valor", "valores", "mercado",
+    "empresa", "empresas", "grupo", "grupos", "parte", "partes", "forma", "formas", "tipo",
+    "tipos", "exemplo", "ejemplo", "exemplos", "ejemplos", "número", "numero", "números",
+    "numeros", "século", "siglo", "séculos", "siglos", "arte", "poesia", "poesía", "livro",
+    "libro", "livros", "libros", "teoria", "teoría", "conceito", "concepto", "mudança",
+    "cambio", "aumento", "disminución", "diminuição", "resultado", "resultados", "efeito",
+    "efecto", "nivel", "nível", "ponto", "punto", "linha", "línea", "tempo", "tiempo",
+    "ano", "año", "anos", "años", "dia", "día", "dias", "días", "homem", "hombre", "mulher",
+    "mujer", "pessoa", "persona", "pessoas", "personas", "grenze", "flugzeug", "amerikaner",
+    "plutonen", "pensando", "terre", "norte", "acampamento",
+    # German
+    "gehorsam", "produktionshallen", "fixkosten", "kostenfunktion", "kapazitätsstufe",
+    "kosteneinsatz", "grenzkosten", "durchschnittskosten", "preis", "preises", "folgenden",
+    "rohstoffe", "amtszeit", "aspekt", "kampf", "weltordnung", "schriftsteller",
+    "überlegenheit", "gewicht", "herausforderung", "geschichte", "englischen", "aufbau",
+    "bausteine", "investitionen", "personal", "rolle", "forschungsschwerpunkt",
+    "funktionsweisen", "kalten", "krieges", "vormonsunexpedition", "kosten", "ausgaben",
+    "einnahmen", "produktion", "wirtschaft", "gesellschaft", "staat", "regierung", "markt",
+    "unternehmen", "gruppe", "teil", "typ", "beispiel", "tabelle", "zeit", "jahr",
+    "jahre", "tag", "tage", "mensch", "menschen", "land", "länder", "stadt", "städte",
+    "universität", "frage", "antwort", "idee", "grund", "unterschied", "buch",
+    "bücher", "theorie", "konzept", "änderung", "anstieg", "rückgang", "ergebnis",
+    "ergebnisse", "wirkung", "punkt", "linie",
+    # Russian
+    "кровавые", "западного", "горного", "книга", "книги", "война", "войны", "история",
+    "истории", "государство", "государства", "мир", "человек", "люди", "время", "год",
+    "года", "годы", "город", "города", "страна", "страны", "работа", "работы", "жизнь",
+    "власть", "право", "общество", "экономика", "производство", "издержки", "издержек",
+    "цена", "цены", "рынок", "компания", "компании", "группа", "группы", "часть", "части",
+    "форма", "формы", "тип", "типы", "пример", "примеры", "список", "таблица", "период",
+    "век", "века", "день", "дня", "дни", "месяц", "месяцы", "университет", "университета",
+    "университеты", "проблема", "вопрос", "ответ", "идея", "причина", "различие",
+    "результат", "результаты", "эффект", "уровень", "точка", "линия", "теория",
+    "концепция", "изменение", "рост", "снижение",
+}
+
+_ROMAN_NUMERALS = {
+    "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "XIII", "XIV",
+    "XV", "XVI", "XVII", "XVIII", "XIX", "XX", "XXI", "XXII", "XXIII", "XXIV", "XXV",
+    "XXVI", "XXVII", "XXVIII", "XXIX", "XXX",
+}
+_CANDIDATE_TOKEN_RE = re.compile(r"[^\W\d_][\w'’\-]*", re.UNICODE)
+
+
+def _char_script(ch: str) -> str | None:
+    if not ch.isalpha():
+        return None
+    code = ord(ch)
+    if 0x0400 <= code <= 0x052F or code in (0x0401, 0x0451):
+        return "cyrillic"
+    if ("A" <= ch <= "Z") or ("a" <= ch <= "z") or 0x00C0 <= code <= 0x024F:
+        return "latin"
+    return None
+
+
+def _token_script(token: str) -> str | None:
+    scripts = {_char_script(ch) for ch in token if ch.isalpha()}
+    scripts.discard(None)
+    if len(scripts) != 1:
+        return None
+    return next(iter(scripts))
+
+
+def _is_acronym_token(token: str) -> bool:
+    if not (2 <= len(token) <= 8) or token in _ROMAN_NUMERALS:
+        return False
+    if not token[0].isalpha():
+        return False
+    letters = [ch for ch in token if ch.isalpha()]
+    if len(letters) < 2:
+        return False
+    if not all(ch.isupper() for ch in letters):
+        return False
+    if any(not (ch.isupper() or ch.isdigit() or ch in "'’-") for ch in token):
+        return False
+    return _token_script(token) is not None
+
+
+def _is_name_token(token: str) -> bool:
+    if len(token) < 2 or not token[0].isalpha() or not token[0].isupper():
+        return False
+    script = _token_script(token)
+    if script is None:
+        return False
+    for i, ch in enumerate(token):
+        if ch.isalpha():
+            if _char_script(ch) != script:
+                return False
+            continue
+        if ch in "'’-":
+            if i == 0 or i == len(token) - 1:
+                return False
+            if not token[i + 1].isalpha() or not token[i + 1].isupper():
+                return False
+            continue
+        return False
+    # Notation/junk shape (e.g. CMg, XVe, TCn): two+ capitals followed by lowercase suffix.
+    if len(token) >= 3 and token[:2].isupper() and token[2:].islower():
+        return False
+    # All-caps tokens are acronyms only (handled by _is_acronym_token, incl. Roman-numeral guard).
+    if all(ch.isupper() for ch in token):
+        return False
+    return True
+
+
+def _strict_entity_problems(text: Any) -> list[str]:
+    """Reasons why ``text`` is not a strict proper-name entity (empty list if valid)."""
+    problems: list[str] = []
+    if not isinstance(text, str) or not text:
+        return ["empty or non-string"]
+    if has_cjk(text):
+        return ["contains CJK"]
+    if text != text.strip() or "  " in text:
+        return ["leading/trailing/double whitespace"]
+    if any(ch.isspace() and ch != " " for ch in text):
+        return ["contains line break/tab"]
+    if len(text) > ENTITY_MAX_CHARS:
+        problems.append(f"too long ({len(text)} > {ENTITY_MAX_CHARS} chars)")
+    parts = text.split(" ")
+    if len(parts) > ENTITY_MAX_TOKENS:
+        problems.append(f"too many tokens ({len(parts)} > {ENTITY_MAX_TOKENS})")
+    if any(not p for p in parts):
+        return ["empty token"]
+    scripts: set[str] = set()
+    substantive = 0
+    strong = 0
+    for idx, part in enumerate(parts):
+        low = part.casefold()
+        if part in _ENTITY_PARTICLES:
+            if idx == 0 or idx == len(parts) - 1:
+                problems.append(f"leading/trailing particle {part!r}")
+            continue
+        if _is_acronym_token(part):
+            substantive += 1
+            strong += 1
+            scripts.add(str(_token_script(part)))
+            continue
+        if not _is_name_token(part):
+            problems.append(f"token {part!r} is not proper-name shape")
+            continue
+        substantive += 1
+        scripts.add(str(_token_script(part)))
+        if low in _ENTITY_STOPWORDS_LOWER:
+            problems.append(f"stopword/function token {part!r}")
+        elif low not in _COMMON_NON_ENTITY_WORDS:
+            strong += 1
+    if substantive == 0:
+        problems.append("no substantive name token")
+    elif strong == 0:
+        problems.append("no substantive non-stopword/non-common token")
+    if len(scripts) > 1:
+        problems.append(f"mixed scripts {sorted(scripts)}")
+    if not scripts and not problems:
+        problems.append("missing script")
+    return problems
+
+
+def is_strict_named_entity(text: str) -> bool:
+    """True if ``text`` passes the deterministic strict proper-name heuristic (not a full NER)."""
+    return not _strict_entity_problems(text)
+
+
+def _entity_tokens(text: str) -> list[str]:
+    return text.split(" ")
+
+
+def _entity_shape(text: str) -> str:
+    tokens = _entity_tokens(text)
+    if len(tokens) == 1:
+        return "acronym" if _is_acronym_token(tokens[0]) else "single"
+    return "multi"
+
+
+def _normalized_entity_tokens(text: str) -> set[str]:
+    return {tok.casefold() for tok in re.findall(r"[^\W_]+", text.casefold(), re.UNICODE)}
+
+
+def strict_ne_swap_problems(original: str, replacement: str) -> list[str]:
+    """Reasons a strict ne_swap original/replacement pair is invalid (empty list if valid)."""
+    problems: list[str] = []
+    for label, val in (("original", original), ("replacement", replacement)):
+        if not isinstance(val, str) or not val:
+            problems.append(f"{label} empty/non-string")
+            continue
+        val_probs = _strict_entity_problems(val)
+        if val_probs:
+            problems.append(f"{label} not strict named entity: {'; '.join(val_probs)}")
+    if problems:
+        return problems
+    if original == replacement or original.casefold() == replacement.casefold():
+        problems.append("case-variant/equal pair")
+    if original.casefold() in replacement.casefold() or replacement.casefold() in original.casefold():
+        problems.append("substring pair")
+    shared = sorted(_normalized_entity_tokens(original) & _normalized_entity_tokens(replacement))
+    if shared:
+        problems.append(f"shared normalized token(s): {shared}")
+    shape_a, shape_b = _entity_shape(original), _entity_shape(replacement)
+    if shape_a != shape_b:
+        problems.append(f"not comparable shape: {shape_a} vs {shape_b}")
+    else:
+        tok_a, tok_b = len(_entity_tokens(original)), len(_entity_tokens(replacement))
+        if shape_a == "multi" and abs(tok_a - tok_b) > 1:
+            problems.append(f"not comparable token count: {tok_a} vs {tok_b}")
+        if shape_a == "acronym" and abs(tok_a - tok_b) != 0:
+            problems.append("not comparable acronym token count")
+    len_a, len_b = len(original), len(replacement)
+    if max(len_a, len_b) / min(len_a, len_b) > 2.0:
+        problems.append(f"not comparable length: {len_a} vs {len_b} chars")
+    script_a, script_b = _token_script(original), _token_script(replacement)
+    if script_a != script_b:
+        problems.append(f"cross-script pair: {script_a} vs {script_b}")
+    return problems
+
+
+def entities_comparable(original: str, replacement: str) -> bool:
+    """True if both strict entities have comparable shape and no shared/case/substring overlap."""
+    return not strict_ne_swap_problems(original, replacement)
+
+
+def _token_boundary_ok(sentence: str, start: int, end: int) -> bool:
+    if start > 0 and (sentence[start - 1].isalnum() or sentence[start - 1] in "._'’-"):
+        return False
+    if end < len(sentence) and (sentence[end].isalnum() or sentence[end] == "_"):
+        return False
+    return True
 
 
 def _entity_spans(text: str) -> list[tuple[int, int, str]]:
-    """Heuristic named-entity spans: capitalised word sequences (1-4 words) in prose sentences."""
+    """Strict heuristic named-entity spans in eligible prose sentences.
+
+    Rejects CJK-containing sentences/spans, sentence-initial single capitalised words, common /
+    function words, leading/trailing particles, bare common words before digits, long clauses
+    (>4 tokens or >45 chars), mixed scripts and mixed-CJK text. No model/NER calls.
+    """
+    if not isinstance(text, str) or not text or has_cjk(text):
+        return []
     ents: list[tuple[int, int, str]] = []
     for sent in _eligible_sents(text, min_words=6):
         st = sent.text
-        for m in _ENTITY_RE.finditer(st):
-            s0 = m.start()
-            # Must start at a token boundary: skip matches inside dotted abbreviations ("Phil" in
-            # "D.Phil."), hyphenated tokens or words/numbers.
-            if s0 > 0 and (st[s0 - 1].isalnum() or st[s0 - 1] in "._'’-"):
+        if has_cjk(st):
+            continue
+        toks = [(m.start(), m.end(), m.group()) for m in _CANDIDATE_TOKEN_RE.finditer(st)]
+        i = 0
+        while i < len(toks):
+            ts, te, raw = toks[i]
+            if not _token_boundary_ok(st, ts, te) or not (
+                _is_name_token(raw) or _is_acronym_token(raw)
+            ):
+                i += 1
                 continue
-            # Trailing dotted abbreviation fragment ("D." / "W." / "s.s.") is not an entity.
-            val = m.group().strip()
-            if not val or len(val) < 3 or val.endswith("."):
-                continue
-            # A single capitalised word at sentence start is usually just sentence case.
-            if s0 == 0 and " " not in val:
-                continue
-            if " " not in val and (val in _ENTITY_STOPWORDS or val.lower() in _ENTITY_STOPWORDS):
-                continue
-            # Hyphenated single tokens ("U-laga", "Mið-") are terms/prefixes, not named entities.
-            if " " not in val and "-" in val:
-                continue
-            ents.append((sent.start + s0, sent.start + s0 + len(val), val))
+            run = [(ts, te, raw)]
+            j = i + 1
+            while j < len(toks):
+                ps, pe, praw = toks[j]
+                if st[run[-1][1]:ps] != " ":
+                    break
+                if _is_name_token(praw) or _is_acronym_token(praw):
+                    run.append((ps, pe, praw))
+                    j += 1
+                    continue
+                if praw in _ENTITY_PARTICLES:
+                    # One or more consecutive lowercase particles are allowed only between two
+                    # capitalized name/acronym tokens (e.g. "Rio de la Plata", "Bank of America").
+                    k = j
+                    while k < len(toks) and toks[k][2] in _ENTITY_PARTICLES:
+                        if k > j and st[toks[k - 1][1]:toks[k][0]] != " ":
+                            break
+                        k += 1
+                    if (
+                        k > j and k < len(toks)
+                        and st[toks[k - 1][1]:toks[k][0]] == " "
+                        and (_is_name_token(toks[k][2]) or _is_acronym_token(toks[k][2]))
+                    ):
+                        run.extend(toks[j:k])
+                        j = k
+                        continue
+                break
+            run_text = st[run[0][0]:run[-1][1]]
+            valid = is_strict_named_entity(run_text)
+            if valid and len(run) == 1:
+                # A single capitalised word at sentence start is usually just sentence case.
+                prefix = st[:run[0][0]]
+                at_sentence_start = not prefix.strip(_SENT_STARTS + " \t")
+                if at_sentence_start:
+                    valid = False
+            if valid:
+                tail = st[run[-1][1]:]
+                if re.match(r"\s+\d", tail):
+                    valid = False
+                if run[0][0] > 0 and st[run[0][0] - 1].isdigit():
+                    valid = False
+            if valid:
+                ents.append((sent.start + run[0][0], sent.start + run[-1][1], run_text))
+            i = max(j, i + 1)
     ents.sort(key=lambda x: (x[0], -(x[1] - x[0])))
     out: list[tuple[int, int, str]] = []
     for s, e, v in ents:
@@ -240,7 +615,7 @@ def _entity_spans(text: str) -> list[tuple[int, int, str]]:
 
 
 def extract_entities(text: str) -> list[str]:
-    """Public helper: heuristic entity strings found in a text."""
+    """Public helper: strict heuristic proper-name entity strings found in a text."""
     return [v for _, _, v in _entity_spans(text)]
 
 
@@ -313,22 +688,34 @@ def op_ne_swap(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str,
     ents = _entity_spans(text)
     if not ents:
         return None
+    raw_pool = ctx.get("entity_pool")
+    raw_pool = raw_pool if isinstance(raw_pool, list) else []
     rng.shuffle(ents)
     for s, e, val in ents:
-        others = [v for (s2, e2, v) in ents if v != val and not (s2 < e and s < e2)]
-        pool = others if others else [v for v in ctx.get("entity_pool", []) if v != val]
-        if not pool:
+        if not is_strict_named_entity(val):
             continue
-        repl = rng.choice(pool)
-        # Avoid a no-op or turning an entity into a substring of itself.
-        if repl == val or repl.lower() == val.lower():
+        # Only the cross-document entity pool is used: never swap with another entity from the
+        # same document/own sentence, and ignore invalid/non-comparable pool candidates.
+        valid_pool: list[str] = []
+        seen: set[str] = set()
+        for cand in raw_pool:
+            if not isinstance(cand, str) or cand in seen:
+                continue
+            if not is_strict_named_entity(cand):
+                continue
+            if strict_ne_swap_problems(val, cand):
+                continue
+            seen.add(cand)
+            valid_pool.append(cand)
+        if not valid_pool:
             continue
+        repl = rng.choice(valid_pool)
         new_text = text[:s] + repl + text[e:]
         err = make_error(
             "accuracy", "mistranslation", "major", s, s + len(repl), repl,
             perturbation="ne_swap",
             original_span_text=val,
-            note="named entity replaced by a different entity",
+            note=NE_SWAP_STRICT_NOTE,
             source_inspiration="SMAUG transf-swp-ne; DEMETR 9 replaced named entity",
         )
         return new_text, err

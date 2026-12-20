@@ -85,6 +85,7 @@ from .llm_perturb import (
     validate_perturb_verify_payload,
 )
 from .perturb import (
+    NE_SWAP_STRICT_POLICY,
     PERTURBATIONS,
     apply_perturbation,
     extract_entities,
@@ -528,10 +529,17 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
     mcfg = cfg["multi_perturbation"]
     if not isinstance(mcfg, dict):
         raise ValueError("config.multi_perturbation must be a JSON object")
-    allowed_mkeys = {"enabled", "counts", "strength_tiers", "ops", "seed", "count", "min_errors", "max_errors"}
+    allowed_mkeys = {"enabled", "counts", "strength_tiers", "ops", "seed", "count", "min_errors", "max_errors", "ne_swap_policy"}
     bad_mkeys = sorted(set(mcfg) - allowed_mkeys)
     if bad_mkeys:
         raise ValueError(f"unknown multi_perturbation config key(s): {bad_mkeys}")
+    if "ne_swap_policy" in raw_mcfg:
+        nsp = mcfg.get("ne_swap_policy")
+        if nsp != NE_SWAP_STRICT_POLICY:
+            raise ValueError(
+                f"multi_perturbation.ne_swap_policy must be {NE_SWAP_STRICT_POLICY!r} (only allowed value), got {nsp!r}"
+            )
+        mcfg["ne_swap_policy"] = NE_SWAP_STRICT_POLICY
     menabled = mcfg.get("enabled", False)
     if not isinstance(menabled, bool):
         raise ValueError("multi_perturbation.enabled must be a boolean")
@@ -1179,6 +1187,12 @@ def _build_single_negative_row(
     wc = max(1, word_count(new_text))
     spec = PERTURBATIONS[op]
     rid = f"{aid}:{lang}:{tier}:neg_{op}"
+    provenance: dict[str, Any] = {
+        "generator": "deterministic", "op": op, "seed_key": seed_key, "base_tier": tier,
+        "base_record_id": base["record_id"], "research": spec["research"], "note": spec["description"],
+    }
+    if op == "ne_swap":
+        provenance["ne_swap_policy"] = NE_SWAP_STRICT_POLICY
     return {
         **_article_fields({"anchor_id": aid, "topic": base["topic"], "docs": {lang: {
             "doc_id": doc_id, "title": base["title"], "url": base["url"],
@@ -1193,10 +1207,7 @@ def _build_single_negative_row(
             "label_status": "gold_by_construction", "errors": [err], "scores": score_errors([err], wc),
             "note": f"Deterministic {op} perturbation of {base['record_id']} ({spec['mqm']}, {spec['severity']}); gold by construction.",
         },
-        "provenance": {
-            "generator": "deterministic", "op": op, "seed_key": seed_key, "base_tier": tier,
-            "base_record_id": base["record_id"], "research": spec["research"], "note": spec["description"],
-        },
+        "provenance": provenance,
         "schema_version": SCHEMA_VERSION,
     }
 
@@ -1395,6 +1406,7 @@ def build_multi_negative_rows(
     config_info = {
         "enabled": enabled, "count": int(mcfg["count"]), "min_errors": min_e, "max_errors": max_e,
         "ops": ops_pool, "seed": mseed,
+        **({"ne_swap_policy": mcfg["ne_swap_policy"]} if "ne_swap_policy" in mcfg else {}),
     }
     base_ids = [str(b["record_id"]) for b in base_rows]
     info: dict[str, Any] = {
@@ -1488,6 +1500,16 @@ def build_multi_negative_rows(
             seq_by_base[bid] += 1
             rid = f"{aid}:{lang}:{tier}:multi_{seq_by_base[bid]}_{'+'.join(ops_chosen)}"
             op_label = "+".join(ops_chosen)
+            provenance_multi: dict[str, Any] = {
+                "generator": "deterministic_multi", "ops": list(ops_chosen), "n_injected_errors": k,
+                "seed_key": rng_seed, "visit": pass_no, "attempt": attempt, "base_tier": tier,
+                "base_record_id": base["record_id"],
+                "research": [PERTURBATIONS[o]["research"] for o in ops_chosen],
+                "note": "Sequential composition with unchanged-prefix/suffix span mapping; attempts touching a "
+                        "previous error span or overlapping were rejected and retried.",
+            }
+            if "ne_swap" in ops_chosen:
+                provenance_multi["ne_swap_policy"] = NE_SWAP_STRICT_POLICY
             row = {
                 **_article_fields({"anchor_id": aid, "topic": base["topic"], "docs": {lang: {
                     "doc_id": base["doc_id"], "title": base["title"], "url": base["url"],
@@ -1504,14 +1526,7 @@ def build_multi_negative_rows(
                             f"distinct ops ({op_label}); gold errors mapped to final spans with no overlapping spans; "
                             "gold by construction.",
                 },
-                "provenance": {
-                    "generator": "deterministic_multi", "ops": list(ops_chosen), "n_injected_errors": k,
-                    "seed_key": rng_seed, "visit": pass_no, "attempt": attempt, "base_tier": tier,
-                    "base_record_id": base["record_id"],
-                    "research": [PERTURBATIONS[o]["research"] for o in ops_chosen],
-                    "note": "Sequential composition with unchanged-prefix/suffix span mapping; attempts touching a "
-                            "previous error span or overlapping were rejected and retried.",
-                },
+                "provenance": provenance_multi,
                 "schema_version": SCHEMA_VERSION,
             }
             generated_rows.append(row)
@@ -1665,6 +1680,7 @@ def _attempt_counts_multi_combo(
                 "seed_key": rng_seed, "attempt": attempt, "base_tier": tier,
                 "base_record_id": base["record_id"], "selection": "counts",
                 "mode": "all" if value == "all" else "numeric",
+                **({"ne_swap_policy": NE_SWAP_STRICT_POLICY} if "ne_swap" in combo else {}),
                 "research": [PERTURBATIONS[o]["research"] for o in combo],
                 "note": "Sequential composition in canonical ops order with unchanged-prefix/suffix span "
                         "mapping; conflicting/overlapping attempts rejected and retried with bounded "
@@ -1706,6 +1722,8 @@ def build_counts_negative_rows(
     counts_cfg = {str(k): mcfg["counts"][k] for k in sorted(mcfg["counts"], key=lambda x: int(x))}
     base_ids = [str(b["record_id"]) for b in base_rows]
     config_info = {"enabled": enabled, "counts": copy.deepcopy(counts_cfg), "ops": list(ops_pool), "seed": mseed}
+    if "ne_swap_policy" in mcfg:
+        config_info["ne_swap_policy"] = mcfg["ne_swap_policy"]
 
     def _skeleton(n: int, value: Any) -> dict[str, Any]:
         mode = "all" if value == "all" else "numeric"
@@ -2068,6 +2086,7 @@ def _build_strength_multi_row(
             "base_record_id": base["record_id"], "selection": "strength_tiers",
             "perturbation_tier": tier_name, "tier_errors_range": list(errors_range),
             "distinct_sentences": bool(distinct_sentences),
+            **({"ne_swap_policy": NE_SWAP_STRICT_POLICY} if "ne_swap" in combo else {}),
             "research": [PERTURBATIONS[o]["research"] for o in combo],
             "note": "Strength-tier sequential composition in canonical ops order with unchanged-prefix/suffix "
                     "span mapping; conflicting/overlapping attempts rejected and retried with bounded "
@@ -2168,6 +2187,7 @@ def build_strength_tier_negative_rows(
     base_ids = [str(b["record_id"]) for b in base_rows]
     config_info = {
         "enabled": enabled, "strength_tiers": copy.deepcopy(st_cfg), "ops": list(ops_pool), "seed": mseed,
+        **({"ne_swap_policy": mcfg["ne_swap_policy"]} if "ne_swap_policy" in mcfg else {}),
     }
     rows_out: list[dict[str, Any]] = []
     per_tier: dict[str, dict[str, Any]] = {}
@@ -4726,6 +4746,9 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
               f"(requested multi={multi_info.get('requested')}, shortfall={multi_info.get('shortfall')}; base rows={len(base_rows)}; "
               f"min single pool per base={pool_min}; ops={len(cfg['triplets']['negative_ops'])})", flush=True)
 
+    if "ne_swap_policy" in cfg["multi_perturbation"]:
+        negatives_info["ne_swap_policy"] = cfg["multi_perturbation"]["ne_swap_policy"]
+
     # -- 3b. LLM perturbations (optional counts mode; single + multi) ---------------------------
     det_neg_rows = list(neg_rows)
     llm_neg_rows, llm_info = build_llm_perturb_rows(
@@ -5584,6 +5607,19 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
     lines.append("")
     lines.append("## Negative pool yield (deterministic perturbations)")
     lines.append("")
+    _ne_swap_policy_rep = (manifest.get("config", {}).get("multi_perturbation") or {}).get("ne_swap_policy")
+    if _ne_swap_policy_rep:
+        lines.append(
+            f"- **Strict `ne_swap` policy (`{_ne_swap_policy_rep}`):** deterministic `ne_swap` swaps only strict, "
+            "comparable proper-name entities (capitalised proper-name shape/acronyms with internal particles only, "
+            "no CJK or mixed scripts, <=4 tokens and <=45 chars, no shared normalized token, comparable shape/"
+            "length/script). Rows whose `perturbation_ops` include `ne_swap` carry "
+            f"`provenance.ne_swap_policy='{_ne_swap_policy_rep}'`; candidates with no valid strict comparable pair "
+            "are skipped and recorded in `by_lang`/skip stats. This is a deterministic heuristic proper-name filter, "
+            "not a full NER; validator enforces the same strict rules on policy-marked rows, while legacy datasets "
+            "without policy/marker remain accepted as historical legacy."
+        )
+        lines.append("")
     lines.append("Each base row (`human` for all 8 languages; `better` for non-English where present) is perturbed with the configured ops. "
                  "Ops that cannot apply (e.g. `case_error`/`ne_swap`/`word_swap` on zh/ja, `sentence_truncate` without Latin clause starters) "
                  "or land on non-prose/citation sentences are skipped; the remaining ops fill the pool. Gold MQM errors/scores are by "
@@ -6081,6 +6117,17 @@ def render_triplets_reader(out_dir: Path) -> Path:
         parts.append(f"<div class='stat'><div class='v'>{val}</div><div class='l'>{esc(label)}</div></div>")
     parts.append("</div>")
     neg_obj = manifest.get("negatives") or {}
+    _ne_swap_policy_rd = ((manifest.get("config") or {}).get("multi_perturbation") or {}).get("ne_swap_policy")
+    if _ne_swap_policy_rd:
+        parts.append(
+            "<p class='note'><b>Strict <code>ne_swap</code> policy "
+            f"<code>{esc(_ne_swap_policy_rd)}</code>:</b> deterministic <code>ne_swap</code> only swaps strict, "
+            "comparable proper-name entities (proper-name shape/acronyms with internal particles, no CJK/mixed "
+            "scripts, &lt;=4 tokens / &lt;=45 chars, no shared normalized token, comparable shape/length/script); "
+            "rows containing <code>ne_swap</code> carry <code>provenance.ne_swap_policy</code>; candidates without "
+            "a valid pair are skipped. Deterministic heuristic proper-name filter, not a full NER; legacy datasets "
+            "without policy/marker remain accepted.</p>"
+        )
     groups_rd = manifest.get("groups") or {}
     if groups_rd:
         gc_rd = groups_rd.get("counts") or {}

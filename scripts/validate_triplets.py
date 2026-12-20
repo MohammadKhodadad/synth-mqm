@@ -76,7 +76,15 @@ from synth_mqm.llm_perturb import (  # noqa: E402
     validate_llm_perturb_payload,
 )
 from synth_mqm.llm_perturb import levenshtein_ratio as llm_levenshtein_ratio  # noqa: E402
-from synth_mqm.perturb import PERTURBATIONS, split_sentences, word_count  # noqa: E402
+from synth_mqm.perturb import (  # noqa: E402
+    NE_SWAP_STRICT_NOTE,
+    PERTURBATIONS,
+    has_cjk,
+    is_strict_named_entity,
+    split_sentences,
+    strict_ne_swap_problems,
+    word_count,
+)
 from synth_mqm.pipeline import PERTURB_PROMPT_VERSION  # noqa: E402
 from synth_mqm.rtt_perturb import (  # noqa: E402
     RTT_ALLOWED_HOPS,
@@ -295,6 +303,46 @@ def _check_error_semantics(rid: str, op: str, base: str, cand: str, err: dict[st
         elif op in ("sentence_duplicate", "unrelated_insert"):
             if op == "sentence_duplicate" and span_text not in base:
                 problems.append(f"{rid}: {op} inserted span not grounded in base_text")
+    return problems
+
+
+def _check_ne_swap_strict(rid: str, err: dict[str, Any], cand: str) -> list[str]:
+    """Strict_v1 deterministic ne_swap checks: proper-name pair, comparable shape, CJK, note/type."""
+    problems: list[str] = []
+    if err.get("perturbation") != "ne_swap":
+        return problems
+    orig = err.get("original_span_text")
+    repl = err.get("span_text")
+    for label, val in (("original_span_text", orig), ("replacement span_text", repl)):
+        if not isinstance(val, str) or not val:
+            problems.append(f"{rid}: strict ne_swap {label} missing/non-string")
+        elif not is_strict_named_entity(val):
+            problems.append(f"{rid}: strict ne_swap {label} {val!r} is not a strict proper-name entity")
+    if isinstance(orig, str) and isinstance(repl, str) and orig and repl:
+        for prob in strict_ne_swap_problems(orig, repl):
+            problems.append(f"{rid}: strict ne_swap pair rejected: {prob}")
+    s, e = err.get("span_start"), err.get("span_end")
+    valid_offsets = (
+        isinstance(s, int) and not isinstance(s, bool) and isinstance(e, int)
+        and not isinstance(e, bool) and 0 <= s <= e <= len(cand)
+    )
+    if valid_offsets:
+        if cand[s:e] != repl:
+            problems.append(f"{rid}: strict ne_swap replacement candidate slice != span_text")
+        for sent in split_sentences(cand):
+            overlaps = (
+                (e > s and s < sent.end and sent.start < e)
+                or (e == s and sent.start <= s <= sent.end)
+            )
+            if overlaps and has_cjk(sent.text):
+                problems.append(f"{rid}: strict ne_swap target sentence contains CJK")
+                break
+    if err.get("note") != NE_SWAP_STRICT_NOTE:
+        problems.append(
+            f"{rid}: strict ne_swap note {err.get('note')!r} != {NE_SWAP_STRICT_NOTE!r}"
+        )
+    if err.get("type") != "accuracy/mistranslation" or err.get("severity") != "major":
+        problems.append(f"{rid}: strict ne_swap type/severity must be accuracy/mistranslation major")
     return problems
 
 
@@ -1340,6 +1388,12 @@ def validate(dataset_dir: Path) -> list[str]:
     if not isinstance(mcfg, dict):
         errors.append("manifest config.multi_perturbation must be an object")
         mcfg = {}
+    ne_swap_policy_configured = "ne_swap_policy" in mcfg
+    if ne_swap_policy_configured and mcfg.get("ne_swap_policy") != "strict_v1":
+        errors.append(
+            f"manifest config.multi_perturbation.ne_swap_policy invalid: {mcfg.get('ne_swap_policy')!r} "
+            "(only 'strict_v1' allowed)"
+        )
     if "enabled" in mcfg and not isinstance(mcfg.get("enabled"), bool):
         errors.append("manifest config.multi_perturbation.enabled must be boolean")
     mops_cfg = mcfg.get("ops") or []
@@ -1362,7 +1416,7 @@ def validate(dataset_dir: Path) -> list[str]:
     mcount = 0
     mmin, mmax = 2, 3
     if m_strength_mode:
-        bad_mskeys = sorted(set(mcfg) - {"enabled", "strength_tiers", "ops", "seed"})
+        bad_mskeys = sorted(set(mcfg) - {"enabled", "strength_tiers", "ops", "seed", "ne_swap_policy"})
         if bad_mskeys:
             errors.append(f"manifest config.multi_perturbation strength_tiers mode has unexpected key(s): {bad_mskeys}")
         if list(neg_ops_cfg) != list(mops_cfg):
@@ -1428,7 +1482,7 @@ def validate(dataset_dir: Path) -> list[str]:
                 if isinstance(st_raw, dict) and not bad_mskeys and st_ranges:
                     errors.append("manifest config.multi_perturbation.strength_tiers is not canonical normalized form")
     elif counts_mode:
-        bad_ckey = sorted(set(mcfg) - {"enabled", "counts", "ops", "seed"})
+        bad_ckey = sorted(set(mcfg) - {"enabled", "counts", "ops", "seed", "ne_swap_policy"})
         if bad_ckey:
             errors.append(f"manifest config.multi_perturbation counts mode has unexpected key(s): {bad_ckey}")
         if list(neg_ops_cfg) != list(mops_cfg):
@@ -1454,7 +1508,7 @@ def validate(dataset_dir: Path) -> list[str]:
     else:
         if mcfg.get("counts") is not None:
             errors.append("manifest config.multi_perturbation.counts must be an object or null")
-        bad_mkeys = sorted(set(mcfg) - {"enabled", "count", "min_errors", "max_errors", "ops", "seed", "counts"})
+        bad_mkeys = sorted(set(mcfg) - {"enabled", "count", "min_errors", "max_errors", "ops", "seed", "counts", "ne_swap_policy"})
         if bad_mkeys:
             errors.append(f"manifest config.multi_perturbation has unknown key(s): {bad_mkeys}")
         mcount = mcfg.get("count", 0)
@@ -1963,6 +2017,11 @@ def validate(dataset_dir: Path) -> list[str]:
             errors.append(f"duplicate record_id: {rid!r}")
         row_by_id[str(rid)] = r
         aid, lg, kind = r.get("anchor_id"), r.get("lang"), r.get("candidate_kind")
+        prov_marker = r.get("provenance")
+        if isinstance(prov_marker, dict) and "ne_swap_policy" in prov_marker and kind != "perturbed":
+            errors.append(
+                f"{rid}: provenance.ne_swap_policy marker is only allowed on deterministic ne_swap rows"
+            )
         if aid not in anchor_by_id:
             errors.append(f"{rid}: unknown anchor_id {aid!r}")
             continue
@@ -2143,6 +2202,30 @@ def validate(dataset_dir: Path) -> list[str]:
             if "untranslated_insert" in ops_field:
                 errors.append(f"{rid}: untranslated_insert is not allowed in the triplet negative pool")
                 continue
+            row_prov_raw = r.get("provenance")
+            if row_prov_raw is not None and not isinstance(row_prov_raw, dict):
+                errors.append(f"{rid}: perturbed provenance must be an object")
+                row_prov = {}
+            else:
+                row_prov = row_prov_raw if isinstance(row_prov_raw, dict) else {}
+            row_marker = row_prov.get("ne_swap_policy")
+            row_has_ne = "ne_swap" in ops_field
+            if "ne_swap_policy" in row_prov and row_marker != "strict_v1":
+                errors.append(
+                    f"{rid}: perturbed provenance.ne_swap_policy invalid: {row_marker!r} "
+                    "(only 'strict_v1' allowed)"
+                )
+            if row_marker is not None and not row_has_ne:
+                errors.append(
+                    f"{rid}: perturbed provenance.ne_swap_policy marker present on row without ne_swap "
+                    f"(ops={ops_field!r})"
+                )
+            if ne_swap_policy_configured and row_has_ne and row_marker != "strict_v1":
+                errors.append(
+                    f"{rid}: row contains ne_swap but provenance.ne_swap_policy != 'strict_v1' "
+                    "(required by config multi_perturbation.ne_swap_policy)"
+                )
+            strict_ne_row = row_has_ne and (ne_swap_policy_configured or row_marker == "strict_v1")
             k = len(ops_field)
             if not isinstance(n_inj, int) or isinstance(n_inj, bool) or n_inj != k:
                 errors.append(f"{rid}: n_injected_errors {n_inj!r} != len(perturbation_ops) {k}")
@@ -2245,6 +2328,8 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append(f"{rid}: gold error perturbation {eop!r} not in perturbation_ops {ops_field!r}")
                     continue
                 errors.extend(_check_error_semantics(rid, str(eop), base_text, text, perr, multi=(complexity == "multi")))
+                if strict_ne_row and eop == "ne_swap":
+                    errors.extend(_check_ne_swap_strict(rid, perr, text))
             if complexity == "single" and len(errs) == 1 and isinstance(errs[0], dict):
                 e = errs[0]
                 s, en = e.get("span_start"), e.get("span_end")
@@ -3713,6 +3798,15 @@ def validate(dataset_dir: Path) -> list[str]:
 
     # ---- manifest negatives block ------------------------------------------------------------
     negs = manifest.get("negatives") or {}
+    if ne_swap_policy_configured:
+        if negs.get("ne_swap_policy") != mcfg.get("ne_swap_policy"):
+            errors.append(
+                "manifest negatives.ne_swap_policy != config.multi_perturbation.ne_swap_policy"
+            )
+    elif "ne_swap_policy" in negs:
+        errors.append(
+            "manifest negatives.ne_swap_policy present but config.multi_perturbation.ne_swap_policy absent"
+        )
     if negs.get("ops_config") != neg_ops_cfg:
         errors.append("manifest negatives.ops_config != config.negative_ops")
     if counts_mode:
