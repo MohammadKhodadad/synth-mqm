@@ -80,7 +80,15 @@ from synth_mqm.pipeline import PERTURB_PROMPT_VERSION  # noqa: E402
 from synth_mqm.rtt_perturb import (  # noqa: E402
     RTT_ALLOWED_HOPS,
     RTT_TYPES,
+    _eligible_rtt_bases,
+    _language_sanity,
+    compute_document_selection_plans,
+    paragraph_spans,
     plan_rtt_slots,
+    rtt_risk_features,
+    rtt_risk_score,
+    selection_plan_defs,
+    sentence_paragraph_index,
     validate_rtt_config,
 )
 from synth_mqm.scoring import error_weight, score_errors  # noqa: E402
@@ -101,7 +109,7 @@ ADDITION_OPS = {"sentence_duplicate", "unrelated_insert"}
 TRUNCATE_OPS = {"sentence_truncate"}
 ALLOWED_EVAL_STRATA = (
     "source_role", "positive_tier", "negative_complexity", "source_lang", "target_lang", "negative_op",
-    "anchor_id", "direction", "rtt_type", "rtt_hops",
+    "anchor_id", "direction", "rtt_type", "rtt_hops", "rtt_density_tier", "rtt_segment_count",
 )
 CANDIDATE_GROUPS = (
     "positive",
@@ -127,7 +135,23 @@ RTT_BASE_TIERS = ("better", "human", "both")
 RTT_CONFIG_KEYS = {
     "enabled", "count", "base_tier", "provider", "pivots", "min_levenshtein_ratio",
     "max_levenshtein_ratio", "min_word_length_ratio", "max_word_length_ratio", "seed",
-    "types", "max_attempts_per_row",
+    "types", "max_attempts_per_row", "selection",
+}
+RTT_SELECTION_RTT_KEYS = {
+    "rtt_type", "hops", "pivot_chain", "pivot", "hop_directions", "provider", "models",
+    "density_tier", "selection_plan_id", "plan_index", "target_sentences", "eligible_sentences",
+    "eligible_paragraphs", "target_fraction", "segment_count", "segments",
+}
+RTT_SEGMENT_KEYS = {
+    "segment_index", "source_sentence", "segment_start", "segment_end", "paragraph_index",
+    "risk_score", "risk_features", "attempt", "hop_outputs", "back_translated_sentence",
+    "levenshtein_ratio", "similarity", "word_length_ratio", "input_words", "output_words",
+}
+RTT_SELECTION_PROV_KEYS = {
+    "distinct_paragraphs", "risk_aware", "density_tier", "selection_plan_id", "plan_index",
+    "target_sentences", "segment_count", "target_fraction", "eligible_sentences",
+    "eligible_paragraphs", "max_attempts_per_row", "attempts_total", "skip_counts",
+    "initial_selected", "selected_candidates", "skipped_attempts",
 }
 DOCUMENT_GROUPS_FILE = "subsets/document_groups.jsonl"
 
@@ -694,6 +718,485 @@ def _check_llm_row_replay(
     return problems
 
 
+def _check_rtt_selection_row(
+    rid: str, r: dict[str, Any], rtt_blk: dict[str, Any], base_text: str, *,
+    lang: str, base_rid: Any, rtt_selection_cfg: dict[str, Any],
+    rtt_types_cfg: dict[str, dict[str, Any]], rtt_max_attempts: int,
+    rtt_min_lev: float, rtt_max_lev: float, rtt_min_wl: float, rtt_max_wl: float,
+    exp_plan: dict[str, Any] | None, errors: list[str],
+) -> None:
+    """Strict validation of one multi-segment selection RTT row (appends errors)."""
+    aid = r.get("anchor_id")
+    tier = r.get("base_tier")
+    missing = sorted(RTT_SELECTION_RTT_KEYS - set(rtt_blk))
+    extra = sorted(set(rtt_blk) - RTT_SELECTION_RTT_KEYS)
+    if missing:
+        errors.append(f"{rid}: RTT selection annotations.rtt missing key(s): {missing}")
+    if extra:
+        errors.append(f"{rid}: RTT selection annotations.rtt unexpected key(s): {extra}")
+    rtt_type_v = rtt_blk.get("rtt_type")
+    hops_v = rtt_blk.get("hops")
+    if not isinstance(rtt_type_v, str) or rtt_type_v not in RTT_TYPES:
+        errors.append(f"{rid}: RTT rtt_type {rtt_type_v!r} invalid (allowed: {list(RTT_TYPES)})")
+        typed_entries = []
+    else:
+        typed_entries = [
+            e for e in rtt_types_cfg.values()
+            if isinstance(e, dict) and e.get("type") == rtt_type_v and e.get("enabled", True)
+        ]
+        if not typed_entries:
+            errors.append(f"{rid}: RTT rtt_type {rtt_type_v!r} has no configured typed entry")
+    allowed_typed_pivots: list[str] = []
+    for e in typed_entries:
+        for p in e.get("pivots") or []:
+            if p not in allowed_typed_pivots:
+                allowed_typed_pivots.append(p)
+    allowed_hops = RTT_ALLOWED_HOPS.get(str(rtt_type_v), ())
+    hops_ok = isinstance(hops_v, int) and not isinstance(hops_v, bool) and hops_v in allowed_hops
+    if not hops_ok:
+        errors.append(
+            f"{rid}: RTT hops {hops_v!r} invalid for rtt_type {rtt_type_v!r}; allowed: {list(allowed_hops)}"
+        )
+    pivot_chain_v = rtt_blk.get("pivot_chain")
+    if not isinstance(pivot_chain_v, list):
+        errors.append(f"{rid}: RTT pivot_chain must be a list")
+        pivot_chain_v = []
+    if hops_ok and len(pivot_chain_v) != int(hops_v):
+        errors.append(f"{rid}: RTT pivot_chain length {len(pivot_chain_v)} != hops {hops_v}")
+    chain_ok = True
+    for p in pivot_chain_v:
+        if not isinstance(p, str) or not p:
+            errors.append(f"{rid}: RTT pivot_chain entry {p!r} invalid")
+            chain_ok = False
+        elif p == lang:
+            errors.append(f"{rid}: RTT pivot_chain contains target language {lang!r}")
+            chain_ok = False
+        elif p not in allowed_typed_pivots:
+            errors.append(
+                f"{rid}: RTT pivot_chain pivot {p!r} not in configured pivots for {rtt_type_v!r}: "
+                f"{allowed_typed_pivots}"
+            )
+            chain_ok = False
+    if len(set(p for p in pivot_chain_v if isinstance(p, str))) != len(pivot_chain_v):
+        errors.append(f"{rid}: RTT pivot_chain pivots must be distinct")
+        chain_ok = False
+    exp_dirs: list[str] | None = None
+    pivot = rtt_blk.get("pivot")
+    if chain_ok and pivot_chain_v:
+        if pivot != pivot_chain_v[0]:
+            errors.append(f"{rid}: RTT pivot {pivot!r} != pivot_chain[0] {pivot_chain_v[0]!r}")
+        exp_dirs = (
+            [f"{lang}->{pivot_chain_v[0]}"]
+            + [f"{pivot_chain_v[k]}->{pivot_chain_v[k + 1]}" for k in range(len(pivot_chain_v) - 1)]
+            + [f"{pivot_chain_v[-1]}->{lang}"]
+        )
+        if rtt_blk.get("hop_directions") != exp_dirs:
+            errors.append(
+                f"{rid}: RTT hop_directions {rtt_blk.get('hop_directions')!r} != expected {exp_dirs!r}"
+            )
+    if rtt_blk.get("provider") != "argos":
+        errors.append(f"{rid}: RTT provider must be 'argos'")
+    rtt_models = rtt_blk.get("models")
+    if not isinstance(rtt_models, dict):
+        errors.append(f"{rid}: RTT models must be an object")
+        rtt_models = {}
+    elif exp_dirs is not None:
+        if set(rtt_models) != set(exp_dirs):
+            errors.append(f"{rid}: RTT models keys {sorted(rtt_models)} != hop_directions {sorted(exp_dirs)}")
+        for dkey in exp_dirs:
+            if not isinstance(rtt_models.get(dkey), str) or not rtt_models.get(dkey):
+                errors.append(f"{rid}: RTT models missing version for {dkey!r}")
+
+    density_tier = rtt_blk.get("density_tier")
+    plan_idx = rtt_blk.get("plan_index")
+    sel_pid = rtt_blk.get("selection_plan_id")
+    target_v = rtt_blk.get("target_sentences")
+    elig_s_v = rtt_blk.get("eligible_sentences")
+    elig_p_v = rtt_blk.get("eligible_paragraphs")
+    target_frac_v = rtt_blk.get("target_fraction")
+    seg_count_v = rtt_blk.get("segment_count")
+    segments_v = rtt_blk.get("segments")
+    for fname, val in (
+        ("target_sentences", target_v), ("eligible_sentences", elig_s_v),
+        ("eligible_paragraphs", elig_p_v), ("segment_count", seg_count_v),
+        ("plan_index", plan_idx),
+    ):
+        if not isinstance(val, int) or isinstance(val, bool) or val < (0 if fname == "plan_index" else 1):
+            errors.append(f"{rid}: RTT selection {fname} invalid: {val!r}")
+    if not isinstance(target_frac_v, (int, float)) or isinstance(target_frac_v, bool):
+        errors.append(f"{rid}: RTT selection target_fraction invalid: {target_frac_v!r}")
+    if not isinstance(density_tier, str) or not density_tier:
+        errors.append(f"{rid}: RTT selection density_tier invalid: {density_tier!r}")
+    if not isinstance(sel_pid, str) or not sel_pid:
+        errors.append(f"{rid}: RTT selection selection_plan_id invalid: {sel_pid!r}")
+    ranked_map: dict[tuple[str, int, int, int], dict[str, Any]] = {}
+    ranked_by_src: dict[tuple[str, int, int], dict[str, Any]] = {}
+    initial_expected: list[dict[str, Any]] = []
+    if not isinstance(exp_plan, dict):
+        errors.append(
+            f"{rid}: RTT selection row has no expected plan for ({r.get('doc_id')!r}, plan_index={plan_idx!r})"
+        )
+    else:
+        pdef = exp_plan["plan_def"]
+        pres = exp_plan["plan"]
+        exp_bid = str(exp_plan["base_record_id"])
+        if isinstance(plan_idx, int) and not isinstance(plan_idx, bool) and plan_idx != int(pdef["plan_index"]):
+            errors.append(f"{rid}: RTT selection plan_index {plan_idx} != expected {pdef['plan_index']}")
+        if density_tier != pdef["density_tier"]:
+            errors.append(
+                f"{rid}: RTT selection density_tier {density_tier!r} != planned {pdef['density_tier']!r}"
+            )
+        if sel_pid != pdef["selection_plan_id"]:
+            errors.append(
+                f"{rid}: RTT selection plan id {sel_pid!r} != expected {pdef['selection_plan_id']!r}"
+            )
+        if str(base_rid) != exp_bid:
+            errors.append(
+                f"{rid}: RTT selection base_record_id {base_rid!r} != plan base {exp_bid!r} "
+                "(types must be paired on the same plan base)"
+            )
+        if pres.get("skipped_reason") or int(pres.get("target_sentences", 0)) <= 0:
+            errors.append(f"{rid}: RTT selection row exists for skipped/empty plan {plan_idx}")
+        for fname, got, exp in (
+            ("target_sentences", target_v, pres.get("target_sentences")),
+            ("eligible_sentences", elig_s_v, pres.get("eligible_sentences")),
+            ("eligible_paragraphs", elig_p_v, pres.get("eligible_paragraphs")),
+            ("target_fraction", target_frac_v, pres.get("target_fraction")),
+        ):
+            if got != exp:
+                errors.append(f"{rid}: RTT selection {fname} {got!r} != plan-computed {exp!r}")
+        initial_expected = list(pres.get("initial_selected") or [])
+        for c in pres.get("ranked_candidates") or []:
+            key = (
+                str(c["source_sentence"]), int(c["segment_start"]),
+                int(c["segment_end"]), int(c["paragraph_index"]),
+            )
+            ranked_map[key] = c
+            ranked_by_src[(str(c["source_sentence"]), int(c["paragraph_index"]), int(c["selection_rank"]))] = c
+
+    segments = segments_v if isinstance(segments_v, list) else []
+    if not isinstance(segments_v, list) or not segments_v:
+        errors.append(f"{rid}: RTT selection segments must be a non-empty list")
+    if isinstance(seg_count_v, int) and not isinstance(seg_count_v, bool):
+        if seg_count_v != len(segments):
+            errors.append(f"{rid}: RTT selection segment_count {seg_count_v} != len(segments) {len(segments)}")
+        if isinstance(target_v, int) and not isinstance(target_v, bool) and seg_count_v != target_v:
+            errors.append(
+                f"{rid}: RTT selection segment_count {seg_count_v} != target_sentences {target_v} "
+                "(rows must reach the full distinct-paragraph target)"
+            )
+    spans = paragraph_spans(base_text)
+    seen_paras: set[int] = set()
+    prev_end = -1
+    splice_ok = True
+    splice_items: list[tuple[int, int, str]] = []
+    selected_canonical: list[dict[str, Any]] = []
+    all_seg_canonical_ok = True
+    for seg_i, seg in enumerate(segments):
+        if not isinstance(seg, dict):
+            errors.append(f"{rid}: RTT selection segment[{seg_i}] must be an object")
+            splice_ok = False
+            all_seg_canonical_ok = False
+            continue
+        if set(seg) != RTT_SEGMENT_KEYS:
+            missing_s = sorted(RTT_SEGMENT_KEYS - set(seg))
+            extra_s = sorted(set(seg) - RTT_SEGMENT_KEYS)
+            if missing_s:
+                errors.append(f"{rid}: RTT selection segment[{seg_i}] missing key(s): {missing_s}")
+            if extra_s:
+                errors.append(f"{rid}: RTT selection segment[{seg_i}] unexpected key(s): {extra_s}")
+        if seg.get("segment_index") != seg_i:
+            errors.append(f"{rid}: RTT selection segment[{seg_i}].segment_index {seg.get('segment_index')!r} != {seg_i}")
+        src = seg.get("source_sentence")
+        back = seg.get("back_translated_sentence")
+        if not isinstance(src, str) or not src or "\n" in src or "\r" in src:
+            errors.append(f"{rid}: RTT selection segment[{seg_i}].source_sentence missing/invalid")
+            src = ""
+            splice_ok = False
+            all_seg_canonical_ok = False
+        if not isinstance(back, str) or not back or "\n" in back or "\r" in back:
+            errors.append(f"{rid}: RTT selection segment[{seg_i}].back_translated_sentence missing/invalid")
+            back = ""
+            splice_ok = False
+        ss, se = seg.get("segment_start"), seg.get("segment_end")
+        span_ok = (
+            isinstance(ss, int) and not isinstance(ss, bool)
+            and isinstance(se, int) and not isinstance(se, bool)
+            and 0 <= ss < se <= len(base_text)
+        )
+        if not span_ok:
+            errors.append(
+                f"{rid}: RTT selection segment[{seg_i}] bad offsets {ss}:{se} for base_text len {len(base_text)}"
+            )
+            splice_ok = False
+            all_seg_canonical_ok = False
+        else:
+            if ss < prev_end:
+                errors.append(
+                    f"{rid}: RTT selection segment[{seg_i}] offsets {ss}:{se} not sorted/non-overlapping (prev end {prev_end})"
+                )
+                splice_ok = False
+            prev_end = max(prev_end, se)
+            if base_text[ss:se] != src:
+                errors.append(
+                    f"{rid}: RTT selection segment[{seg_i}] base_text[segment_start:segment_end] != source_sentence"
+                )
+                splice_ok = False
+        para = seg.get("paragraph_index")
+        if not isinstance(para, int) or isinstance(para, bool) or para < 0:
+            errors.append(f"{rid}: RTT selection segment[{seg_i}].paragraph_index invalid: {para!r}")
+            para = None
+            all_seg_canonical_ok = False
+        elif para in seen_paras:
+            errors.append(f"{rid}: RTT selection duplicate paragraph_index {para} (segments must be distinct paragraphs)")
+        else:
+            seen_paras.add(para)
+        if para is not None and span_ok:
+            mapped_p = sentence_paragraph_index(ss, spans)
+            if mapped_p != para:
+                errors.append(
+                    f"{rid}: RTT selection segment[{seg_i}].paragraph_index {para} != mapped paragraph {mapped_p}"
+                )
+        if src:
+            exp_feats = rtt_risk_features(src)
+            exp_score = rtt_risk_score(exp_feats)
+            if seg.get("risk_features") != exp_feats:
+                errors.append(f"{rid}: RTT selection segment[{seg_i}].risk_features != recomputed")
+            if seg.get("risk_score") != exp_score:
+                errors.append(
+                    f"{rid}: RTT selection segment[{seg_i}].risk_score {seg.get('risk_score')!r} != recomputed {exp_score}"
+                )
+            if src == back:
+                errors.append(f"{rid}: RTT selection segment[{seg_i}] back_translated_sentence must differ from source (no-op)")
+            if base_text.count(src) != 1:
+                errors.append(f"{rid}: RTT selection segment[{seg_i}] source_sentence is not unique in base_text")
+            if not _is_prose_like(src):
+                errors.append(f"{rid}: RTT selection segment[{seg_i}] source_sentence is not prose-like")
+            wc_src = word_count(src)
+            if not (10 <= wc_src <= 40):
+                errors.append(f"{rid}: RTT selection segment[{seg_i}] source word count {wc_src} not in [10, 40]")
+        att_v = seg.get("attempt")
+        if not isinstance(att_v, int) or isinstance(att_v, bool) or att_v < 0:
+            errors.append(f"{rid}: RTT selection segment[{seg_i}].attempt must be a non-negative integer")
+        elif att_v >= rtt_max_attempts:
+            errors.append(
+                f"{rid}: RTT selection segment[{seg_i}].attempt {att_v} >= max_attempts_per_row {rtt_max_attempts}"
+            )
+        if back and src:
+            if not any(ch.isalpha() for ch in back):
+                errors.append(f"{rid}: RTT selection segment[{seg_i}].back_translated_sentence has no letters")
+            if not _language_sanity(back, lang):
+                errors.append(f"{rid}: RTT selection segment[{seg_i}].back_translated_sentence fails script/length sanity")
+            ratio_exp = round(float(llm_levenshtein_ratio(src, back)), 6)
+            if seg.get("levenshtein_ratio") != ratio_exp:
+                errors.append(
+                    f"{rid}: RTT selection segment[{seg_i}].levenshtein_ratio {seg.get('levenshtein_ratio')!r} "
+                    f"!= recomputed {ratio_exp}"
+                )
+            if not (rtt_min_lev <= ratio_exp <= rtt_max_lev):
+                errors.append(
+                    f"{rid}: RTT selection segment[{seg_i}] levenshtein_ratio {ratio_exp} outside "
+                    f"configured [{rtt_min_lev}, {rtt_max_lev}]"
+                )
+            sim_exp = round(difflib.SequenceMatcher(None, src, back, autojunk=False).ratio(), 4)
+            if seg.get("similarity") != sim_exp:
+                errors.append(
+                    f"{rid}: RTT selection segment[{seg_i}].similarity {seg.get('similarity')!r} != recomputed {sim_exp}"
+                )
+            in_w_exp = max(1, int(word_count(src)))
+            out_w_exp = max(1, int(word_count(back)))
+            wlr_exp = round(out_w_exp / in_w_exp, 6)
+            if seg.get("input_words") != in_w_exp or seg.get("output_words") != out_w_exp:
+                errors.append(
+                    f"{rid}: RTT selection segment[{seg_i}].input_words/output_words != recomputed {in_w_exp}/{out_w_exp}"
+                )
+            if seg.get("word_length_ratio") != wlr_exp:
+                errors.append(
+                    f"{rid}: RTT selection segment[{seg_i}].word_length_ratio {seg.get('word_length_ratio')!r} "
+                    f"!= recomputed {wlr_exp}"
+                )
+            if not (rtt_min_wl <= wlr_exp <= rtt_max_wl):
+                errors.append(
+                    f"{rid}: RTT selection segment[{seg_i}] word_length_ratio {wlr_exp} outside "
+                    f"configured [{rtt_min_wl}, {rtt_max_wl}]"
+                )
+        hop_outputs = seg.get("hop_outputs")
+        if hops_ok:
+            exp_len_h = int(hops_v) + 1
+            if not isinstance(hop_outputs, list) or len(hop_outputs) != exp_len_h:
+                errors.append(
+                    f"{rid}: RTT selection segment[{seg_i}].hop_outputs must be a list of length {exp_len_h}"
+                )
+            else:
+                if any(not isinstance(x, str) or not x or "\n" in x or "\r" in x for x in hop_outputs):
+                    errors.append(
+                        f"{rid}: RTT selection segment[{seg_i}].hop_outputs entries must be non-empty single-line strings"
+                    )
+                elif back and hop_outputs[-1] != back:
+                    errors.append(
+                        f"{rid}: RTT selection segment[{seg_i}].back_translated_sentence != hop_outputs[-1]"
+                    )
+        if span_ok and back:
+            splice_items.append((int(ss), int(se), back))
+        if all_seg_canonical_ok and span_ok and para is not None and src:
+            key = (src, int(ss), int(se), int(para))
+            if ranked_map:
+                rc_cand = ranked_map.get(key)
+                if rc_cand is None:
+                    errors.append(
+                        f"{rid}: RTT selection segment[{seg_i}] source/offsets/paragraph not in plan ranked candidates"
+                    )
+                    all_seg_canonical_ok = False
+                else:
+                    selected_canonical.append({
+                        "source_sentence": src,
+                        "segment_start": int(ss),
+                        "segment_end": int(se),
+                        "paragraph_index": int(para),
+                        "selection_rank": int(rc_cand["selection_rank"]),
+                        "risk_score": float(rc_cand["risk_score"]),
+                        "risk_features": dict(rc_cand["risk_features"]),
+                    })
+            else:
+                all_seg_canonical_ok = False
+        else:
+            all_seg_canonical_ok = False
+    if splice_ok and splice_items:
+        parts: list[str] = []
+        pos = 0
+        try:
+            for ss, se, rep in sorted(splice_items):
+                if ss < pos:
+                    raise ValueError("overlap")
+                parts.append(base_text[pos:ss])
+                parts.append(rep)
+                pos = se
+            parts.append(base_text[pos:])
+            exp_cand = "".join(parts)
+            if r.get("candidate_text") != exp_cand:
+                errors.append(
+                    f"{rid}: RTT selection candidate_text != base_text with all segments spliced in ascending offset order"
+                )
+        except ValueError:
+            errors.append(f"{rid}: RTT selection segments overlap/invalid for candidate replay")
+    else:
+        if segments_v:
+            errors.append(f"{rid}: RTT selection cannot replay candidate_text (invalid segment offsets/text)")
+    exp_pert = f"rtt_{pivot}" if isinstance(pivot, str) else None
+    if r.get("perturbation") != exp_pert:
+        errors.append(f"{rid}: rtt_perturbed perturbation {r.get('perturbation')!r} != {exp_pert!r}")
+    if r.get("perturbation_ops") != [exp_pert]:
+        errors.append(f"{rid}: rtt_perturbed perturbation_ops must be [{exp_pert!r}]")
+    if isinstance(pivot, str) and tier:
+        prefix = f"{aid}:{lang}:{tier}:rtt_"
+        nrid = str(rid)
+        if not nrid.startswith(prefix):
+            errors.append(f"{rid}: rtt_perturbed record_id must start with {prefix!r}")
+        else:
+            seq, _, rest = nrid[len(prefix):].partition("_")
+            if not seq.isdigit() or int(seq) < 1 or rest != pivot:
+                errors.append(f"{rid}: rtt_perturbed record_id suffix must be 'rtt_<seq>_<pivot>' with pivot {pivot!r}")
+    prov_rtt = r.get("provenance") or {}
+    if not isinstance(prov_rtt, dict):
+        errors.append(f"{rid}: RTT provenance must be an object")
+        prov_rtt = {}
+    if prov_rtt.get("generator") != "rtt" or prov_rtt.get("provider") != "argos":
+        errors.append(f"{rid}: RTT provenance generator/provider must be 'rtt'/'argos'")
+    if prov_rtt.get("base_record_id") != base_rid:
+        errors.append(f"{rid}: RTT provenance.base_record_id mismatch")
+    if prov_rtt.get("models") != rtt_models:
+        errors.append(f"{rid}: RTT provenance.models != annotations.rtt.models")
+    for field, exp_val in (
+        ("rtt_type", rtt_type_v), ("hops", hops_v), ("pivot_chain", pivot_chain_v),
+        ("pivots", pivot_chain_v), ("hop_directions", rtt_blk.get("hop_directions")),
+    ):
+        if prov_rtt.get(field) != exp_val:
+            errors.append(f"{rid}: RTT provenance.{field} != annotations.rtt.{field}")
+    prov_sel = prov_rtt.get("selection")
+    if not isinstance(prov_sel, dict):
+        errors.append(f"{rid}: RTT provenance.selection missing/invalid")
+        return
+    missing_ps = sorted(RTT_SELECTION_PROV_KEYS - set(prov_sel))
+    extra_ps = sorted(set(prov_sel) - RTT_SELECTION_PROV_KEYS)
+    if missing_ps:
+        errors.append(f"{rid}: RTT provenance.selection missing key(s): {missing_ps}")
+    if extra_ps:
+        errors.append(f"{rid}: RTT provenance.selection unexpected key(s): {extra_ps}")
+    exp_prov_sel = {
+        "distinct_paragraphs": True,
+        "risk_aware": bool(rtt_selection_cfg.get("risk_aware")),
+        "density_tier": density_tier,
+        "selection_plan_id": sel_pid,
+        "plan_index": plan_idx,
+        "target_sentences": target_v,
+        "segment_count": seg_count_v,
+        "target_fraction": target_frac_v,
+        "eligible_sentences": elig_s_v,
+        "eligible_paragraphs": elig_p_v,
+        "max_attempts_per_row": rtt_max_attempts,
+    }
+    for field, exp_val in exp_prov_sel.items():
+        if prov_sel.get(field) != exp_val:
+            errors.append(
+                f"{rid}: RTT provenance.selection.{field} {prov_sel.get(field)!r} != {exp_val!r}"
+            )
+    if prov_sel.get("initial_selected") != initial_expected:
+        errors.append(f"{rid}: RTT provenance.selection.initial_selected != plan initial selection")
+    if all_seg_canonical_ok and seg_count_v == len(segments):
+        if prov_sel.get("selected_candidates") != selected_canonical:
+            errors.append(
+                f"{rid}: RTT provenance.selection.selected_candidates != segments' ranked candidates"
+            )
+    skipped = prov_sel.get("skipped_attempts")
+    if not isinstance(skipped, list):
+        errors.append(f"{rid}: RTT provenance.selection.skipped_attempts must be a list")
+        skipped = []
+    skip_counter: Counter = Counter()
+    for k_i, sk in enumerate(skipped):
+        if not isinstance(sk, dict):
+            errors.append(f"{rid}: RTT provenance.selection.skipped_attempts[{k_i}] must be an object")
+            continue
+        if set(sk) != {"source_sentence", "paragraph_index", "selection_rank", "reason"}:
+            errors.append(f"{rid}: RTT provenance.selection.skipped_attempts[{k_i}] keys invalid")
+            continue
+        reason_s = sk.get("reason")
+        if not isinstance(reason_s, str) or not reason_s:
+            errors.append(f"{rid}: RTT provenance.selection.skipped_attempts[{k_i}].reason invalid")
+        else:
+            skip_counter[reason_s] += 1
+        sk_src = sk.get("source_sentence")
+        sk_para = sk.get("paragraph_index")
+        sk_rank = sk.get("selection_rank")
+        if not isinstance(sk_src, str) or not sk_src or not isinstance(sk_para, int) or isinstance(sk_para, bool):
+            errors.append(f"{rid}: RTT provenance.selection.skipped_attempts[{k_i}] source/paragraph invalid")
+        elif ranked_by_src:
+            if (sk_src, int(sk_para), int(sk_rank) if isinstance(sk_rank, int) and not isinstance(sk_rank, bool) else -1) not in ranked_by_src:
+                errors.append(
+                    f"{rid}: RTT provenance.selection.skipped_attempts[{k_i}] candidate not in plan ranked candidates"
+                )
+    exp_skip_dict = dict(sorted(skip_counter.items()))
+    if prov_sel.get("skip_counts") != exp_skip_dict:
+        errors.append(
+            f"{rid}: RTT provenance.selection.skip_counts {prov_sel.get('skip_counts')!r} != {exp_skip_dict!r}"
+        )
+    att_total = prov_sel.get("attempts_total")
+    if not isinstance(att_total, int) or isinstance(att_total, bool):
+        errors.append(f"{rid}: RTT provenance.selection.attempts_total must be an integer")
+    else:
+        if isinstance(seg_count_v, int) and not isinstance(seg_count_v, bool):
+            if att_total != seg_count_v + len(skipped):
+                errors.append(
+                    f"{rid}: RTT provenance.selection.attempts_total {att_total} != segment_count "
+                    f"{seg_count_v} + failed attempts {len(skipped)}"
+                )
+        if att_total > rtt_max_attempts:
+            errors.append(
+                f"{rid}: RTT provenance.selection.attempts_total {att_total} exceeds max_attempts_per_row {rtt_max_attempts}"
+            )
+        if sum(int(v) for v in skip_counter.values()) != len(skipped):
+            errors.append(f"{rid}: RTT selection skipped_attempts count mismatch")
+
+
 def validate(dataset_dir: Path) -> list[str]:
     errors: list[str] = []
     dataset_dir = Path(dataset_dir)
@@ -938,22 +1441,29 @@ def validate(dataset_dir: Path) -> list[str]:
     rtt_typed_cfg = False
     rtt_types_cfg: dict[str, dict[str, Any]] = {}
     rtt_max_attempts = 12
+    rtt_selection_cfg: dict[str, Any] | None = None
+    rtt_norm_cfg: dict[str, Any] | None = None
     if rtt_cfg_present:
         if not isinstance(rcfg, dict):
             errors.append("manifest config.rtt_perturbation must be an object")
             rcfg = {}
-        elif "types" in rcfg:
+        elif "types" in rcfg or "selection" in rcfg:
             rtt_typed_cfg = True
+            norm_rtt_ok = False
             try:
                 norm_rtt = validate_rtt_config(rcfg, config_seed=int(manifest.get("seed", 13) or 13))
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"manifest config.rtt_perturbation invalid: {exc}")
                 norm_rtt = rcfg if isinstance(rcfg, dict) else {}
             else:
+                norm_rtt_ok = True
                 if norm_rtt != rcfg:
                     errors.append(
                         "manifest config.rtt_perturbation is not canonical normalized typed config"
                     )
+            rtt_norm_cfg = norm_rtt if (norm_rtt_ok and isinstance(norm_rtt, dict)) else None
+            if norm_rtt_ok and isinstance(norm_rtt.get("selection"), dict):
+                rtt_selection_cfg = dict(norm_rtt["selection"])
             rtt_enabled = norm_rtt.get("enabled") is True
             rtt_base_tier = str(norm_rtt.get("base_tier", "better"))
             rtt_types_cfg = (
@@ -1237,6 +1747,24 @@ def validate(dataset_dir: Path) -> list[str]:
         did: {str(b.get("record_id")) for b in bases}
         for did, bases in expected_rtt_bases_by_doc.items()
     }
+    rtt_plan_cfg = rtt_norm_cfg if isinstance(rtt_norm_cfg, dict) else rcfg
+    expected_selection_plans: dict[tuple[str, int], dict[str, Any]] = {}
+    if rtt_selection_cfg is not None and isinstance(rtt_plan_cfg, dict):
+        base_rows_for_sel = [r for r in rows if r.get("candidate_kind") in ("human", "better")]
+        for _dp in _eligible_rtt_bases(base_rows_for_sel, rtt_base_tier):
+            _did_s = str(_dp["doc_id"])
+            _bases_s = list(_dp["bases"])
+            _bids_s = [str(b.get("record_id")) for b in _bases_s]
+            _btexts_s = {str(b.get("record_id")): str(b.get("candidate_text")) for b in _bases_s}
+            try:
+                _plans_s = compute_document_selection_plans(
+                    rtt_plan_cfg, _did_s, _btexts_s, _bids_s,
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"manifest config.rtt_perturbation.selection invalid for doc {_did_s}: {exc}")
+                continue
+            for _pidx, _pobj in _plans_s.items():
+                expected_selection_plans[(_did_s, int(_pidx))] = _pobj
     for i, r in enumerate(rows):
         rid = r.get("record_id", f"row[{i}]")
         if rid in row_by_id:
@@ -1725,6 +2253,25 @@ def validate(dataset_dir: Path) -> list[str]:
             if not isinstance(rtt_blk, dict):
                 errors.append(f"{rid}: rtt_perturbed annotations.rtt missing/invalid")
                 rtt_blk = {}
+            if rtt_selection_cfg is not None:
+                _check_rtt_selection_row(
+                    rid, r, rtt_blk, base_text,
+                    lang=str(lg), base_rid=base_rid, rtt_selection_cfg=rtt_selection_cfg,
+                    rtt_types_cfg=rtt_types_cfg, rtt_max_attempts=rtt_max_attempts,
+                    rtt_min_lev=rtt_min_lev, rtt_max_lev=rtt_max_lev,
+                    rtt_min_wl=rtt_min_wl, rtt_max_wl=rtt_max_wl,
+                    exp_plan=expected_selection_plans.get(
+                        (str(r.get("doc_id")), int(rtt_blk.get("plan_index")))
+                        if isinstance(rtt_blk.get("plan_index"), int)
+                        and not isinstance(rtt_blk.get("plan_index"), bool) else (str(r.get("doc_id")), -1),
+                    ),
+                    errors=errors,
+                )
+                continue
+            if any(k in rtt_blk for k in ("segments", "selection_plan_id", "density_tier")):
+                errors.append(
+                    f"{rid}: RTT selection metadata present but manifest config has no rtt_perturbation.selection"
+                )
             src_sent = rtt_blk.get("source_sentence")
             pivot_text = rtt_blk.get("pivot_text")
             back = rtt_blk.get("back_translated_sentence")
@@ -2347,10 +2894,18 @@ def validate(dataset_dir: Path) -> list[str]:
                 row_is_typed_rtt = "rtt_type" in rtt_row_blk
                 if rtt_neg.get("pivot") != exp_pivot:
                     errors.append(f"{tid}: rtt_negative.pivot {rtt_neg.get('pivot')!r} != negative row RTT pivot {exp_pivot!r}")
+                row_is_selection_rtt = "selection_plan_id" in rtt_row_blk or "segments" in rtt_row_blk
                 exp_rtt_keys = {"label_status", "errors", "scores", "pivot"}
                 if row_is_typed_rtt:
                     exp_rtt_keys |= {"rtt_type", "hops", "pivot_chain"}
-                    for field in ("rtt_type", "hops", "pivot_chain"):
+                    rtt_trip_fields = ("rtt_type", "hops", "pivot_chain")
+                    if row_is_selection_rtt:
+                        exp_rtt_keys |= {"density_tier", "selection_plan_id", "segment_count"}
+                        rtt_trip_fields = (
+                            "rtt_type", "hops", "pivot_chain",
+                            "density_tier", "selection_plan_id", "segment_count",
+                        )
+                    for field in rtt_trip_fields:
                         exp_val = rtt_row_blk.get(field)
                         if rtt_neg.get(field) != exp_val:
                             errors.append(
@@ -2366,6 +2921,12 @@ def validate(dataset_dir: Path) -> list[str]:
                         errors.append(
                             f"{tid}: legacy RTT triplet must not carry rtt_type/hops/pivot_chain row fields"
                         )
+                if not row_is_selection_rtt and any(
+                    f in t for f in ("density_tier", "selection_plan_id", "segment_count")
+                ):
+                    errors.append(
+                        f"{tid}: non-selection RTT triplet must not carry density_tier/selection_plan_id/segment_count row fields"
+                    )
                 if set(rtt_neg) != exp_rtt_keys:
                     errors.append(
                         f"{tid}: rtt_negative keys {sorted(rtt_neg)} != {sorted(exp_rtt_keys)}"
@@ -2645,6 +3206,14 @@ def validate(dataset_dir: Path) -> list[str]:
                 str(t.get("hops")) for t in triplets if t.get("hops") is not None
             ).items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0)
         },
+        "by_rtt_density_tier": dict(sorted(Counter(
+            str(t.get("density_tier")) for t in triplets if t.get("density_tier") is not None
+        ).items())),
+        "by_rtt_segment_count": {
+            k: v for k, v in sorted(Counter(
+                str(t.get("segment_count")) for t in triplets if t.get("segment_count") is not None
+            ).items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0)
+        },
         "by_negative_error_count": {
             str(k): v for k, v in sorted(Counter(
                 int(t["negative_injected_error_count"]) for t in triplets
@@ -2657,7 +3226,7 @@ def validate(dataset_dir: Path) -> list[str]:
         k for k in actual_counts
         if not k.startswith((
             "by_negative_kind", "llm_negative_triplets", "rtt_negative_triplets",
-            "by_rtt_type", "by_rtt_hops",
+            "by_rtt_type", "by_rtt_hops", "by_rtt_density_tier", "by_rtt_segment_count",
         ))
     ]
     for key in required_count_keys:
@@ -2672,6 +3241,10 @@ def validate(dataset_dir: Path) -> list[str]:
             errors.append("manifest sampling.counts.rtt_negative_triplets != actual triplets")
     if rtt_typed_cfg or "by_rtt_type" in scounts or "by_rtt_hops" in scounts:
         for key in ("by_rtt_type", "by_rtt_hops"):
+            if scounts.get(key) != actual_counts[key]:
+                errors.append(f"manifest sampling.counts.{key} != actual triplets")
+    if rtt_selection_cfg is not None or "by_rtt_density_tier" in scounts or "by_rtt_segment_count" in scounts:
+        for key in ("by_rtt_density_tier", "by_rtt_segment_count"):
             if scounts.get(key) != actual_counts[key]:
                 errors.append(f"manifest sampling.counts.{key} != actual triplets")
     if samp.get("multi_negatives_per_positive") != mnegpp:
@@ -2734,12 +3307,18 @@ def validate(dataset_dir: Path) -> list[str]:
     }
     rtt_type_counts: Counter = Counter()
     rtt_hop_counts: Counter = Counter()
+    rtt_density_counts: Counter = Counter()
+    rtt_segment_counts: Counter = Counter()
     for r in rtt_rows_c:
         rblk_c = (r.get("annotations") or {}).get("rtt") or {}
         if "rtt_type" in rblk_c:
             rtt_type_counts[str(rblk_c.get("rtt_type"))] += 1
         if "hops" in rblk_c:
             rtt_hop_counts[str(rblk_c.get("hops"))] += 1
+        if "density_tier" in rblk_c:
+            rtt_density_counts[str(rblk_c.get("density_tier"))] += 1
+        if "segment_count" in rblk_c:
+            rtt_segment_counts[str(rblk_c.get("segment_count"))] += 1
     new_c = {
         "llm_perturbed_total": len(llm_rows_c),
         "negatives_total": len(neg_rows_c),
@@ -2752,6 +3331,11 @@ def validate(dataset_dir: Path) -> list[str]:
         "rtt_negative_triplets": actual_counts["rtt_negative_triplets"],
         "by_rtt_type": dict(sorted(rtt_type_counts.items())),
         "by_rtt_hops": {k: rtt_hop_counts[k] for k in sorted(rtt_hop_counts, key=int)},
+        "by_density_tier": dict(sorted(rtt_density_counts.items())),
+        "by_segment_count": {
+            k: rtt_segment_counts[k]
+            for k in sorted(rtt_segment_counts, key=lambda x: int(x) if str(x).isdigit() else 0)
+        },
         "by_group": dict(actual_group_counts),
         "by_triplet_negative_group": dict(Counter(t.get("negative_group") for t in triplets)),
         "by_negative_family": dict(Counter(r.get("negative_family") for r in rows if r.get("negative_family"))),
@@ -2762,10 +3346,13 @@ def validate(dataset_dir: Path) -> list[str]:
     group_count_keys = {"by_group", "by_triplet_negative_group", "by_negative_family"}
     rtt_count_keys = {"rtt_perturbed_total", "by_base_tier_rtt_perturbed", "rtt_negative_triplets"}
     rtt_typed_count_keys = {"by_rtt_type", "by_rtt_hops"}
+    rtt_selection_count_keys = {"by_density_tier", "by_segment_count"}
     for key, val in new_c.items():
         if key in group_count_keys:
             # Group count keys exist only in grouped datasets; pre-group LLM datasets must still validate.
             required = grouped_schema or key in counts
+        elif key in rtt_selection_count_keys:
+            required = key in counts or rtt_selection_cfg is not None
         elif key in rtt_typed_count_keys:
             required = key in counts or rtt_typed_cfg
         elif key in rtt_count_keys:
@@ -3410,6 +3997,25 @@ def validate(dataset_dir: Path) -> list[str]:
         ):
             errors.append("manifest negatives.rtt_perturbation.cache hits/misses invalid")
         rtt_per_doc = rtt_neg_info.get("per_doc")
+        rtt_selection_active = rtt_selection_cfg is not None
+        if rtt_selection_active and active_rtt:
+            _p_total_cfg = sum(int(t["count"]) for t in rtt_selection_cfg["density_tiers"].values())
+            _enabled_entries = [
+                e for e in rtt_types_cfg.values()
+                if isinstance(e, dict) and e.get("enabled", True)
+            ]
+            _enabled_types_cfg = [str(e.get("type")) for e in _enabled_entries]
+            if rtt_neg_info.get("selection") is not True:
+                errors.append("manifest negatives.rtt_perturbation.selection must be true")
+            if rtt_neg_info.get("selection_config") != rtt_selection_cfg:
+                errors.append("manifest negatives.rtt_perturbation.selection_config != config.rtt_perturbation.selection")
+            if rtt_neg_info.get("plans_per_doc") != _p_total_cfg:
+                errors.append(
+                    f"manifest negatives.rtt_perturbation.plans_per_doc {rtt_neg_info.get('plans_per_doc')!r} "
+                    f"!= {_p_total_cfg}"
+                )
+            if rtt_neg_info.get("enabled_types") != _enabled_types_cfg:
+                errors.append("manifest negatives.rtt_perturbation.enabled_types mismatch")
         if active_rtt:
             if not isinstance(rtt_per_doc, dict):
                 errors.append("manifest negatives.rtt_perturbation.per_doc missing")
@@ -3424,9 +4030,20 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append(f"rtt per_doc[{did}]: missing/invalid stats object")
                     continue
                 rows_doc = [r for r in rtt_rows_c if str(r.get("doc_id")) == did]
-                plan_doc = plan_rtt_slots(rcfg, did) if rtt_typed_cfg else []
+                plan_doc = []
+                if rtt_typed_cfg:
+                    try:
+                        plan_doc = plan_rtt_slots(rtt_plan_cfg, did)
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(f"rtt per_doc[{did}]: cannot compute slot plan: {exc}")
                 req = len(plan_doc) if rtt_typed_cfg else rtt_count
                 gen = len(rows_doc)
+                segments_gen_doc = (
+                    sum(
+                        int(((r.get("annotations") or {}).get("rtt") or {}).get("segment_count") or 0)
+                        for r in rows_doc
+                    ) if rtt_selection_active else gen
+                )
                 if st.get("requested") != req:
                     errors.append(f"rtt per_doc[{did}].requested {st.get('requested')!r} != {req}")
                 if st.get("generated") != gen:
@@ -3436,41 +4053,92 @@ def validate(dataset_dir: Path) -> list[str]:
                 if st.get("shortfall") != req - gen:
                     errors.append(f"rtt per_doc[{did}].shortfall negative/invalid")
                 att = st.get("attempts_total")
-                if not isinstance(att, int) or isinstance(att, bool) or att < gen:
-                    errors.append(f"rtt per_doc[{did}].attempts_total invalid (< generated)")
-                    att = gen
+                if not isinstance(att, int) or isinstance(att, bool) or att < segments_gen_doc:
+                    errors.append(
+                        f"rtt per_doc[{did}].attempts_total invalid (< generated segments)"
+                        if rtt_selection_active else
+                        f"rtt per_doc[{did}].attempts_total invalid (< generated)"
+                    )
+                    att = segments_gen_doc
                 skips = st.get("skip_counts")
                 if not isinstance(skips, dict) or any(
                     not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in skips.values()
                 ):
                     errors.append(f"rtt per_doc[{did}].skip_counts invalid")
                     skips = {}
-                if sum(int(v) for v in skips.values()) != att - gen:
-                    errors.append(f"rtt per_doc[{did}]: sum(skip_counts) != attempts_total - generated")
+                exp_doc_skip_sum = att - segments_gen_doc
+                if sum(int(v) for v in skips.values()) != exp_doc_skip_sum:
+                    errors.append(
+                        f"rtt per_doc[{did}]: sum(skip_counts) != attempts_total - generated"
+                        if not rtt_selection_active else
+                        f"rtt per_doc[{did}]: sum(skip_counts) != attempts_total - generated_segments"
+                    )
                 if sorted(st.get("record_ids") or []) != sorted(str(r.get("record_id")) for r in rows_doc):
                     errors.append(f"rtt per_doc[{did}].record_ids != actual RTT rows")
                 if not isinstance(st.get("base_record_ids"), list) or not st.get("base_record_ids"):
                     errors.append(f"rtt per_doc[{did}].base_record_ids missing")
+                if rtt_selection_active:
+                    if st.get("segments_generated") != segments_gen_doc:
+                        errors.append(
+                            f"rtt per_doc[{did}].segments_generated {st.get('segments_generated')!r} "
+                            f"!= actual {segments_gen_doc}"
+                        )
                 if rtt_typed_cfg:
                     exp_by_type_d: dict[str, dict[str, int]] = {}
                     exp_by_hops_d: dict[str, dict[str, int]] = {}
+                    exp_by_tier_d: dict[str, dict[str, int]] = {}
+                    exp_by_seg_d: dict[str, dict[str, int]] = {}
+                    def _new_exp() -> dict[str, int]:
+                        d = {"requested": 0, "generated": 0}
+                        if rtt_selection_active:
+                            d["segments_generated"] = 0
+                        return d
                     for slot in plan_doc:
                         kt, kh = str(slot["rtt_type"]), str(slot["hops"])
-                        exp_by_type_d.setdefault(kt, {"requested": 0, "generated": 0})["requested"] += 1
-                        exp_by_hops_d.setdefault(kh, {"requested": 0, "generated": 0})["requested"] += 1
+                        exp_by_type_d.setdefault(kt, _new_exp())["requested"] += 1
+                        exp_by_hops_d.setdefault(kh, _new_exp())["requested"] += 1
+                        if rtt_selection_active:
+                            ktier = str(slot["density_tier"])
+                            pidx_s = int(slot["plan_index"])
+                            pres_s = (expected_selection_plans.get((did, pidx_s)) or {}).get("plan") or {}
+                            kseg = str(int(pres_s.get("target_sentences", 0)))
+                            exp_by_tier_d.setdefault(ktier, _new_exp())["requested"] += 1
+                            exp_by_seg_d.setdefault(kseg, _new_exp())["requested"] += 1
                     exp_pivot_counts_d: Counter = Counter()
                     exp_chain_counts_d: Counter = Counter()
                     for r in rows_doc:
                         rb = (r.get("annotations") or {}).get("rtt") or {}
                         kt, kh = str(rb.get("rtt_type")), str(rb.get("hops"))
+                        seg_cnt_row = int(rb.get("segment_count") or 0) if rtt_selection_active else 0
                         if kt in exp_by_type_d:
                             exp_by_type_d[kt]["generated"] += 1
+                            if rtt_selection_active:
+                                exp_by_type_d[kt]["segments_generated"] += seg_cnt_row
                         else:
                             errors.append(f"rtt per_doc[{did}]: row {r.get('record_id')} has unexpected rtt_type {kt!r}")
                         if kh in exp_by_hops_d:
                             exp_by_hops_d[kh]["generated"] += 1
+                            if rtt_selection_active:
+                                exp_by_hops_d[kh]["segments_generated"] += seg_cnt_row
                         else:
                             errors.append(f"rtt per_doc[{did}]: row {r.get('record_id')} has unexpected hops {kh!r}")
+                        if rtt_selection_active:
+                            ktier_r = str(rb.get("density_tier"))
+                            kseg_r = str(rb.get("segment_count"))
+                            if ktier_r in exp_by_tier_d:
+                                exp_by_tier_d[ktier_r]["generated"] += 1
+                                exp_by_tier_d[ktier_r]["segments_generated"] += seg_cnt_row
+                            else:
+                                errors.append(
+                                    f"rtt per_doc[{did}]: row {r.get('record_id')} has unexpected density_tier {ktier_r!r}"
+                                )
+                            if kseg_r in exp_by_seg_d:
+                                exp_by_seg_d[kseg_r]["generated"] += 1
+                                exp_by_seg_d[kseg_r]["segments_generated"] += seg_cnt_row
+                            else:
+                                errors.append(
+                                    f"rtt per_doc[{did}]: row {r.get('record_id')} has unexpected segment_count {kseg_r!r}"
+                                )
                         exp_pivot_counts_d[str(rb.get("pivot"))] += 1
                         exp_chain_counts_d["->".join(str(p) for p in (rb.get("pivot_chain") or []))] += 1
                     if st.get("pivot_counts") != dict(sorted(exp_pivot_counts_d.items())):
@@ -3495,6 +4163,7 @@ def validate(dataset_dir: Path) -> list[str]:
                                 errors.append(f"rtt per_doc[{_did}].{field}[{k}] missing/invalid")
                                 continue
                             exp_short = max(0, exp["requested"] - exp["generated"])
+                            exp_segs = exp["segments_generated"] if rtt_selection_active else exp["generated"]
                             if det.get("requested") != exp["requested"]:
                                 errors.append(
                                     f"rtt per_doc[{_did}].{field}[{k}].requested {det.get('requested')!r} != {exp['requested']}"
@@ -3507,26 +4176,38 @@ def validate(dataset_dir: Path) -> list[str]:
                                 errors.append(
                                     f"rtt per_doc[{_did}].{field}[{k}].shortfall {det.get('shortfall')!r} != {exp_short}"
                                 )
+                            if rtt_selection_active and det.get("segments_generated") != exp_segs:
+                                errors.append(
+                                    f"rtt per_doc[{_did}].{field}[{k}].segments_generated "
+                                    f"{det.get('segments_generated')!r} != {exp_segs}"
+                                )
                             datt = det.get("attempts_total")
-                            if not isinstance(datt, int) or isinstance(datt, bool) or datt < exp["generated"]:
+                            if not isinstance(datt, int) or isinstance(datt, bool) or datt < exp_segs:
                                 errors.append(
                                     f"rtt per_doc[{_did}].{field}[{k}].attempts_total invalid"
                                 )
-                                datt = exp["generated"]
+                                datt = exp_segs
                             dsk = det.get("skip_counts")
                             if not isinstance(dsk, dict) or any(
                                 not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in dsk.values()
                             ):
                                 errors.append(f"rtt per_doc[{_did}].{field}[{k}].skip_counts invalid")
                                 dsk = {}
-                            if sum(int(v) for v in dsk.values()) != datt - exp["generated"]:
+                            if sum(int(v) for v in dsk.values()) != datt - exp_segs:
                                 errors.append(
                                     f"rtt per_doc[{_did}].{field}[{k}]: sum(skip_counts) != attempts_total - generated"
+                                    if not rtt_selection_active else
+                                    f"rtt per_doc[{_did}].{field}[{k}]: sum(skip_counts) != attempts_total - generated_segments"
                                 )
 
                     _check_detail_map("by_type", exp_by_type_d, st.get("by_type"))
                     _check_detail_map("by_hops", exp_by_hops_d, st.get("by_hops"))
-                    for detail_field in ("by_type", "by_hops"):
+                    detail_fields = ["by_type", "by_hops"]
+                    if rtt_selection_active:
+                        _check_detail_map("by_density_tier", exp_by_tier_d, st.get("by_density_tier"))
+                        _check_detail_map("by_segment_count", exp_by_seg_d, st.get("by_segment_count"))
+                        detail_fields += ["by_density_tier", "by_segment_count"]
+                    for detail_field in detail_fields:
                         det_map = st.get(detail_field)
                         if isinstance(det_map, dict):
                             att_sum = sum(
@@ -3557,8 +4238,12 @@ def validate(dataset_dir: Path) -> list[str]:
                             ag = out_agg.setdefault(k, {
                                 "requested": 0, "generated": 0, "shortfall": 0,
                                 "attempts_total": 0, "skip_counts": {},
+                                **({"segments_generated": 0} if rtt_selection_active else {}),
                             })
-                            for f in ("requested", "generated", "shortfall", "attempts_total"):
+                            agg_fields = ("requested", "generated", "shortfall", "attempts_total")
+                            if rtt_selection_active:
+                                agg_fields += ("segments_generated",)
+                            for f in agg_fields:
                                 if isinstance(det.get(f), int) and not isinstance(det.get(f), bool):
                                     ag[f] += int(det[f])
                             for sk, sv in (det.get("skip_counts") or {}).items():
@@ -3578,6 +4263,99 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append("manifest negatives.rtt_perturbation.type_stats != sum(per_doc.by_type)")
                 if rtt_neg_info.get("hop_stats") != exp_hop_stats:
                     errors.append("manifest negatives.rtt_perturbation.hop_stats != sum(per_doc.by_hops)")
+                if rtt_selection_active:
+                    exp_tier_stats = _agg_detail("by_density_tier")
+                    exp_seg_stats_raw = _agg_detail("by_segment_count")
+                    exp_seg_stats = {
+                        k: exp_seg_stats_raw[k]
+                        for k in sorted(exp_seg_stats_raw, key=lambda x: int(x) if str(x).isdigit() else 0)
+                    }
+                    if rtt_neg_info.get("tier_stats") != exp_tier_stats:
+                        errors.append("manifest negatives.rtt_perturbation.tier_stats != sum(per_doc.by_density_tier)")
+                    if rtt_neg_info.get("segment_stats") != exp_seg_stats:
+                        errors.append("manifest negatives.rtt_perturbation.segment_stats != sum(per_doc.by_segment_count)")
+                    exp_dens_c: Counter = Counter()
+                    exp_segc_c: Counter = Counter()
+                    exp_td_c: Counter = Counter()
+                    for r in rtt_rows_c:
+                        rblk_m = (r.get("annotations") or {}).get("rtt") or {}
+                        exp_dens_c[str(rblk_m.get("density_tier"))] += 1
+                        exp_segc_c[str(rblk_m.get("segment_count"))] += 1
+                        exp_td_c[f"{rblk_m.get('rtt_type')}|{rblk_m.get('density_tier')}"] += 1
+                    if rtt_neg_info.get("by_density_tier") != dict(sorted(exp_dens_c.items())):
+                        errors.append("manifest negatives.rtt_perturbation.by_density_tier != actual RTT rows")
+                    exp_segc_map = {k: exp_segc_c[k] for k in sorted(exp_segc_c, key=lambda x: int(x))}
+                    if rtt_neg_info.get("by_segment_count") != exp_segc_map:
+                        errors.append("manifest negatives.rtt_perturbation.by_segment_count != actual RTT rows")
+                    if rtt_neg_info.get("by_type_density_tier") != dict(sorted(exp_td_c.items())):
+                        errors.append("manifest negatives.rtt_perturbation.by_type_density_tier != actual RTT rows")
+                    # Plan pairing / exact-plan coverage recomputation.
+                    exp_enabled_types = [
+                        str(e.get("type")) for e in rtt_types_cfg.values()
+                        if isinstance(e, dict) and e.get("enabled", True)
+                    ]
+                    exp_type_counter = Counter(exp_enabled_types)
+                    pp = rtt_neg_info.get("plan_pairing")
+                    if not isinstance(pp, dict):
+                        errors.append("manifest negatives.rtt_perturbation.plan_pairing missing/invalid")
+                    else:
+                        rows_by_dp: dict[tuple[str, str], list[dict[str, Any]]] = {}
+                        for r in rtt_rows_c:
+                            rblk_m = (r.get("annotations") or {}).get("rtt") or {}
+                            rows_by_dp.setdefault(
+                                (str(r.get("doc_id")), str(rblk_m.get("selection_plan_id"))), []
+                            ).append(r)
+                        p_tot = p_comp = p_part = p_miss = 0
+                        plan_row_counts: Counter = Counter()
+                        t_plan_exp: Counter = Counter()
+                        t_plan_pres: Counter = Counter()
+                        for did_k in doc_by_id:
+                            pdefs_k = selection_plan_defs(rtt_plan_cfg, did_k)
+                            for pdef_k in pdefs_k:
+                                p_tot += 1
+                                pid_k = str(pdef_k["selection_plan_id"])
+                                prows_k = rows_by_dp.get((did_k, pid_k), [])
+                                plan_row_counts[str(len(prows_k))] += 1
+                                act_types_k = Counter(
+                                    str(((r.get("annotations") or {}).get("rtt") or {}).get("rtt_type"))
+                                    for r in prows_k
+                                )
+                                for t_k in exp_type_counter:
+                                    t_plan_exp[t_k] += 1
+                                for t_k in act_types_k:
+                                    t_plan_pres[t_k] += 1
+                                if not prows_k:
+                                    p_miss += 1
+                                elif act_types_k == exp_type_counter:
+                                    p_comp += 1
+                                else:
+                                    p_part += 1
+                        exp_pp = {
+                            "plans_total": p_tot,
+                            "plans_complete": p_comp,
+                            "plans_partial": p_part,
+                            "plans_missing": p_miss,
+                            "exact_plan_coverage": round(p_comp / p_tot, 6) if p_tot else 0.0,
+                            "enabled_types": exp_enabled_types,
+                            "by_plan_generated_rows": dict(
+                                sorted(plan_row_counts.items(), key=lambda kv: int(kv[0]))
+                            ),
+                            "by_type_plan_coverage": {
+                                t_k: {
+                                    "plans_total": int(t_plan_exp[t_k]),
+                                    "plans_with_row": int(t_plan_pres[t_k]),
+                                    "coverage": round(t_plan_pres[t_k] / t_plan_exp[t_k], 6)
+                                    if t_plan_exp[t_k] else 0.0,
+                                }
+                                for t_k in sorted(exp_type_counter)
+                            },
+                        }
+                        if pp != exp_pp:
+                            errors.append(
+                                f"manifest negatives.rtt_perturbation.plan_pairing != recomputed {exp_pp!r}"
+                            )
+                        if rtt_neg_info.get("by_type_density_tier") != dict(sorted(exp_td_c.items())):
+                            errors.append("manifest negatives.rtt_perturbation.by_type_density_tier != actual RTT rows")
         else:
             if rtt_rows_c:
                 errors.append("RTT rows present but rtt_perturbation disabled/count=0")

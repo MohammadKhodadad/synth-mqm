@@ -21,8 +21,10 @@ import difflib
 import hashlib
 import itertools
 import json
+import math
 import os
 import random
+import re
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -59,7 +61,22 @@ DEFAULT_RTT_CONFIG: dict[str, Any] = {
     "seed": None,
 }
 RTT_TYPE_KEYS = {"enabled", "type", "pivots", "count", "hops", "hop_counts"}
-RTT_CONFIG_KEYS = set(DEFAULT_RTT_CONFIG) | {"types", "max_attempts_per_row"}
+RTT_CONFIG_KEYS = set(DEFAULT_RTT_CONFIG) | {"types", "max_attempts_per_row", "selection"}
+RTT_SELECTION_KEYS = {
+    "distinct_paragraphs", "risk_aware", "min_sentences", "max_sentences", "seed", "density_tiers",
+}
+RTT_SELECTION_TIER_KEYS = {"fraction", "count"}
+# Language-agnostic sentence risk weights (documented in research/16-rtt-multisegment-selection.md).
+# score = 2.0*digits + 1.5*proper-noun-like tokens + 0.75*punctuation marks + 1.0*length_score
+# where length_score = min(word_count, 40) / 40 (prefers longer prose sentences within the eligible range).
+RISK_WEIGHTS = {
+    "digit_count": 2.0,
+    "proper_noun_count": 1.5,
+    "punctuation_count": 0.75,
+    "length_score": 1.0,
+}
+RISK_PUNCTUATION = set(",;()[]\"'\u201c\u201d\u2018\u2019\u00ab\u00bb")
+RISK_LENGTH_CAP = 40
 
 # Expected script sanity per supported language (at least one character in range).
 _SCRIPT_RANGES: dict[str, tuple[tuple[int, int], ...]] = {
@@ -106,7 +123,99 @@ def _validate_rtt_pivots(
     return pivots
 
 
-def _validate_rtt_type_entry(name: str, raw: Any) -> dict[str, Any]:
+def _validate_rtt_selection(raw: Any, *, config_seed: int) -> dict[str, Any]:
+    """Strictly validate/normalize ``rtt_perturbation.selection`` (multi-sentence RTT)."""
+    if not isinstance(raw, dict):
+        raise ValueError("rtt_perturbation.selection must be a JSON object")
+    bad = sorted(set(raw) - RTT_SELECTION_KEYS)
+    if bad:
+        raise ValueError(f"unknown rtt_perturbation.selection key(s): {bad}")
+    dp = raw.get("distinct_paragraphs", True)
+    if not isinstance(dp, bool):
+        raise ValueError("rtt_perturbation.selection.distinct_paragraphs must be a boolean")
+    if dp is not True:
+        raise ValueError(
+            "rtt_perturbation.selection.distinct_paragraphs=false is not supported; "
+            "only distinct_paragraphs=true (one sentence per paragraph) is supported"
+        )
+    risk_aware = raw.get("risk_aware", True)
+    if not isinstance(risk_aware, bool):
+        raise ValueError("rtt_perturbation.selection.risk_aware must be a boolean")
+    min_s = raw.get("min_sentences", 1)
+    if not _is_int(min_s) or int(min_s) < 1:
+        raise ValueError("rtt_perturbation.selection.min_sentences must be an integer >= 1")
+    max_s = raw.get("max_sentences", 10)
+    if not _is_int(max_s) or int(max_s) < 1:
+        raise ValueError("rtt_perturbation.selection.max_sentences must be an integer >= 1")
+    if int(max_s) < int(min_s):
+        raise ValueError(
+            f"rtt_perturbation.selection.max_sentences ({max_s}) must be >= min_sentences ({min_s})"
+        )
+    seed = raw.get("seed")
+    if seed is None:
+        seed = config_seed
+    if not _is_int(seed):
+        raise ValueError("rtt_perturbation.selection.seed must be an integer or null")
+    tiers_raw = raw.get("density_tiers")
+    if not isinstance(tiers_raw, dict) or not tiers_raw:
+        raise ValueError("rtt_perturbation.selection.density_tiers must be a non-empty object")
+    tiers: dict[str, dict[str, Any]] = {}
+    seen_names: set[str] = set()
+    for name, tier_raw in tiers_raw.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("rtt_perturbation.selection.density_tiers tier names must be non-empty strings")
+        if name in seen_names:
+            raise ValueError(f"rtt_perturbation.selection.density_tiers contains duplicate tier name {name!r}")
+        seen_names.add(name)
+        if not isinstance(tier_raw, dict):
+            raise ValueError(f"rtt_perturbation.selection.density_tiers[{name!r}] must be an object")
+        bad_t = sorted(set(tier_raw) - RTT_SELECTION_TIER_KEYS)
+        if bad_t:
+            raise ValueError(f"unknown rtt_perturbation.selection.density_tiers[{name!r}] key(s): {bad_t}")
+        missing_t = sorted(RTT_SELECTION_TIER_KEYS - set(tier_raw))
+        if missing_t:
+            raise ValueError(
+                f"rtt_perturbation.selection.density_tiers[{name!r}] missing key(s): {missing_t}"
+            )
+        frac = tier_raw.get("fraction")
+        if not isinstance(frac, (list, tuple)) or len(frac) != 2:
+            raise ValueError(
+                f"rtt_perturbation.selection.density_tiers[{name!r}].fraction must be a two-number list [lo, hi]"
+            )
+        lo, hi = frac[0], frac[1]
+        if not _is_number(lo) or not _is_number(hi):
+            raise ValueError(
+                f"rtt_perturbation.selection.density_tiers[{name!r}].fraction entries must be numbers"
+            )
+        lo_f, hi_f = float(lo), float(hi)
+        if not (0.0 <= lo_f <= hi_f <= 1.0):
+            raise ValueError(
+                f"rtt_perturbation.selection.density_tiers[{name!r}].fraction must satisfy 0 <= lo <= hi <= 1, "
+                f"got [{lo_f}, {hi_f}]"
+            )
+        cnt = tier_raw.get("count")
+        if not _is_int(cnt) or int(cnt) < 0:
+            raise ValueError(
+                f"rtt_perturbation.selection.density_tiers[{name!r}].count must be an integer >= 0"
+            )
+        tiers[name] = {"fraction": [lo_f, hi_f], "count": int(cnt)}
+    if sum(int(t["count"]) for t in tiers.values()) <= 0:
+        raise ValueError(
+            "rtt_perturbation.selection.density_tiers requires at least one tier with count > 0"
+        )
+    return {
+        "distinct_paragraphs": True,
+        "risk_aware": risk_aware,
+        "min_sentences": int(min_s),
+        "max_sentences": int(max_s),
+        "seed": int(seed),
+        "density_tiers": tiers,
+    }
+
+
+def _validate_rtt_type_entry(
+    name: str, raw: Any, *, selection_plans: int | None = None,
+) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError(f"rtt_perturbation.types[{name!r}] must be an object")
     bad = sorted(set(raw) - RTT_TYPE_KEYS)
@@ -146,6 +255,85 @@ def _validate_rtt_type_entry(name: str, raw: Any) -> dict[str, Any]:
     allowed_hops = RTT_ALLOWED_HOPS[rtype]
     has_hops = "hops" in raw or "hop_counts" in raw
     hops_raw = raw.get("hops") if "hops" in raw else raw.get("hop_counts")
+    if selection_plans is not None:
+        # Selection mode: every enabled type is paired across the P selection plans; count is
+        # optional and, when present, must equal P. single_round/low_resource hops stay 1;
+        # multi_hop allows an exact per-hop dict summing to P or a hop list (seeded per plan).
+        if has_count and count_val != selection_plans:
+            raise ValueError(
+                f"rtt_perturbation.types[{name!r}].count ({count_val}) must equal selection plan count "
+                f"P={selection_plans}"
+            )
+        if not has_hops:
+            if rtype == "multi_hop":
+                hops_norm = [2, 3, 4]
+            else:
+                hops_norm = [1]
+            return {
+                "enabled": enabled, "type": rtype, "pivots": pivots,
+                "count": int(selection_plans), "hops": hops_norm,
+            }
+        if isinstance(hops_raw, dict):
+            if not hops_raw:
+                raise ValueError(
+                    f"rtt_perturbation.types[{name!r}].hops object must be non-empty"
+                )
+            per_hop: dict[str, int] = {}
+            for hk, hv in hops_raw.items():
+                if not isinstance(hk, str) or not hk.isdigit() or str(int(hk)) != hk:
+                    raise ValueError(
+                        f"rtt_perturbation.types[{name!r}].hops key {hk!r} must be a canonical positive integer string"
+                    )
+                h = int(hk)
+                if h not in allowed_hops:
+                    raise ValueError(
+                        f"rtt_perturbation.types[{name!r}].hops hop {h} not allowed for type {rtype!r}; "
+                        f"allowed: {list(allowed_hops)}"
+                    )
+                if not _is_int(hv) or int(hv) < 0:
+                    raise ValueError(
+                        f"rtt_perturbation.types[{name!r}].hops[{hk!r}] must be an integer >= 0"
+                    )
+                per_hop[str(h)] = int(hv)
+            hops_norm = {str(h): per_hop[str(h)] for h in sorted(int(x) for x in per_hop)}
+            total = sum(hops_norm.values())
+            if total != selection_plans:
+                raise ValueError(
+                    f"rtt_perturbation.types[{name!r}].hops counts sum ({total}) must equal selection plan "
+                    f"count P={selection_plans}"
+                )
+            return {
+                "enabled": enabled, "type": rtype, "pivots": pivots,
+                "count": int(selection_plans), "hops": hops_norm,
+            }
+        if isinstance(hops_raw, list):
+            if not hops_raw:
+                raise ValueError(
+                    f"rtt_perturbation.types[{name!r}].hops list must be non-empty"
+                )
+            seen: set[int] = set()
+            hs: list[int] = []
+            for h in hops_raw:
+                if not _is_int(h) or int(h) not in allowed_hops:
+                    raise ValueError(
+                        f"rtt_perturbation.types[{name!r}].hops invalid hop {h!r} for type {rtype!r}; "
+                        f"allowed: {list(allowed_hops)}"
+                    )
+                hi = int(h)
+                if hi in seen:
+                    raise ValueError(
+                        f"rtt_perturbation.types[{name!r}].hops contains duplicate hop {hi}"
+                    )
+                seen.add(hi)
+                hs.append(hi)
+            return {
+                "enabled": enabled, "type": rtype, "pivots": pivots,
+                "count": int(selection_plans), "hops": sorted(hs),
+            }
+        raise ValueError(
+            f"rtt_perturbation.types[{name!r}].hops must be a non-empty list of allowed hop "
+            f"counts or an object mapping hop -> per-doc count"
+        )
     if not has_hops:
         if count_val is None:
             raise ValueError(
@@ -224,7 +412,7 @@ def _validate_rtt_type_entry(name: str, raw: Any) -> dict[str, Any]:
     }
 
 
-def _validate_rtt_types(raw: Any) -> dict[str, dict[str, Any]]:
+def _validate_rtt_types(raw: Any, *, selection_plans: int | None = None) -> dict[str, dict[str, Any]]:
     if isinstance(raw, dict):
         if not raw:
             raise ValueError("rtt_perturbation.types must be a non-empty object")
@@ -256,7 +444,7 @@ def _validate_rtt_types(raw: Any) -> dict[str, dict[str, Any]]:
     for name, ent_raw in items:
         if not isinstance(name, str) or not name.strip():
             raise ValueError(f"rtt_perturbation.types entry name must be a non-empty string, got {name!r}")
-        out[name] = _validate_rtt_type_entry(name, ent_raw)
+        out[name] = _validate_rtt_type_entry(name, ent_raw, selection_plans=selection_plans)
     return out
 
 
@@ -275,6 +463,13 @@ def validate_rtt_config(raw: Any, *, config_seed: int) -> dict[str, Any]:
     enabled = raw.get("enabled", False)
     if not isinstance(enabled, bool):
         raise ValueError("rtt_perturbation.enabled must be a boolean")
+    selection: dict[str, Any] | None = None
+    selection_plans: int | None = None
+    if "selection" in raw:
+        if "types" not in raw:
+            raise ValueError("rtt_perturbation.selection requires rtt_perturbation.types (typed RTT config)")
+        selection = _validate_rtt_selection(raw.get("selection"), config_seed=config_seed)
+        selection_plans = sum(int(t["count"]) for t in selection["density_tiers"].values())
     typed = "types" in raw
     if typed:
         if "count" in raw or "pivots" in raw:
@@ -331,8 +526,10 @@ def validate_rtt_config(raw: Any, *, config_seed: int) -> dict[str, Any]:
         ma = raw.get("max_attempts_per_row", RTT_MAX_ATTEMPTS)
         if not _is_int(ma) or int(ma) < 1:
             raise ValueError("rtt_perturbation.max_attempts_per_row must be an integer >= 1")
-        out["types"] = _validate_rtt_types(raw.get("types"))
+        out["types"] = _validate_rtt_types(raw.get("types"), selection_plans=selection_plans)
         out["max_attempts_per_row"] = int(ma)
+        if selection is not None:
+            out["selection"] = selection
     else:
         out["count"] = int(count)
         out["pivots"] = pivots
@@ -378,15 +575,88 @@ def _slot_hops_for_type(
     return [int(rng.choice(allowed)) for _ in range(count)]
 
 
+def selection_plan_defs(rcfg: dict[str, Any], doc_id: str | None = None) -> list[dict[str, Any]]:
+    """Expand ``selection.density_tiers`` into ordered per-document plan definitions.
+
+    Plan indices are assigned in tier config order: a tier with ``count=k`` contributes k
+    consecutive plans. Total plans P = sum(tier counts). Returns ``[{plan_index, density_tier,
+    fraction, selection_plan_id}]`` (empty when selection is absent).
+    """
+    sel = rcfg.get("selection")
+    if not isinstance(sel, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    idx = 0
+    for tier_name, tier in (sel.get("density_tiers") or {}).items():
+        for _ in range(int(tier["count"])):
+            pid = f"{doc_id}:selplan{idx}:{tier_name}" if doc_id is not None else None
+            out.append({
+                "plan_index": idx,
+                "density_tier": str(tier_name),
+                "fraction": [float(tier["fraction"][0]), float(tier["fraction"][1])],
+                "selection_plan_id": pid,
+            })
+            idx += 1
+    return out
+
+
+def _selection_hops_for_plan(
+    type_name: str, entry: dict[str, Any], *, rseed: int, doc_id: str, plan_index: int,
+) -> int:
+    hops = entry.get("hops")
+    rtype = str(entry.get("type"))
+    if rtype != "multi_hop":
+        return 1
+    if isinstance(hops, dict):
+        expanded: list[int] = []
+        for h in sorted(hops, key=int):
+            expanded.extend([int(h)] * int(hops[h]))
+        if 0 <= plan_index < len(expanded):
+            return expanded[plan_index]
+        raise ValueError(
+            f"rtt type {type_name!r} selection hops expansion length {len(expanded)} does not cover plan {plan_index}"
+        )
+    allowed = sorted(int(h) for h in (hops or []))
+    if not allowed:
+        return 2
+    if len(allowed) == 1:
+        return allowed[0]
+    rng = random.Random(
+        f"{rseed}:rtt:selection:hops:{type_name}:{rtype}:{doc_id}:plan{plan_index}"
+    )
+    return int(rng.choice(allowed))
+
+
 def plan_rtt_slots(rcfg: dict[str, Any], doc_id: str) -> list[dict[str, Any]]:
     """Deterministic per-document typed slot plan from normalized typed config.
 
-    Returns slots in config-type order with a global ``slot_index`` and per-type slot index. Each
-    slot is ``{type_name, rtt_type, hops, slot_index, type_slot}``. Legacy configs return [].
+    Legacy typed configs return slots in config-type order with a global ``slot_index`` and
+    per-type slot index. Selection configs return plan-major paired slots: P plans per document,
+    one slot per enabled type per plan, all sharing ``plan_index``/``density_tier``. Legacy
+    non-typed configs return [].
     """
     slots: list[dict[str, Any]] = []
     slot_index = 0
     rseed = int(rcfg.get("seed", 13))
+    if isinstance(rcfg.get("selection"), dict):
+        for pdef in selection_plan_defs(rcfg, doc_id):
+            plan_idx = int(pdef["plan_index"])
+            for type_name, entry in rtt_type_entries(rcfg):
+                if not entry.get("enabled", True):
+                    continue
+                slots.append({
+                    "type_name": type_name,
+                    "rtt_type": str(entry["type"]),
+                    "hops": _selection_hops_for_plan(
+                        type_name, entry, rseed=rseed, doc_id=doc_id, plan_index=plan_idx,
+                    ),
+                    "slot_index": slot_index,
+                    "type_slot": plan_idx,
+                    "plan_index": plan_idx,
+                    "density_tier": str(pdef["density_tier"]),
+                })
+                slot_index += 1
+        return slots
     for type_name, entry in rtt_type_entries(rcfg):
         if not entry.get("enabled", True):
             continue
@@ -411,6 +681,10 @@ def plan_rtt_slots(rcfg: dict[str, Any], doc_id: str) -> list[dict[str, Any]]:
 
 
 def rtt_typed_requested_per_doc(rcfg: dict[str, Any]) -> int:
+    if isinstance(rcfg.get("selection"), dict):
+        p = sum(int(t["count"]) for t in rcfg["selection"]["density_tiers"].values())
+        enabled_types = sum(1 for _n, e in rtt_type_entries(rcfg) if e.get("enabled", True))
+        return p * enabled_types
     return sum(
         int(entry.get("count", 0))
         for _name, entry in rtt_type_entries(rcfg)
@@ -440,6 +714,262 @@ def eligible_rtt_sentences(text: str, excluded_spans: list[tuple[int, int]] | No
         if any(_span_conflict(int(s.start), int(s.end), int(xs), int(xe)) for xs, xe in excluded):
             continue
         out.append(s)
+    return out
+
+
+_PARAGRAPH_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
+
+
+def paragraph_spans(text: str) -> list[tuple[int, int]]:
+    """Return paragraph spans on blank-line boundaries (robust to ``\\r\\n``/lone ``\\r``/whitespace lines).
+
+    A paragraph is a maximal run of non-whitespace lines; its span covers from the start of its
+    first line to the end of its last non-whitespace line (internal line breaks included, trailing
+    blank lines excluded). Empty/whitespace-only paragraphs are skipped.
+    """
+    spans: list[tuple[int, int]] = []
+    if not text:
+        return spans
+    n = len(text)
+    pos = 0
+    start: int | None = None
+    end: int = 0
+    while pos < n:
+        m = _PARAGRAPH_LINE_RE.match(text, pos)
+        if m is None:
+            break
+        raw = m.group(0)
+        nxt = m.end()
+        if nxt <= pos:
+            break
+        content = raw.rstrip("\r\n")
+        if content.strip():
+            if start is None:
+                start = pos
+            end = pos + len(content)
+        elif start is not None:
+            spans.append((start, end))
+            start = None
+        pos = nxt
+    if start is not None:
+        spans.append((start, end))
+    return spans
+
+
+def sentence_paragraph_index(sentence_start: int, spans: list[tuple[int, int]]) -> int | None:
+    """Paragraph index containing ``sentence_start`` (``None`` if outside all paragraph spans)."""
+    for idx, (ps, pe) in enumerate(spans):
+        if ps <= sentence_start < pe:
+            return idx
+    return None
+
+
+def eligibility_rtt_candidates(text: str) -> list[dict[str, Any]]:
+    """Eligible RTT sentences mapped to paragraph indices (document order)."""
+    spans = paragraph_spans(text)
+    out: list[dict[str, Any]] = []
+    for sent in eligible_rtt_sentences(text):
+        pidx = sentence_paragraph_index(int(sent.start), spans)
+        if pidx is None:
+            continue
+        out.append({
+            "sentence": sent,
+            "source_sentence": str(sent.text),
+            "segment_start": int(sent.start),
+            "segment_end": int(sent.end),
+            "paragraph_index": int(pidx),
+        })
+    return out
+
+
+def rtt_risk_features(sentence_text: str) -> dict[str, Any]:
+    """Language-agnostic safe sentence risk proxies (see RISK_WEIGHTS)."""
+    tokens = sentence_text.split()
+    proper = 0
+    for tok in tokens[1:]:
+        stripped = tok.strip(".,;:()[]\"'\u201c\u201d\u2018\u2019\u00ab\u00bb\u2014\u2013")
+        alpha = next((ch for ch in stripped if ch.isalpha()), None)
+        if alpha is not None and alpha.isupper():
+            proper += 1
+    digit_count = sum(1 for ch in sentence_text if ch.isdigit())
+    punct_count = sum(1 for ch in sentence_text if ch in RISK_PUNCTUATION)
+    wc = int(word_count(sentence_text))
+    length_score = round(min(max(wc, 0), RISK_LENGTH_CAP) / RISK_LENGTH_CAP, 4)
+    return {
+        "digit_count": int(digit_count),
+        "proper_noun_count": int(proper),
+        "punctuation_count": int(punct_count),
+        "word_count": wc,
+        "length_score": length_score,
+    }
+
+
+def rtt_risk_score(features: dict[str, Any]) -> float:
+    return round(
+        RISK_WEIGHTS["digit_count"] * int(features["digit_count"])
+        + RISK_WEIGHTS["proper_noun_count"] * int(features["proper_noun_count"])
+        + RISK_WEIGHTS["punctuation_count"] * int(features["punctuation_count"])
+        + RISK_WEIGHTS["length_score"] * float(features["length_score"]),
+        6,
+    )
+
+
+def sample_selection_target(
+    rcfg: dict[str, Any], doc_id: str, plan_def: dict[str, Any], n_eligible: int,
+    n_paragraphs: int,
+) -> int:
+    """Deterministic tier target count for one plan.
+
+    Uniform integer in ``[ceil(lo*N), floor(hi*N)]`` inclusive; when the interval is empty
+    (``floor(hi*N) < ceil(lo*N)``) we fall back to ``ceil(lo*N)``. The sampled value is then
+    clamped to ``[min_sentences, max_sentences]`` and to the available distinct paragraphs
+    (``target = min(target, n_paragraphs)``).
+    """
+    sel = rcfg["selection"]
+    plan_index = int(plan_def["plan_index"])
+    lo, hi = (float(plan_def["fraction"][0]), float(plan_def["fraction"][1]))
+    lower = math.ceil(lo * n_eligible)
+    upper = math.floor(hi * n_eligible)
+    if upper < lower:
+        upper = lower
+    rng = random.Random(
+        f"{int(sel['seed'])}:rtt:selection:target:{doc_id}:plan{plan_index}"
+    )
+    sampled = int(rng.randint(lower, upper)) if upper >= lower else int(lower)
+    target = max(int(sel["min_sentences"]), min(int(sel["max_sentences"]), sampled))
+    target = min(target, int(n_paragraphs))
+    return max(0, int(target))
+
+
+def _canonical_candidate(c: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "source_sentence": str(c["source_sentence"]),
+        "segment_start": int(c["segment_start"]),
+        "segment_end": int(c["segment_end"]),
+        "paragraph_index": int(c["paragraph_index"]),
+        "selection_rank": int(c["selection_rank"]),
+        "risk_score": float(c["risk_score"]),
+        "risk_features": dict(c["risk_features"]),
+    }
+
+
+def compute_selection_plan(
+    rcfg: dict[str, Any], doc_id: str, plan_def: dict[str, Any], base_text: str,
+    *, prior_used_spans: set[tuple[int, int]] | list[tuple[int, int]] | None = None,
+    prior_used_paragraphs: set[int] | list[int] | None = None,
+) -> dict[str, Any]:
+    """Compute shared deterministic selection metadata for one plan on one base text.
+
+    Returns eligible counts, sampled target, initial selected sentences (shared across RTT
+    types paired on the plan), the full ranked candidate list (used for per-segment retries),
+    and updated prior-use state. Disjoint sentence spans across plans of the same base are
+    preferred whenever enough fresh paragraphs exist.
+    """
+    sel = rcfg["selection"]
+    seed = int(sel["seed"])
+    risk_aware = bool(sel["risk_aware"])
+    plan_index = int(plan_def["plan_index"])
+    cands = eligibility_rtt_candidates(base_text)
+    n_eligible = len(cands)
+    paragraphs = sorted({int(c["paragraph_index"]) for c in cands})
+    n_paragraphs = len(paragraphs)
+    if n_eligible == 0 or n_paragraphs == 0:
+        return {
+            "eligible_sentences": 0, "eligible_paragraphs": 0,
+            "target_sentences": 0, "target_fraction": 0.0,
+            "initial_selected": [], "ranked_candidates": [],
+            "used_spans_after": sorted(set(prior_used_spans or [])),
+            "used_paragraphs_after": sorted(set(prior_used_paragraphs or [])),
+            "skipped_reason": "no_eligible_sentence",
+        }
+    target = sample_selection_target(rcfg, doc_id, plan_def, n_eligible, n_paragraphs)
+    tie_rng = random.Random(f"{seed}:rtt:selection:rank:{doc_id}:plan{plan_index}")
+    ranked: list[dict[str, Any]] = []
+    for c in cands:
+        feats = rtt_risk_features(c["source_sentence"])
+        score = rtt_risk_score(feats)
+        ranked.append({
+            "source_sentence": c["source_sentence"],
+            "segment_start": c["segment_start"],
+            "segment_end": c["segment_end"],
+            "paragraph_index": c["paragraph_index"],
+            "risk_score": score,
+            "risk_features": feats,
+            "tie_break": tie_rng.random(),
+        })
+    if risk_aware:
+        ranked.sort(key=lambda c: (-c["risk_score"], c["tie_break"], c["segment_start"], c["segment_end"]))
+    else:
+        ranked.sort(key=lambda c: (c["tie_break"], c["segment_start"], c["segment_end"]))
+    for i, c in enumerate(ranked):
+        c["selection_rank"] = i
+    prior_spans = {(int(s), int(e)) for s, e in (prior_used_spans or [])}
+    prior_paras = {int(p) for p in (prior_used_paragraphs or [])}
+    fresh_paras = set(paragraphs) - prior_paras
+    chosen: set[int] = set()
+    selected: list[dict[str, Any]] = []
+
+    def _take(candidates_iter: list[dict[str, Any]]) -> None:
+        for c in candidates_iter:
+            if len(selected) >= target:
+                return
+            p = int(c["paragraph_index"])
+            if p in chosen:
+                continue
+            selected.append(c)
+            chosen.add(p)
+
+    if len(fresh_paras) >= target:
+        _take([c for c in ranked if c["paragraph_index"] in fresh_paras])
+    else:
+        _take([c for c in ranked if c["paragraph_index"] in fresh_paras])
+        if len(selected) < target:
+            remaining = [c for c in ranked if c["paragraph_index"] not in chosen]
+            remaining.sort(key=lambda c: (
+                (int(c["segment_start"]), int(c["segment_end"])) in prior_spans,
+                int(c["selection_rank"]),
+            ))
+            _take(remaining)
+    selected_sorted = sorted(selected, key=lambda c: (c["segment_start"], c["segment_end"]))
+    initial_selected = [_canonical_candidate(c) for c in selected_sorted]
+    ranked_canonical = [_canonical_candidate(c) for c in ranked]
+    used_spans_after = sorted(prior_spans | {(int(c["segment_start"]), int(c["segment_end"])) for c in selected})
+    used_paras_after = sorted(prior_paras | {int(c["paragraph_index"]) for c in selected})
+    return {
+        "eligible_sentences": n_eligible,
+        "eligible_paragraphs": n_paragraphs,
+        "target_sentences": int(target),
+        "target_fraction": round(int(target) / n_eligible, 6),
+        "initial_selected": initial_selected,
+        "ranked_candidates": ranked_canonical,
+        "used_spans_after": used_spans_after,
+        "used_paragraphs_after": used_paras_after,
+        "skipped_reason": None,
+    }
+
+
+def compute_document_selection_plans(
+    rcfg: dict[str, Any], doc_id: str, base_texts: dict[str, str], base_ids: list[str],
+) -> dict[int, dict[str, Any]]:
+    """Compute all plans for one document (shared by builder and validator)."""
+    defs = selection_plan_defs(rcfg, doc_id)
+    if not base_ids:
+        return {}
+    state: dict[str, tuple[set[tuple[int, int]], set[int]]] = {}
+    out: dict[int, dict[str, Any]] = {}
+    for pdef in defs:
+        pidx = int(pdef["plan_index"])
+        bid = str(base_ids[pidx % len(base_ids)])
+        prior_spans, prior_paras = state.get(bid, (set(), set()))
+        res = compute_selection_plan(
+            rcfg, doc_id, pdef, str(base_texts[bid]),
+            prior_used_spans=prior_spans, prior_used_paragraphs=prior_paras,
+        )
+        state[bid] = (
+            {(int(s), int(e)) for s, e in res["used_spans_after"]},
+            {int(p) for p in res["used_paragraphs_after"]},
+        )
+        out[pidx] = {"plan_def": pdef, "base_record_id": bid, "plan": res}
     return out
 
 
@@ -704,6 +1234,13 @@ def build_rtt_rows(
     per-document type/hop quotas, multi-hop pivot chains and composite Argos descriptors.
     """
     rcfg = validate_rtt_config(cfg.get("rtt_perturbation", DEFAULT_RTT_CONFIG), config_seed=seed)
+    if isinstance(rcfg.get("selection"), dict):
+        return _build_rtt_selection_rows(
+            anchors, base_rows, langs, rcfg, seed,
+            deterministic_neg_rows=deterministic_neg_rows, llm_neg_rows=llm_neg_rows,
+            translator=translator, cache_dir=cache_dir, argos_packages_dir=argos_packages_dir,
+            max_attempts=max_attempts,
+        )
     typed = "types" in rcfg
     entries = rtt_type_entries(rcfg)
     enabled = bool(rcfg["enabled"])
@@ -1251,6 +1788,714 @@ def build_rtt_rows(
             "MQM errors/scores and are never gold_by_construction."
         )
     return rows_out, info
+
+
+def _build_rtt_selection_rows(
+    anchors: list[dict[str, Any]],
+    base_rows: list[dict[str, Any]],
+    langs: list[str],
+    rcfg: dict[str, Any],
+    seed: int,
+    *,
+    deterministic_neg_rows: list[dict[str, Any]] | None = None,
+    llm_neg_rows: list[dict[str, Any]] | None = None,
+    translator: Any = None,
+    cache_dir: Path | str | None = None,
+    argos_packages_dir: Path | str | None = None,
+    max_attempts: int | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Multi-sentence distinct-paragraph RTT selection generation (pending audit)."""
+    del anchors, langs  # doc/language metadata comes from eligible base rows
+    sel = rcfg["selection"]
+    entries = rtt_type_entries(rcfg)
+    enabled_entries = [(name, entry) for name, entry in entries if entry.get("enabled", True)]
+    enabled = bool(rcfg["enabled"])
+    plan_defs_template = selection_plan_defs(rcfg, None)
+    p_count = len(plan_defs_template)
+    enabled_rtt_types = [str(entry["type"]) for _name, entry in enabled_entries]
+    requested_per_doc = p_count * len(enabled_entries)
+    active = enabled and requested_per_doc > 0
+    pivots: list[str] = []
+    for _name, entry in enabled_entries:
+        for p in entry.get("pivots") or []:
+            if p not in pivots:
+                pivots.append(p)
+    effective_max_attempts = (
+        int(max_attempts) if max_attempts is not None
+        else int(rcfg.get("max_attempts_per_row", RTT_MAX_ATTEMPTS))
+    )
+    provider = rcfg["provider"]
+    base_tier = rcfg["base_tier"]
+    rseed = int(rcfg["seed"])
+    docs_plan = _eligible_rtt_bases(base_rows, base_tier)
+    info: dict[str, Any] = {
+        "enabled": enabled, "count": requested_per_doc, "base_tier": base_tier, "provider": provider,
+        "pivots": pivots, "config": dict(rcfg),
+        "selection": True, "selection_config": dict(sel),
+        "plans_per_doc": p_count, "enabled_types": enabled_rtt_types,
+        "max_attempts_per_row": effective_max_attempts,
+        "docs_total": len(docs_plan), "docs_covered": 0,
+        "total_requested": (requested_per_doc * len(docs_plan)) if active else 0,
+        "total_generated": 0, "total_shortfall": (requested_per_doc * len(docs_plan)) if active else 0,
+        "attempts_total": 0, "skip_counts": {}, "by_pivot": {}, "by_lang": {},
+        "by_base_tier": {}, "model_versions": {}, "cache": {"hits": 0, "misses": 0},
+        "per_doc": {}, "cost_usd": 0.0, "note": "",
+        "by_type": {}, "by_hops": {}, "by_pivot_chain": {},
+        "by_density_tier": {}, "by_segment_count": {},
+        "type_stats": {}, "hop_stats": {}, "tier_stats": {}, "segment_stats": {},
+        "plan_pairing": {},
+    }
+    if not active:
+        info["note"] = (
+            "rtt_perturbation disabled/zero: 0 RTT rows generated, no local Argos calls."
+            if not enabled else
+            "rtt_perturbation count=0: 0 RTT rows generated, no local Argos calls."
+        )
+        return [], info
+    if translator is None:
+        translator = ArgosTranslator(packages_dir=argos_packages_dir)
+    cache = RttTranslationCache(cache_dir)
+    try:
+        model_versions = translator.installed_versions()
+    except Exception as exc:  # noqa: BLE001
+        raise RttProviderError(f"failed to read RTT provider model versions: {exc}") from exc
+    if not isinstance(model_versions, dict):
+        model_versions = {}
+    info["model_versions"] = {str(k): str(v) for k, v in sorted(model_versions.items())}
+    info["cache"] = {"hits": 0, "misses": 0, "dir": str(cache_dir) if cache_dir else None}
+
+    seen_texts_by_base: dict[str, set[str]] = {}
+    for b in base_rows:
+        seen_texts_by_base[str(b["record_id"])] = {str(b["candidate_text"])}
+    for r in [*(deterministic_neg_rows or []), *(llm_neg_rows or [])]:
+        bid = str(r.get("base_record_id"))
+        if bid in seen_texts_by_base:
+            seen_texts_by_base[bid].add(str(r.get("candidate_text")))
+
+    rows_out: list[dict[str, Any]] = []
+    seq_by_base: Counter[str] = Counter()
+
+    def _new_detail() -> dict[str, Any]:
+        return {
+            "requested": 0, "generated": 0, "shortfall": 0,
+            "attempts_total": 0, "skip_counts": {}, "segments_generated": 0,
+        }
+
+    def _bump_skip(det: dict[str, Any], reason: str, n: int) -> None:
+        det["skip_counts"][reason] = int(det["skip_counts"].get(reason, 0)) + int(n)
+
+    for doc_plan in docs_plan:
+        aid = str(doc_plan["anchor_id"])
+        lang = str(doc_plan["lang"])
+        did = str(doc_plan["doc_id"])
+        bases = list(doc_plan["bases"])
+        base_ids = [str(b["record_id"]) for b in bases]
+        base_by_id = {str(b["record_id"]): b for b in bases}
+        base_texts = {str(b["record_id"]): str(b["candidate_text"]) for b in bases}
+        plans_for_doc = compute_document_selection_plans(rcfg, did, base_texts, base_ids)
+        slots = plan_rtt_slots(rcfg, did)
+        requested_doc = len(slots)
+        doc_stats: dict[str, Any] = {
+            "anchor_id": aid, "lang": lang, "base_record_ids": list(base_ids),
+            "requested": requested_doc, "generated": 0, "shortfall": 0,
+            "attempts_total": 0, "skip_counts": {}, "pivot_counts": {},
+            "record_ids": [], "eligible_sentence_counts": {}, "pivots_available": {},
+            "segments_generated": 0, "plans_per_doc": p_count,
+        }
+        doc_skip: Counter = Counter()
+        doc_pivots: Counter = Counter()
+        doc_chains: Counter = Counter()
+        doc_attempts = 0
+        doc_segments = 0
+        doc_rows: list[dict[str, Any]] = []
+        doc_type_detail: dict[str, dict[str, Any]] = {}
+        doc_hop_detail: dict[str, dict[str, Any]] = {}
+        doc_tier_detail: dict[str, dict[str, Any]] = {}
+        doc_seg_detail: dict[str, dict[str, Any]] = {}
+
+        for b in bases:
+            bid_b = str(b["record_id"])
+            doc_stats["eligible_sentence_counts"][bid_b] = len(
+                eligible_rtt_sentences(str(b["candidate_text"]))
+            )
+            doc_stats["pivots_available"][bid_b] = [
+                p for p in pivots
+                if p != lang and translator.is_available(lang, p) and translator.is_available(p, lang)
+            ]
+        for slot in slots:
+            pidx = int(slot["plan_index"])
+            plan_res = plans_for_doc[pidx]["plan"]
+            kt, kh = str(slot["rtt_type"]), str(slot["hops"])
+            ktier = str(slot["density_tier"])
+            kseg = str(int(plan_res["target_sentences"]))
+            for dets, key in (
+                (doc_type_detail, kt), (doc_hop_detail, kh),
+                (doc_tier_detail, ktier), (doc_seg_detail, kseg),
+            ):
+                det = dets.setdefault(key, _new_detail())
+                det["requested"] += 1
+
+        def _rec_attempt(
+            meta: tuple[str, str, str, str], n: int = 1,
+            _type: dict[str, dict[str, Any]] = doc_type_detail,
+            _hop: dict[str, dict[str, Any]] = doc_hop_detail,
+            _tier: dict[str, dict[str, Any]] = doc_tier_detail,
+            _seg: dict[str, dict[str, Any]] = doc_seg_detail,
+        ) -> None:
+            nonlocal doc_attempts
+            doc_attempts += int(n)
+            kt, kh, ktier, kseg = meta
+            for det in (_type[kt], _hop[kh], _tier[ktier], _seg[kseg]):
+                det["attempts_total"] += int(n)
+
+        def _rec_skip(
+            meta: tuple[str, str, str, str], reason: str, n: int = 1,
+            _skip: Counter = doc_skip,
+            _type: dict[str, dict[str, Any]] = doc_type_detail,
+            _hop: dict[str, dict[str, Any]] = doc_hop_detail,
+            _tier: dict[str, dict[str, Any]] = doc_tier_detail,
+            _seg: dict[str, dict[str, Any]] = doc_seg_detail,
+        ) -> None:
+            _skip[reason] += int(n)
+            kt, kh, ktier, kseg = meta
+            for det in (_type[kt], _hop[kh], _tier[ktier], _seg[kseg]):
+                _bump_skip(det, reason, n)
+
+        def _rec_generated(
+            meta: tuple[str, str, str, str], seg_count: int,
+            _type: dict[str, dict[str, Any]] = doc_type_detail,
+            _hop: dict[str, dict[str, Any]] = doc_hop_detail,
+            _tier: dict[str, dict[str, Any]] = doc_tier_detail,
+            _seg: dict[str, dict[str, Any]] = doc_seg_detail,
+        ) -> None:
+            nonlocal doc_segments
+            doc_segments += int(seg_count)
+            kt, kh, ktier, kseg = meta
+            for det in (_type[kt], _hop[kh], _tier[ktier], _seg[kseg]):
+                det["generated"] += 1
+                det["segments_generated"] += int(seg_count)
+
+        document_plan_rows: list[dict[str, Any]] = []
+        for slot in slots:
+            pidx = int(slot["plan_index"])
+            plan_info = plans_for_doc[pidx]
+            pdef = plan_info["plan_def"]
+            plan_res = plan_info["plan"]
+            bid = str(plan_info["base_record_id"])
+            base = base_by_id[bid]
+            base_text = str(base["candidate_text"])
+            tier = str(base["base_tier"])
+            plan_id = str(pdef["selection_plan_id"])
+            density_tier = str(pdef["density_tier"])
+            rtt_type = str(slot["rtt_type"])
+            hops = int(slot["hops"])
+            target = int(plan_res["target_sentences"])
+            meta = (rtt_type, str(hops), density_tier, str(target))
+            if target <= 0 or plan_res.get("skipped_reason"):
+                _rec_attempt(meta)
+                _rec_skip(meta, str(plan_res.get("skipped_reason") or "no_eligible_sentence"))
+                continue
+            entry = rcfg["types"][str(slot["type_name"])]
+            entry_pivots = [str(p) for p in entry["pivots"]]
+            chain: list[str] = []
+            hop_dirs: list[str] = []
+            if rtt_type in ("single_round", "low_resource"):
+                valid_pivots = [
+                    p for p in entry_pivots
+                    if p != lang and translator.is_available(lang, p) and translator.is_available(p, lang)
+                ]
+                if not valid_pivots:
+                    _rec_attempt(meta)
+                    _rec_skip(meta, "no_available_pivot")
+                    continue
+                chain_rng = random.Random(
+                    f"{rseed}:rtt:pivot:{slot['type_name']}:{rtt_type}:{bid}:plan{pidx}:selection"
+                )
+                pivot = chain_rng.choice(sorted(valid_pivots))
+                chain = [pivot]
+                hop_dirs = [f"{lang}->{pivot}", f"{pivot}->{lang}"]
+            else:
+                pool = sorted({p for p in entry_pivots if p != lang})
+                if len(pool) < hops:
+                    _rec_attempt(meta)
+                    _rec_skip(meta, "no_available_chain")
+                    continue
+                valid_chains: list[tuple[str, ...]] = []
+                for combo in itertools.permutations(pool, hops):
+                    seq_langs = [lang, *combo, lang]
+                    if all(
+                        translator.is_available(seq_langs[k], seq_langs[k + 1])
+                        for k in range(len(seq_langs) - 1)
+                    ):
+                        valid_chains.append(combo)
+                if not valid_chains:
+                    _rec_attempt(meta)
+                    _rec_skip(meta, "no_available_chain")
+                    continue
+                chain_rng = random.Random(
+                    f"{rseed}:rtt:chain:{slot['type_name']}:{rtt_type}:{bid}:plan{pidx}:hops{hops}:selection"
+                )
+                chain = list(chain_rng.choice(valid_chains))
+                hop_dirs = (
+                    [f"{lang}->{chain[0]}"]
+                    + [f"{chain[k]}->{chain[k + 1]}" for k in range(len(chain) - 1)]
+                    + [f"{chain[-1]}->{lang}"]
+                )
+            leg_pairs: list[tuple[str, str]] = []
+            for dkey in hop_dirs:
+                src_l, _, tgt_l = dkey.partition("->")
+                leg_pairs.append((src_l, tgt_l))
+            ranked = list(plan_res["ranked_candidates"])
+            ranked_by_span = {
+                (int(c["segment_start"]), int(c["segment_end"])): c for c in ranked
+            }
+            pending: list[dict[str, Any]] = [dict(c) for c in plan_res["initial_selected"]]
+            slot_retry = [0] * len(pending)
+            accepted: list[dict[str, Any]] = []
+            used_paras: set[int] = set()
+            failed_spans: set[tuple[int, int]] = set()
+            failed_paras: set[int] = set()
+            attempts_used = 0
+            row_skips: Counter = Counter()
+            skipped_attempts: list[dict[str, Any]] = []
+            i = 0
+            while i < len(pending) and len(accepted) < target:
+                cand = pending[i]
+                p_idx_c = int(cand["paragraph_index"])
+                if p_idx_c in used_paras:
+                    i += 1
+                    continue
+                if attempts_used >= effective_max_attempts:
+                    break
+                attempts_used += 1
+                _rec_attempt(meta)
+                source_sentence = str(cand["source_sentence"])
+                seg_start, seg_end = int(cand["segment_start"]), int(cand["segment_end"])
+                reason: str | None = None
+                versions: dict[str, str] = {}
+                hop_outputs: list[str] = []
+                back = ""
+                try:
+                    current_piece = source_sentence
+                    for leg_idx, (src_l, tgt_l) in enumerate(leg_pairs):
+                        out_raw, _leg_hit, leg_ver = _translate_cached(
+                            translator, cache, provider, src_l, tgt_l, current_piece
+                        )
+                        dkey = f"{src_l}->{tgt_l}"
+                        versions[dkey] = leg_ver
+                        info["model_versions"].setdefault(dkey, leg_ver)
+                        out_piece = str(out_raw).strip()
+                        hop_outputs.append(out_piece)
+                        if leg_idx < len(leg_pairs) - 1:
+                            if not out_piece or "\n" in out_piece or "\r" in out_piece:
+                                reason = "invalid_pivot_output"
+                                break
+                            current_piece = out_piece
+                        else:
+                            back = out_piece
+                except RttProviderError as exc:
+                    raise exc
+                if reason is None:
+                    if not back or "\n" in back or "\r" in back:
+                        reason = "empty_or_multiline_output"
+                    elif back == source_sentence:
+                        reason = "noop"
+                    else:
+                        ratio = _levenshtein_roundtrip(source_sentence, back)
+                        if not (rcfg["min_levenshtein_ratio"] <= ratio <= rcfg["max_levenshtein_ratio"]):
+                            reason = "levenshtein_ratio_out_of_range"
+                        else:
+                            _in_w, _out_w, wlr = _word_length_roundtrip(source_sentence, back)
+                            if not (rcfg["min_word_length_ratio"] <= wlr <= rcfg["max_word_length_ratio"]):
+                                reason = "word_length_ratio_out_of_range"
+                            elif not _language_sanity(back, lang):
+                                reason = "script_or_length_check_failed"
+                if reason is not None:
+                    _rec_skip(meta, reason)
+                    row_skips[reason] += 1
+                    skipped_attempts.append({
+                        "source_sentence": source_sentence,
+                        "paragraph_index": p_idx_c,
+                        "selection_rank": int(cand.get("selection_rank", 0)),
+                        "reason": reason,
+                    })
+                    failed_spans.add((seg_start, seg_end))
+                    failed_paras.add(p_idx_c)
+                    other_reserved = (
+                        {int(pending[j]["paragraph_index"]) for j in range(len(pending)) if j != i}
+                        | used_paras | failed_paras
+                    )
+                    replacement: dict[str, Any] | None = None
+                    for rc_cand in ranked:
+                        span = (int(rc_cand["segment_start"]), int(rc_cand["segment_end"]))
+                        rp = int(rc_cand["paragraph_index"])
+                        if span in failed_spans or rp in other_reserved or rp in failed_paras:
+                            continue
+                        replacement = dict(ranked_by_span[span])
+                        break
+                    if replacement is None:
+                        break
+                    pending[i] = replacement
+                    slot_retry[i] += 1
+                    continue
+                in_words, out_words, wlr = _word_length_roundtrip(source_sentence, back)
+                ratio = _levenshtein_roundtrip(source_sentence, back)
+                sim = _similarity_roundtrip(source_sentence, back)
+                acc_cand = dict(cand)
+                acc_cand.update({
+                    "attempt": int(slot_retry[i]),
+                    "back_translated_sentence": back,
+                    "hop_outputs": list(hop_outputs),
+                    "models": dict(sorted(versions.items())),
+                    "levenshtein_ratio": ratio,
+                    "similarity": sim,
+                    "word_length_ratio": wlr,
+                    "input_words": in_words,
+                    "output_words": out_words,
+                })
+                accepted.append(acc_cand)
+                used_paras.add(p_idx_c)
+                i += 1
+            if len(accepted) < target:
+                # Discard partial row; account each successful segment attempt as an
+                # abandoned-shortfall skip so attempts_total - segments_generated == skips.
+                if accepted:
+                    _rec_skip(meta, "row_abandoned_shortfall", len(accepted))
+                continue
+            accepted_sorted = sorted(
+                accepted, key=lambda c: (int(c["segment_start"]), int(c["segment_end"]))
+            )
+            candidate_text, _segments_preview = _splice_segments(
+                base_text,
+                [(
+                    int(c["segment_start"]), int(c["segment_end"]),
+                    str(c["back_translated_sentence"]),
+                ) for c in accepted_sorted],
+            )
+            if candidate_text == base_text or candidate_text in seen_texts_by_base[bid]:
+                # Duplicate final candidate text: reject row honestly.
+                _rec_attempt(meta)
+                _rec_skip(meta, "duplicate_text")
+                if accepted_sorted:
+                    _rec_skip(meta, "row_abandoned_shortfall", len(accepted_sorted))
+                continue
+            models = dict(sorted(accepted_sorted[0]["models"].items()))
+            segments: list[dict[str, Any]] = []
+            for seg_idx, acc in enumerate(accepted_sorted):
+                segments.append({
+                    "segment_index": seg_idx,
+                    "source_sentence": str(acc["source_sentence"]),
+                    "segment_start": int(acc["segment_start"]),
+                    "segment_end": int(acc["segment_end"]),
+                    "paragraph_index": int(acc["paragraph_index"]),
+                    "risk_score": float(acc["risk_score"]),
+                    "risk_features": dict(acc["risk_features"]),
+                    "attempt": int(acc["attempt"]),
+                    "hop_outputs": list(acc["hop_outputs"]),
+                    "back_translated_sentence": str(acc["back_translated_sentence"]),
+                    "levenshtein_ratio": float(acc["levenshtein_ratio"]),
+                    "similarity": float(acc["similarity"]),
+                    "word_length_ratio": float(acc["word_length_ratio"]),
+                    "input_words": int(acc["input_words"]),
+                    "output_words": int(acc["output_words"]),
+                })
+            first_pivot = chain[0]
+            seq_by_base[bid] += 1
+            seq = seq_by_base[bid]
+            rid = f"{aid}:{lang}:{tier}:rtt_{seq}_{first_pivot}"
+            rtt_block = {
+                "rtt_type": rtt_type,
+                "hops": hops,
+                "pivot_chain": list(chain),
+                "pivot": first_pivot,
+                "hop_directions": list(hop_dirs),
+                "provider": provider,
+                "models": models,
+                "density_tier": density_tier,
+                "selection_plan_id": plan_id,
+                "plan_index": pidx,
+                "target_sentences": target,
+                "eligible_sentences": int(plan_res["eligible_sentences"]),
+                "eligible_paragraphs": int(plan_res["eligible_paragraphs"]),
+                "target_fraction": float(plan_res["target_fraction"]),
+                "segment_count": len(segments),
+                "segments": segments,
+            }
+            prov_selection = {
+                "distinct_paragraphs": True,
+                "risk_aware": bool(sel["risk_aware"]),
+                "density_tier": density_tier,
+                "selection_plan_id": plan_id,
+                "plan_index": pidx,
+                "target_sentences": target,
+                "segment_count": len(segments),
+                "target_fraction": float(plan_res["target_fraction"]),
+                "eligible_sentences": int(plan_res["eligible_sentences"]),
+                "eligible_paragraphs": int(plan_res["eligible_paragraphs"]),
+                "max_attempts_per_row": int(effective_max_attempts),
+                "attempts_total": int(attempts_used),
+                "skip_counts": dict(sorted(row_skips.items())),
+                "initial_selected": [
+                    dict(c) for c in plan_res["initial_selected"]
+                ],
+                "selected_candidates": [
+                    _canonical_candidate({
+                        "source_sentence": c["source_sentence"],
+                        "segment_start": c["segment_start"],
+                        "segment_end": c["segment_end"],
+                        "paragraph_index": c["paragraph_index"],
+                        "selection_rank": c["selection_rank"],
+                        "risk_score": c["risk_score"],
+                        "risk_features": c["risk_features"],
+                    }) for c in accepted_sorted
+                ],
+                "skipped_attempts": skipped_attempts,
+            }
+            prov_block = {
+                "generator": "rtt", "provider": provider,
+                "rtt_type": rtt_type, "hops": hops,
+                "pivot_chain": list(chain), "pivots": list(chain),
+                "hop_directions": list(hop_dirs),
+                "models": models,
+                "base_tier": tier, "base_record_id": bid,
+                "base_text_chars": len(base_text),
+                "base_text_words": word_count(base_text),
+                "seed": rseed,
+                "selection": prov_selection,
+                "filters": {
+                    "min_levenshtein_ratio": rcfg["min_levenshtein_ratio"],
+                    "max_levenshtein_ratio": rcfg["max_levenshtein_ratio"],
+                    "min_word_length_ratio": rcfg["min_word_length_ratio"],
+                    "max_word_length_ratio": rcfg["max_word_length_ratio"],
+                },
+                "note": (
+                    "Local multi-sentence distinct-paragraph round-trip translation negative; exact replay of "
+                    "all segments from base_text; pending audit (no typed gold error labels)."
+                ),
+            }
+            note_text = (
+                f"Multi-sentence round-trip translation negative (rtt_type={rtt_type}, hops={hops}, "
+                f"pivot_chain={'->'.join(chain)}, density_tier={density_tier}, segments={len(segments)}; "
+                "distinct paragraphs, local Argos). RTT changes carry no typed MQM error labels or scores; "
+                "pending independent audit — NOT gold_by_construction."
+            )
+            row = {
+                **_article_fields_from_base(base),
+                "record_id": rid,
+                "candidate_kind": "rtt_perturbed", "group": "negative_rtt",
+                "negative_family": "rtt",
+                "role": "perturbed", "base_tier": tier,
+                "perturbation": f"rtt_{first_pivot}", "perturbation_ops": [f"rtt_{first_pivot}"],
+                "n_injected_errors": None, "complexity": "rtt",
+                "candidate_text": candidate_text, "base_text": base_text,
+                "base_record_id": bid,
+                "annotations": {
+                    "label_status": RTT_LABEL_STATUS,
+                    "errors": [],
+                    "scores": None,
+                    "note": note_text,
+                    "rtt": rtt_block,
+                },
+                "provenance": prov_block,
+                "schema_version": RTT_SCHEMA_VERSION,
+            }
+            rows_out.append(row)
+            doc_rows.append(row)
+            document_plan_rows.append(row)
+            seen_texts_by_base[bid].add(candidate_text)
+            doc_pivots[str(chain[0])] += 1
+            doc_chains["->".join(chain)] += 1
+            _rec_generated(meta, len(segments))
+
+        doc_stats["generated"] = len(doc_rows)
+        doc_stats["shortfall"] = max(0, requested_doc - len(doc_rows))
+        doc_stats["attempts_total"] = doc_attempts
+        doc_stats["segments_generated"] = doc_segments
+        doc_stats["skip_counts"] = dict(sorted(doc_skip.items()))
+        doc_stats["pivot_counts"] = dict(sorted(doc_pivots.items()))
+        doc_stats["record_ids"] = [str(r["record_id"]) for r in doc_rows]
+        for dets in (doc_type_detail, doc_hop_detail, doc_tier_detail, doc_seg_detail):
+            for det in dets.values():
+                det["shortfall"] = max(0, int(det["requested"]) - int(det["generated"]))
+                det["skip_counts"] = dict(sorted(det["skip_counts"].items()))
+        doc_stats["by_type"] = dict(sorted(doc_type_detail.items()))
+        doc_stats["by_hops"] = {
+            k: doc_hop_detail[k] for k in sorted(doc_hop_detail, key=int)
+        }
+        doc_stats["by_density_tier"] = {
+            k: doc_tier_detail[k] for k in sorted(doc_tier_detail)
+        }
+        doc_stats["by_segment_count"] = {
+            k: doc_seg_detail[k] for k in sorted(doc_seg_detail, key=int)
+        }
+        doc_stats["pivot_chain_counts"] = dict(sorted(doc_chains.items()))
+        info["per_doc"][did] = doc_stats
+        if doc_rows:
+            info["docs_covered"] += 1
+
+    info["total_generated"] = len(rows_out)
+    info["total_requested"] = sum(int(st.get("requested", 0)) for st in info["per_doc"].values())
+    info["total_shortfall"] = max(0, info["total_requested"] - info["total_generated"])
+    info["attempts_total"] = sum(int(st.get("attempts_total", 0)) for st in info["per_doc"].values())
+
+    by_pivot: Counter = Counter()
+    by_lang: Counter = Counter()
+    by_tier: Counter = Counter()
+    by_type: Counter = Counter()
+    by_hops_c: Counter = Counter()
+    by_chain_c: Counter = Counter()
+    by_density_c: Counter = Counter()
+    by_segment_c: Counter = Counter()
+    by_type_density_c: Counter = Counter()
+    agg_skip: Counter = Counter()
+    for r in rows_out:
+        rblk = (r.get("annotations") or {}).get("rtt") or {}
+        by_pivot[str(rblk.get("pivot"))] += 1
+        by_lang[str(r.get("lang"))] += 1
+        by_tier[str(r.get("base_tier"))] += 1
+        by_type[str(rblk.get("rtt_type"))] += 1
+        by_hops_c[str(rblk.get("hops"))] += 1
+        by_chain_c["->".join(str(p) for p in (rblk.get("pivot_chain") or []))] += 1
+        by_density_c[str(rblk.get("density_tier"))] += 1
+        by_segment_c[str(rblk.get("segment_count"))] += 1
+        by_type_density_c[f"{rblk.get('rtt_type')}|{rblk.get('density_tier')}"] += 1
+
+    def _agg_doc_field(field: str, key_sort: str = "str") -> dict[str, dict[str, Any]]:
+        agg: dict[str, dict[str, Any]] = {}
+        for st in info["per_doc"].values():
+            for k, det in (st.get(field) or {}).items():
+                if not isinstance(det, dict):
+                    continue
+                ag = agg.setdefault(k, {
+                    "requested": 0, "generated": 0, "shortfall": 0,
+                    "attempts_total": 0, "skip_counts": {}, "segments_generated": 0,
+                })
+                for f in ("requested", "generated", "shortfall", "attempts_total", "segments_generated"):
+                    if isinstance(det.get(f), int) and not isinstance(det.get(f), bool):
+                        ag[f] += int(det[f])
+                for sk, sv in (det.get("skip_counts") or {}).items():
+                    if isinstance(sv, int) and not isinstance(sv, bool):
+                        ag["skip_counts"][str(sk)] = int(ag["skip_counts"].get(str(sk), 0)) + int(sv)
+        for k in agg:
+            agg[k]["skip_counts"] = dict(sorted(agg[k]["skip_counts"].items()))
+        if key_sort == "int":
+            return {k: agg[k] for k in sorted(agg, key=lambda x: int(x) if str(x).isdigit() else 0)}
+        return {k: agg[k] for k in sorted(agg)}
+
+    for st in info["per_doc"].values():
+        agg_skip.update({str(k): int(v) for k, v in (st.get("skip_counts") or {}).items()})
+    type_stats = _agg_doc_field("by_type")
+    hop_stats = _agg_doc_field("by_hops", "int")
+    tier_stats = _agg_doc_field("by_density_tier")
+    segment_stats = _agg_doc_field("by_segment_count", "int")
+    info["skip_counts"] = dict(sorted(agg_skip.items()))
+    info["by_pivot"] = dict(sorted(by_pivot.items()))
+    info["by_lang"] = dict(sorted(by_lang.items()))
+    info["by_base_tier"] = dict(sorted(by_tier.items()))
+    info["by_type"] = dict(sorted(by_type.items()))
+    info["by_hops"] = dict(sorted(by_hops_c.items(), key=lambda kv: int(kv[0])))
+    info["by_pivot_chain"] = dict(sorted(by_chain_c.items()))
+    info["by_density_tier"] = dict(sorted(by_density_c.items()))
+    info["by_segment_count"] = {
+        k: by_segment_c[k] for k in sorted(by_segment_c, key=lambda x: int(x))
+    }
+    info["by_type_density_tier"] = dict(sorted(by_type_density_c.items()))
+    info["type_stats"] = type_stats
+    info["hop_stats"] = hop_stats
+    info["tier_stats"] = tier_stats
+    info["segment_stats"] = segment_stats
+
+    # Plan pairing / exact-plan coverage stats (every enabled type paired on the same plan).
+    expected_type_counter = Counter(enabled_rtt_types)
+    plans_total = 0
+    plans_complete = 0
+    plans_partial = 0
+    plans_missing = 0
+    rows_per_plan_counts: Counter = Counter()
+    type_plan_expected: Counter = Counter()
+    type_plan_present: Counter = Counter()
+    rows_by_doc_plan: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for r in rows_out:
+        rblk = (r.get("annotations") or {}).get("rtt") or {}
+        key = (str(r.get("doc_id")), str(rblk.get("selection_plan_id")))
+        rows_by_doc_plan.setdefault(key, []).append(r)
+    for doc_plan in docs_plan:
+        did = str(doc_plan["doc_id"])
+        pdefs = selection_plan_defs(rcfg, did)
+        for pdef in pdefs:
+            plans_total += 1
+            pid = str(pdef["selection_plan_id"])
+            prows = rows_by_doc_plan.get((did, pid), [])
+            rows_per_plan_counts[str(len(prows))] += 1
+            actual_types = Counter(
+                str(((r.get("annotations") or {}).get("rtt") or {}).get("rtt_type"))
+                for r in prows
+            )
+            for t in expected_type_counter:
+                type_plan_expected[t] += 1
+            for t in actual_types:
+                type_plan_present[t] += 1
+            if not prows:
+                plans_missing += 1
+            elif actual_types == expected_type_counter:
+                plans_complete += 1
+            else:
+                plans_partial += 1
+    info["plan_pairing"] = {
+        "plans_total": plans_total,
+        "plans_complete": plans_complete,
+        "plans_partial": plans_partial,
+        "plans_missing": plans_missing,
+        "exact_plan_coverage": round(plans_complete / plans_total, 6) if plans_total else 0.0,
+        "enabled_types": list(enabled_rtt_types),
+        "by_plan_generated_rows": dict(sorted(rows_per_plan_counts.items(), key=lambda kv: int(kv[0]))),
+        "by_type_plan_coverage": {
+            t: {
+                "plans_total": int(type_plan_expected[t]),
+                "plans_with_row": int(type_plan_present[t]),
+                "coverage": round(
+                    type_plan_present[t] / type_plan_expected[t], 6
+                ) if type_plan_expected[t] else 0.0,
+            }
+            for t in sorted(expected_type_counter)
+        },
+    }
+    info["model_versions"] = dict(sorted(info["model_versions"].items()))
+    info["cache"] = {
+        "hits": int(cache.hits), "misses": int(cache.misses),
+        "dir": str(cache_dir) if cache_dir else None,
+    }
+    info["note"] = (
+        "Multi-sentence distinct-paragraph local round-trip-translation negatives (provider=argos, no API cost): "
+        "rtt_perturbation.selection expands density tiers into P paired plans per document; every enabled RTT type "
+        "emits up to one row per plan sharing plan index/base/tier/target count/ranked candidates/initial selected "
+        "sentences. Each row splices N target sentences from distinct paragraphs through the typed RTT chain; "
+        "per-segment retries use the next-best unused distinct-paragraph candidate within max_attempts_per_row "
+        "total translation attempts, with honest shortfall. Filters enforce single-line non-empty hop outputs, "
+        "non-noop back-translation, Levenshtein/word-length bounds, script sanity and per-base candidate-text "
+        "uniqueness. Rows are pending audit (rtt_generated_pending_audit) with no typed MQM errors/scores and are "
+        "never gold_by_construction."
+    )
+    return rows_out, info
+
+
+def _splice_segments(
+    base_text: str, replacements: list[tuple[int, int, str]],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Apply non-overlapping (start, end, replacement) spans in ascending offset order."""
+    ordered = sorted(replacements, key=lambda x: (int(x[0]), int(x[1])))
+    parts: list[str] = []
+    pos = 0
+    applied: list[dict[str, Any]] = []
+    for start, end, replacement in ordered:
+        if start < pos or start < 0 or end < start or end > len(base_text):
+            raise ValueError(f"invalid/overlapping segment span {start}:{end} at pos {pos}")
+        parts.append(base_text[pos:start])
+        parts.append(replacement)
+        applied.append({"start": int(start), "end": int(end), "replacement": replacement})
+        pos = end
+    parts.append(base_text[pos:])
+    return "".join(parts), applied
 
 
 def _article_fields_from_base(base: dict[str, Any]) -> dict[str, Any]:

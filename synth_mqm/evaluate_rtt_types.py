@@ -71,43 +71,80 @@ def load_rtt_dataset(dataset_dir: Path) -> dict[str, Any]:
 
 
 def prepare_rtt_type_evaluation(data: dict[str, Any]) -> dict[str, Any]:
-    """Build deduplicated blind judge inputs for every generated RTT row."""
+    """Build deduplicated blind judge inputs for every generated RTT row (legacy = 1 segment)."""
     entries: list[dict[str, Any]] = []
     unique: dict[str, dict[str, Any]] = {}
     total_occ = 0
+    total_segments = 0
+    rows_with_segments = 0
+    legacy_rows = 0
+    max_segments = 0
     for row in data["rtt_rows"]:
         ann = row.get("annotations") if isinstance(row.get("annotations"), dict) else {}
         blk = ann.get("rtt") if isinstance(ann.get("rtt"), dict) else None
         if not isinstance(blk, dict):
             raise ValueError(f"RTT row {row.get('record_id')!r} missing annotations.rtt")
-        src = blk.get("source_sentence")
-        tgt = blk.get("back_translated_sentence")
-        if not isinstance(src, str) or not src or not isinstance(tgt, str) or not tgt:
-            raise ValueError(f"RTT row {row.get('record_id')!r} missing source_sentence/back_translated_sentence")
         lang = str(row.get("lang"))
-        key = judge_input_key(lang, lang, src, tgt)
-        rid = judge_request_id(key)
-        prompt = build_judge_user_prompt(src, tgt, lang, lang)
-        entry = unique.get(key)
-        if entry is None:
-            entry = {
-                "key": key, "request_id": rid, "user_prompt": prompt,
-                "source_lang": lang, "target_lang": lang, "target_text": tgt,
-                "source_chars": len(src), "target_chars": len(tgt), "kind": "rtt_type",
-                "first_occurrence_id": str(row.get("record_id")),
-                "occurrences": 0, "occurrence_ids": [],
-            }
-            unique[key] = entry
-        entry["occurrences"] += 1
-        entry["occurrence_ids"].append(str(row.get("record_id")))
-        total_occ += 1
-        entries.append({
-            "row": row, "rtt_blk": blk,
-            "sub": {
-                "kind": "rtt_type", "occurrence_id": str(row.get("record_id")),
+        row_id = str(row.get("record_id"))
+        is_selection = isinstance(blk.get("segments"), list) and bool(blk.get("segments"))
+        if is_selection:
+            raw_segments = list(blk["segments"])
+            rows_with_segments += 1
+        else:
+            raw_segments = [{
+                "segment_index": 0,
+                "source_sentence": blk.get("source_sentence"),
+                "back_translated_sentence": blk.get("back_translated_sentence"),
+            }]
+            legacy_rows += 1
+        seg_entries: list[dict[str, Any]] = []
+        for s_i, raw_seg in enumerate(raw_segments):
+            if not isinstance(raw_seg, dict):
+                raise ValueError(f"RTT row {row_id!r} segment[{s_i}] invalid")
+            src = raw_seg.get("source_sentence")
+            tgt = raw_seg.get("back_translated_sentence")
+            if not isinstance(src, str) or not src or not isinstance(tgt, str) or not tgt:
+                if is_selection:
+                    raise ValueError(
+                        f"RTT row {row_id!r} segment[{s_i}] missing source_sentence/back_translated_sentence"
+                    )
+                raise ValueError(f"RTT row {row_id!r} missing source_sentence/back_translated_sentence")
+            seg_idx = int(raw_seg.get("segment_index", s_i)) if is_selection else 0
+            occurrence_id = f"{row_id}#seg{seg_idx}" if is_selection else row_id
+            key = judge_input_key(lang, lang, src, tgt)
+            rid = judge_request_id(key)
+            prompt = build_judge_user_prompt(src, tgt, lang, lang)
+            entry = unique.get(key)
+            if entry is None:
+                entry = {
+                    "key": key, "request_id": rid, "user_prompt": prompt,
+                    "source_lang": lang, "target_lang": lang, "target_text": tgt,
+                    "source_chars": len(src), "target_chars": len(tgt), "kind": "rtt_type",
+                    "first_occurrence_id": occurrence_id,
+                    "occurrences": 0, "occurrence_ids": [],
+                }
+                unique[key] = entry
+            entry["occurrences"] += 1
+            entry["occurrence_ids"].append(occurrence_id)
+            total_occ += 1
+            total_segments += 1
+            sub = {
+                "kind": "rtt_type", "occurrence_id": occurrence_id,
                 "judge_key": key, "request_id": rid,
                 "source_lang": lang, "target_lang": lang,
-            },
+            }
+            seg_entries.append({
+                "segment_index": int(seg_idx),
+                "source_sentence": src,
+                "back_translated_sentence": tgt,
+                "raw_segment": raw_seg,
+                "sub": sub,
+            })
+        max_segments = max(max_segments, len(seg_entries))
+        entries.append({
+            "row": row, "rtt_blk": blk, "is_selection": is_selection,
+            "segment_entries": seg_entries,
+            "sub": seg_entries[0]["sub"],
         })
     total_prompt_chars = sum(len(u["user_prompt"]) for u in unique.values())
     inputs_meta = {
@@ -115,6 +152,10 @@ def prepare_rtt_type_evaluation(data: dict[str, Any]) -> dict[str, Any]:
         "total_occurrences": total_occ,
         "unique_judge_inputs": len(unique),
         "duplicates_collapsed": total_occ - len(unique),
+        "total_segments": total_segments,
+        "rows_with_segments": rows_with_segments,
+        "legacy_rows": legacy_rows,
+        "max_segments_per_row": max_segments,
         "prompt_char_total_unique": total_prompt_chars,
         "prompt_char_max_unique": max((len(u["user_prompt"]) for u in unique.values()), default=0),
         "blind": True,
@@ -262,6 +303,9 @@ def _ranking(
 def build_rtt_type_rankings(summary: dict[str, Any]) -> dict[str, Any]:
     by_type = summary.get("by_rtt_type") or []
     by_type_hops = summary.get("by_rtt_type_x_hops") or []
+    by_density = summary.get("by_density_tier") or []
+    by_segment_count = summary.get("by_segment_count") or []
+    by_type_density = summary.get("by_rtt_type_x_density_tier") or []
     return {
         "note": (
             "Exploratory ranking of pending-audit RTT negative rows by blind LLM-judge proxy metrics "
@@ -279,6 +323,24 @@ def build_rtt_type_rankings(summary: dict[str, Any]) -> dict[str, Any]:
         ),
         "by_rtt_type_x_hops_meaning_error_rate_asc": _ranking(
             by_type_hops, "any_accuracy_terminology_pct", ["rtt_type", "hops"], ascending=True,
+        ),
+        "by_density_tier_mean_penalty_asc": _ranking(
+            by_density, "mean_penalty_total", ["density_tier"], ascending=True,
+        ),
+        "by_density_tier_meaning_error_rate_asc": _ranking(
+            by_density, "any_accuracy_terminology_pct", ["density_tier"], ascending=True,
+        ),
+        "by_segment_count_mean_penalty_asc": _ranking(
+            by_segment_count, "mean_penalty_total", ["segment_count"], ascending=True,
+        ),
+        "by_segment_count_meaning_error_rate_asc": _ranking(
+            by_segment_count, "any_accuracy_terminology_pct", ["segment_count"], ascending=True,
+        ),
+        "by_rtt_type_x_density_tier_mean_penalty_asc": _ranking(
+            by_type_density, "mean_penalty_total", ["rtt_type", "density_tier"], ascending=True,
+        ),
+        "by_rtt_type_x_density_tier_meaning_error_rate_asc": _ranking(
+            by_type_density, "any_accuracy_terminology_pct", ["rtt_type", "density_tier"], ascending=True,
         ),
     }
 
@@ -392,20 +454,108 @@ def evaluate_rtt_type_dataset(
     )
 
     result_rows: list[dict[str, Any]] = []
+    all_segment_rows: list[dict[str, Any]] = []
     for entry in prep["entries"]:
         row = entry["row"]
         blk = entry["rtt_blk"]
-        sub = entry["sub"]
-        key = sub["judge_key"]
-        call = calls[key]
-        assembled = _assemble_sub(sub, call, unique_inputs)
-        score = assembled["judge_score"]
-        errors = assembled["judge_errors"] if assembled["judged"] else []
-        # Recompute flags from the exact errors/scores returned by _assemble_sub.
-        breakdown = _row_breakdown(errors, score) if assembled["judged"] else _row_breakdown([], None)
         chain = blk.get("pivot_chain")
         if not isinstance(chain, list):
             chain = [blk.get("pivot")] if blk.get("pivot") else []
+        segment_results: list[dict[str, Any]] = []
+        for seg_entry in entry["segment_entries"]:
+            sub = seg_entry["sub"]
+            key = sub["judge_key"]
+            call = calls[key]
+            assembled = _assemble_sub(sub, call, unique_inputs)
+            score = assembled["judge_score"]
+            errors = assembled["judge_errors"] if assembled["judged"] else []
+            breakdown = _row_breakdown(errors, score) if assembled["judged"] else _row_breakdown([], None)
+            raw_seg = seg_entry.get("raw_segment") or {}
+            seg_result = {
+                "segment_index": int(seg_entry["segment_index"]),
+                "source_sentence": seg_entry["source_sentence"],
+                "back_translated_sentence": seg_entry["back_translated_sentence"],
+                "segment_start": raw_seg.get("segment_start"),
+                "segment_end": raw_seg.get("segment_end"),
+                "paragraph_index": raw_seg.get("paragraph_index"),
+                "attempt": raw_seg.get("attempt"),
+                "source_chars": len(seg_entry["source_sentence"]),
+                "target_chars": len(seg_entry["back_translated_sentence"]),
+                "judge_key": key, "request_id": assembled["request_id"],
+                "judged": bool(assembled["judged"]),
+                "failure": assembled.get("failure"), "stopped": bool(assembled.get("stopped")),
+                "judge_score": score, "judge_errors": errors,
+                **breakdown,
+                "provenance": assembled["provenance"],
+            }
+            segment_results.append(seg_result)
+            all_segment_rows.append({
+                "record_id": str(row.get("record_id")),
+                "doc_id": row.get("doc_id"), "anchor_id": row.get("anchor_id"),
+                "lang": str(row.get("lang")), "base_tier": row.get("base_tier"),
+                "rtt_type": blk.get("rtt_type"), "hops": blk.get("hops"),
+                "density_tier": blk.get("density_tier"),
+                "selection_plan_id": blk.get("selection_plan_id"),
+                "segment_count": len(entry["segment_entries"]),
+                **seg_result,
+            })
+        is_selection = bool(entry.get("is_selection"))
+        density_tier = blk.get("density_tier")
+        selection_plan_id = blk.get("selection_plan_id")
+        seg_count = len(segment_results)
+        if not is_selection:
+            seg_res = segment_results[0]
+            result_rows.append({
+                "record_id": str(row.get("record_id")),
+                "doc_id": row.get("doc_id"), "anchor_id": row.get("anchor_id"),
+                "rtt_type": blk.get("rtt_type"),
+                "hops": blk.get("hops"),
+                "pivot_chain": chain,
+                "pivot": blk.get("pivot") or (chain[0] if chain else None),
+                "hop_directions": blk.get("hop_directions"),
+                "hop_outputs": blk.get("hop_outputs"),
+                "lang": str(row.get("lang")),
+                "base_tier": row.get("base_tier"),
+                "base_record_id": row.get("base_record_id"),
+                "label_status": (row.get("annotations") or {}).get("label_status"),
+                "pending_audit": True,
+                "source_sentence": blk.get("source_sentence"),
+                "back_translated_sentence": blk.get("back_translated_sentence"),
+                "judge_key": seg_res["judge_key"], "request_id": seg_res["request_id"],
+                "judged": seg_res["judged"],
+                "failure": seg_res.get("failure"), "stopped": seg_res["stopped"],
+                "judge_score": seg_res["judge_score"], "judge_errors": seg_res["judge_errors"],
+                **{k: v for k, v in seg_res.items() if k in (
+                    "penalty_total", "error_count", "flagged", "any_major_critical",
+                    "any_accuracy_terminology", "major_plus_accuracy_terminology",
+                    "fluency_only", "clean", "penalty_accuracy", "penalty_terminology",
+                    "penalty_fluency", "penalty_style", "penalty_meaning",
+                )},
+                "density_tier": density_tier,
+                "selection_plan_id": selection_plan_id,
+                "target_sentences": blk.get("target_sentences"),
+                "segment_count": seg_count,
+                "segments": segment_results,
+                "provenance": seg_res["provenance"],
+            })
+            continue
+        all_judged = bool(segment_results) and all(s["judged"] for s in segment_results)
+        seg_scores = [s["judge_score"] for s in segment_results if s.get("judged") and isinstance(s.get("judge_score"), dict)]
+        combined_errors = [e for s in segment_results for e in (s.get("judge_errors") or [])] if all_judged else []
+        combined_score: dict[str, Any] | None = None
+        if all_judged:
+            total_pen = round(sum(float(sc.get("penalty_total", 0.0)) for sc in seg_scores), 4)
+            total_err = sum(int(sc.get("error_count", 0)) for sc in seg_scores)
+            total_words = sum(int(sc.get("words", 0) or 0) for sc in seg_scores)
+            combined_score = {
+                "error_count": total_err,
+                "penalty_total": total_pen,
+                "wmt_mqm_like_score": round(-total_pen, 4),
+                "penalty_per_1k_words": round(total_pen / max(total_words, 1) * 1000.0, 3),
+                "words": total_words,
+            }
+        breakdown = _row_breakdown(combined_errors, combined_score) if all_judged else _row_breakdown([], None)
+        failure = next((s.get("failure") for s in segment_results if s.get("failure")), None)
         result_rows.append({
             "record_id": str(row.get("record_id")),
             "doc_id": row.get("doc_id"), "anchor_id": row.get("anchor_id"),
@@ -422,12 +572,19 @@ def evaluate_rtt_type_dataset(
             "pending_audit": True,
             "source_sentence": blk.get("source_sentence"),
             "back_translated_sentence": blk.get("back_translated_sentence"),
-            "judge_key": key, "request_id": assembled["request_id"],
-            "judged": bool(assembled["judged"]),
-            "failure": assembled.get("failure"), "stopped": bool(assembled.get("stopped")),
-            "judge_score": score, "judge_errors": errors,
+            "judge_key": None, "request_id": None,
+            "segment_judge_keys": [s["judge_key"] for s in segment_results],
+            "judged": all_judged,
+            "failure": failure, "stopped": any(s["stopped"] for s in segment_results),
+            "judge_score": combined_score if all_judged else None,
+            "judge_errors": combined_errors if all_judged else [],
             **breakdown,
-            "provenance": assembled["provenance"],
+            "density_tier": density_tier,
+            "selection_plan_id": selection_plan_id,
+            "target_sentences": blk.get("target_sentences"),
+            "segment_count": seg_count,
+            "segments": segment_results,
+            "provenance": None,
         })
 
     usage_summary, failures, failure_kinds = _usage_from_calls(calls, unique_inputs)
@@ -443,6 +600,17 @@ def evaluate_rtt_type_dataset(
     by_pivot = group_rtt_rows(result_rows, ["pivot"])
     by_lang = group_rtt_rows(result_rows, ["lang"])
     by_base_tier = group_rtt_rows(result_rows, ["base_tier"])
+    by_density_tier = group_rtt_rows(result_rows, ["density_tier"])
+    by_segment_count = group_rtt_rows(result_rows, ["segment_count"])
+    by_type_density_tier = group_rtt_rows(result_rows, ["rtt_type", "density_tier"])
+    segments_summary = {
+        "segment_occurrences": len(all_segment_rows),
+        "overall": summarize_rtt_rows(all_segment_rows),
+        "by_rtt_type": group_rtt_rows(all_segment_rows, ["rtt_type"]),
+        "by_density_tier": group_rtt_rows(all_segment_rows, ["density_tier"]),
+        "by_segment_count": group_rtt_rows(all_segment_rows, ["segment_count"]),
+        "by_lang": group_rtt_rows(all_segment_rows, ["lang"]),
+    }
     summary: dict[str, Any] = {
         "generated_utc": generated_utc,
         "dataset": dataset_dir.name, "dataset_dir": str(dataset_dir), "dataset_type": "triplets",
@@ -481,6 +649,14 @@ def evaluate_rtt_type_dataset(
         "by_pivot": by_pivot,
         "by_lang": by_lang,
         "by_base_tier": by_base_tier,
+        "density_tier": {
+            "note": "Row-level breakdowns in multi-segment selection mode aggregate penalties/errors over a row's "
+                    "distinct-paragraph segments; legacy single-sentence rows are treated as one segment.",
+        },
+        "by_density_tier": by_density_tier,
+        "by_segment_count": by_segment_count,
+        "by_rtt_type_x_density_tier": by_type_density_tier,
+        "segments": segments_summary,
         "pending_audit_note": (
             "All evaluated RTT rows carry label_status=rtt_generated_pending_audit with errors=[] and "
             "scores=null (no typed MQM gold labels/scores). Judge scores/breakdowns are a blind LLM-judge "
@@ -500,6 +676,9 @@ def evaluate_rtt_type_dataset(
             "direct bilingual models; model_versions descriptors record both composite legs.",
             "Honest shortfalls remain where strict ratio/word-length/script filters rejected every eligible "
             "sentence; no thresholds were loosened.",
+            "Multi-segment selection rows are judged segment by segment with the same blind judge-v1 prompt; "
+            "row-level penalties/errors are sums over segments and flags are any-segment, which ignores "
+            "cross-sentence context/discourse effects.",
         ],
     }
     summary["rankings"] = build_rtt_type_rankings(summary)
@@ -590,11 +769,16 @@ def rtt_type_summary_to_markdown(summary: dict[str, Any]) -> str:
         "- **Pending audit / NOT human gold:** all evaluated RTT rows are `rtt_generated_pending_audit` "
         "with `errors=[]`, `scores=null`; metrics below are an LLM-judge proxy for comparing RTT types, "
         "not typed MQM gold annotations.",
+        f"- Multi-segment selection mode: {inp.get('rows_with_segments', 0)} rows with multiple segments "
+        f"({inp.get('total_segments', inp['rtt_rows'])} segment judge occurrences; legacy rows = 1 segment); "
+        "row-level penalties/errors sum over segments and flags are any-segment.",
         "",
         "## Inputs, dedupe, usage and cost",
         "",
         _md_table(["metric", "value"], [
             ["RTT rows", inp["rtt_rows"]],
+            ["total segments", inp.get("total_segments", inp["rtt_rows"])],
+            ["rows with segments", inp.get("rows_with_segments", 0)],
             ["unique judge inputs", inp["unique_judge_inputs"]],
             ["duplicates collapsed", inp["duplicates_collapsed"]],
             ["prompt chars total unique", inp["prompt_char_total_unique"]],
@@ -661,6 +845,22 @@ def rtt_type_summary_to_markdown(summary: dict[str, Any]) -> str:
         "",
         _rtt_table(summary.get("by_base_tier") or [], ["base_tier"]),
         "",
+        "## By density tier",
+        "",
+        _rtt_table(summary.get("by_density_tier") or [], ["density_tier"]),
+        "",
+        "## By segment count",
+        "",
+        _rtt_table(summary.get("by_segment_count") or [], ["segment_count"]),
+        "",
+        "## By RTT type × density tier",
+        "",
+        _rtt_table(summary.get("by_rtt_type_x_density_tier") or [], ["rtt_type", "density_tier"]),
+        "",
+        "## Segment-level judge summary",
+        "",
+        _rtt_table([(summary.get("segments") or {}).get("overall") or {}], []),
+        "",
         "## Explicit rankings (LLM-judge proxy; pending audit, NOT human gold)",
         "",
     ])
@@ -672,6 +872,12 @@ def rtt_type_summary_to_markdown(summary: dict[str, Any]) -> str:
         ("By RTT type — meaning-error rate ascending (least meaning damage first)", "by_rtt_type_meaning_error_rate_asc", ["rtt_type"]),
         ("By RTT type × hops — mean penalty ascending", "by_rtt_type_x_hops_mean_penalty_asc", ["rtt_type", "hops"]),
         ("By RTT type × hops — meaning-error rate ascending", "by_rtt_type_x_hops_meaning_error_rate_asc", ["rtt_type", "hops"]),
+        ("By density tier — mean penalty ascending", "by_density_tier_mean_penalty_asc", ["density_tier"]),
+        ("By density tier — meaning-error rate ascending", "by_density_tier_meaning_error_rate_asc", ["density_tier"]),
+        ("By segment count — mean penalty ascending", "by_segment_count_mean_penalty_asc", ["segment_count"]),
+        ("By segment count — meaning-error rate ascending", "by_segment_count_meaning_error_rate_asc", ["segment_count"]),
+        ("By RTT type × density tier — mean penalty ascending", "by_rtt_type_x_density_tier_mean_penalty_asc", ["rtt_type", "density_tier"]),
+        ("By RTT type × density tier — meaning-error rate ascending", "by_rtt_type_x_density_tier_meaning_error_rate_asc", ["rtt_type", "density_tier"]),
     ):
         rows = rk.get(key) or []
         lines.append(f"### {title}")

@@ -2956,6 +2956,15 @@ def build_triplets(
                             triplet_row["rtt_type"] = rtt_blk_t.get("rtt_type")
                             triplet_row["hops"] = rtt_blk_t.get("hops")
                             triplet_row["pivot_chain"] = list(rtt_blk_t.get("pivot_chain") or [])
+                        if "selection_plan_id" in rtt_blk_t or "segments" in rtt_blk_t:
+                            rtt_neg_payload.update({
+                                "density_tier": rtt_blk_t.get("density_tier"),
+                                "selection_plan_id": rtt_blk_t.get("selection_plan_id"),
+                                "segment_count": rtt_blk_t.get("segment_count"),
+                            })
+                            triplet_row["density_tier"] = rtt_blk_t.get("density_tier")
+                            triplet_row["selection_plan_id"] = rtt_blk_t.get("selection_plan_id")
+                            triplet_row["segment_count"] = rtt_blk_t.get("segment_count")
                         triplet_row["rtt_negative"] = rtt_neg_payload
                     else:
                         triplet_row["gold_negative"] = {
@@ -3004,6 +3013,7 @@ def build_sampling_manifest(
             fallbacks["single_filling_rtt_quota"] += int(c.get("fallback_single_for_rtt", 0))
             fallbacks["multi_filling_rtt_quota"] += int(c.get("fallback_multi_for_rtt", 0))
     typed_rtt_cfg = isinstance((cfg.get("rtt_perturbation") or {}).get("types"), dict)
+    rtt_selection_cfg = isinstance((cfg.get("rtt_perturbation") or {}).get("selection"), dict)
     rtt_trip_type_counts = Counter(
         str(t.get("rtt_type")) for t in triplets if t.get("rtt_type") is not None
     )
@@ -3012,6 +3022,15 @@ def build_sampling_manifest(
     )
     rtt_trip_hop_counts = {
         k: rtt_trip_hop_raw[k] for k in sorted(rtt_trip_hop_raw, key=lambda x: int(x) if x.isdigit() else 0)
+    }
+    rtt_trip_density_counts = Counter(
+        str(t.get("density_tier")) for t in triplets if t.get("density_tier") is not None
+    )
+    rtt_trip_seg_raw = Counter(
+        str(t.get("segment_count")) for t in triplets if t.get("segment_count") is not None
+    )
+    rtt_trip_segment_counts = {
+        k: rtt_trip_seg_raw[k] for k in sorted(rtt_trip_seg_raw, key=lambda x: int(x) if x.isdigit() else 0)
     }
     return {
         "seed": seed,
@@ -3065,6 +3084,10 @@ def build_sampling_manifest(
                 "by_rtt_type": dict(sorted(rtt_trip_type_counts.items())),
                 "by_rtt_hops": rtt_trip_hop_counts,
             } if typed_rtt_cfg else {}),
+            **({
+                "by_rtt_density_tier": dict(sorted(rtt_trip_density_counts.items())),
+                "by_rtt_segment_count": rtt_trip_segment_counts,
+            } if rtt_selection_cfg else {}),
             "by_negative_error_count": {
                 str(k): v for k, v in sorted(Counter(
                     t.get("negative_injected_error_count") for t in triplets
@@ -3276,6 +3299,12 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
             rtt_typed_extra = (
                 f", by_type={rtt_info.get('by_type')}, by_hops={rtt_info.get('by_hops')}, "
                 f"max_attempts_per_row={rtt_info.get('max_attempts_per_row')}"
+            )
+        if isinstance(cfg["rtt_perturbation"].get("selection"), dict):
+            rtt_typed_extra += (
+                f", plans_per_doc={rtt_info.get('plans_per_doc')}, "
+                f"by_density_tier={rtt_info.get('by_density_tier')}, "
+                f"by_segment_count={rtt_info.get('by_segment_count')}"
             )
         print(
             f"[negatives] {len(rtt_neg_rows)} RTT perturbed rows (pending audit) = "
@@ -3579,6 +3608,7 @@ def _write_triplet_outputs(
     by_base_tier_llm = dict(Counter(r.get("base_tier") for r in llm_rows_all))
     by_base_tier_rtt = dict(Counter(r.get("base_tier") for r in rtt_rows_all))
     rtt_typed_cfg = "types" in (cfg.get("rtt_perturbation") or {})
+    rtt_selection_cfg = isinstance((cfg.get("rtt_perturbation") or {}).get("selection"), dict)
     by_rtt_type = {
         str(k): v for k, v in sorted(Counter(
             str(((r.get("annotations") or {}).get("rtt") or {}).get("rtt_type"))
@@ -3593,6 +3623,20 @@ def _write_triplet_outputs(
             if "hops" in ((r.get("annotations") or {}).get("rtt") or {})
         ).items(), key=lambda kv: int(kv[0]))
     } if rtt_typed_cfg else {}
+    by_rtt_density_tier = {
+        str(k): v for k, v in sorted(Counter(
+            str(((r.get("annotations") or {}).get("rtt") or {}).get("density_tier"))
+            for r in rtt_rows_all
+            if "density_tier" in ((r.get("annotations") or {}).get("rtt") or {})
+        ).items())
+    } if rtt_selection_cfg else {}
+    by_rtt_segment_count = {
+        str(k): v for k, v in sorted(Counter(
+            str(((r.get("annotations") or {}).get("rtt") or {}).get("segment_count"))
+            for r in rtt_rows_all
+            if "segment_count" in ((r.get("annotations") or {}).get("rtt") or {})
+        ).items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0)
+    } if rtt_selection_cfg else {}
     by_base_tier_neg = dict(Counter(r.get("base_tier") for r in neg_rows_all))
     by_perturbation = dict(Counter(r.get("perturbation") for r in neg_rows_all))
     by_complexity = dict(Counter(r.get("complexity", "single") for r in neg_rows_all))
@@ -3795,6 +3839,10 @@ def _write_triplet_outputs(
             "by_base_tier_rtt_perturbed": by_base_tier_rtt,
             "by_base_tier_negatives": by_base_tier_neg,
             **({"by_rtt_type": by_rtt_type, "by_rtt_hops": by_rtt_hops} if rtt_typed_cfg else {}),
+            **({
+                "by_density_tier": by_rtt_density_tier,
+                "by_segment_count": by_rtt_segment_count,
+            } if rtt_selection_cfg else {}),
             "by_perturbation": by_perturbation,
             "by_complexity": by_complexity, "by_error_count": by_error_count,
             "by_triplet_source_lang": trip_src, "by_triplet_target_lang": trip_tgt,
@@ -4166,6 +4214,7 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
     _rtt_cfg_rep = _rtt_neg_info.get("config") or (manifest.get("config") or {}).get("rtt_perturbation") or {}
     _rtt_per_doc = _rtt_neg_info.get("per_doc") or {}
     _rtt_typed = isinstance(_rtt_cfg_rep.get("types"), dict)
+    _rtt_selection = isinstance(_rtt_cfg_rep.get("selection"), dict)
     _rtt_typed_sentence = (
         " Configured `rtt_perturbation.types` entries support `single_round` (one pivot), `multi_hop` "
         "(hops = 2-4 intermediate distinct pivots; chain lang->p1->...->ph->lang; h+1 translation legs) and "
@@ -4175,6 +4224,16 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
         "`models`; triplets copy `rtt_type`/`hops`/`pivot_chain` into row-level fields and `rtt_negative`."
         if _rtt_typed else ""
     )
+    if _rtt_selection:
+        _rtt_typed_sentence += (
+            " Multi-sentence selection mode (`rtt_perturbation.selection`) expands density tiers into P paired plans "
+            "per document: each enabled RTT type emits up to one row per plan sharing `selection_plan_id`, base, "
+            "`density_tier`, `target_sentences`, ranked candidates and initial selected sentences. Each row translates "
+            "`segment_count` sentences from distinct paragraphs independently, splices them in ascending base offsets, "
+            "and records per-segment risk metadata (`paragraph_index`, `risk_score`, `risk_features`, `attempt`, "
+            "`hop_outputs`) in `annotations.rtt.segments`; triplets copy `density_tier`/`selection_plan_id`/"
+            "`segment_count` into row fields and `rtt_negative`."
+        )
     lines.append("Round-trip-translation negatives are generated with the local Argos Translate provider (no API cost; "
                  "NOT disabled by `--no-llm`): for each target document, eligible base rows follow `rtt_perturbation.base_tier` "
                  "(`better` = better row when available else human, so English uses its human/anchor row; `human` = human rows "
@@ -4220,16 +4279,32 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
             f"by lang `{json.dumps(_rtt_neg_info.get('by_lang') or {})}` · type stats `{json.dumps(_rtt_neg_info.get('type_stats') or {})}` · "
             f"hop stats `{json.dumps(_rtt_neg_info.get('hop_stats') or {})}`"
         )
+    if _rtt_selection:
+        lines.append(
+            f"- Selection (multi-sentence distinct paragraphs): plans/doc `{_rtt_neg_info.get('plans_per_doc')}` · "
+            f"selection config `{json.dumps(_rtt_neg_info.get('selection_config') or _rtt_cfg_rep.get('selection') or {}, ensure_ascii=False)}` · "
+            f"by density tier `{json.dumps(_rtt_neg_info.get('by_density_tier') or {})}` · by segment count "
+            f"`{json.dumps(_rtt_neg_info.get('by_segment_count') or {})}` · by type×tier "
+            f"`{json.dumps(_rtt_neg_info.get('by_type_density_tier') or {})}` · tier stats "
+            f"`{json.dumps(_rtt_neg_info.get('tier_stats') or {})}` · segment stats "
+            f"`{json.dumps(_rtt_neg_info.get('segment_stats') or {})}` · plan pairing "
+            f"`{json.dumps(_rtt_neg_info.get('plan_pairing') or {})}`"
+        )
     if _rtt_per_doc:
         lines.append("")
         if _rtt_typed:
             lines.append(_md_table(
                 ["doc_id", "lang", "requested", "generated", "shortfall", "attempts", "skip reasons",
-                 "pivots", "pivot chains", "by type", "by hops", "record ids"],
+                 "pivots", "pivot chains", "by type", "by hops",
+                 *(["by density tier", "by segment count"] if _rtt_selection else []),
+                 "record ids"],
                 [[did, st.get("lang"), st.get("requested"), st.get("generated"), st.get("shortfall"), st.get("attempts_total"),
                   json.dumps(st.get("skip_counts") or {}), json.dumps(st.get("pivot_counts") or {}),
                   json.dumps(st.get("pivot_chain_counts") or {}), json.dumps(st.get("by_type") or {}),
-                  json.dumps(st.get("by_hops") or {}), ", ".join(st.get("record_ids") or [])]
+                  json.dumps(st.get("by_hops") or {}),
+                  *([json.dumps(st.get("by_density_tier") or {}),
+                     json.dumps(st.get("by_segment_count") or {})] if _rtt_selection else []),
+                  ", ".join(st.get("record_ids") or [])]
                  for did, st in sorted(_rtt_per_doc.items())],
             ))
         else:
@@ -4510,6 +4585,7 @@ def render_triplets_reader(out_dir: Path) -> Path:
     rtt_neg_r = neg_obj.get("rtt_perturbation") or {}
     rtt_per_doc = rtt_neg_r.get("per_doc") or {}
     rtt_typed_reader = isinstance((rtt_neg_r.get("config") or {}).get("types"), dict)
+    rtt_selection_reader = isinstance((rtt_neg_r.get("config") or {}).get("selection"), dict)
     parts.append("<h3 class='sec-title'>Round-trip-translation (RTT) negatives (pending audit, NOT gold)</h3>")
     rtt_typed_html = (
         " Typed entries (<code>rtt_perturbation.types</code>): <code>single_round</code> (1 pivot), "
@@ -4521,6 +4597,15 @@ def render_triplets_reader(out_dir: Path) -> Path:
         "<code>hops</code>/<code>pivot_chain</code> into <code>rtt_negative</code>."
         if rtt_typed_reader else ""
     )
+    if rtt_selection_reader:
+        rtt_typed_html += (
+            " Multi-sentence selection (<code>rtt_perturbation.selection</code>): density tiers expand into P paired "
+            "plans per document; every enabled type emits up to one row per plan sharing <code>selection_plan_id</code>, "
+            "<code>density_tier</code>, <code>target_sentences</code> and initial selection. Rows store "
+            "<code>segment_count</code> and <code>annotations.rtt.segments</code> (distinct paragraphs, risk metadata, "
+            "per-segment <code>attempt</code>/<code>hop_outputs</code>); triplets copy <code>density_tier</code>/"
+            "<code>selection_plan_id</code>/<code>segment_count</code> into <code>rtt_negative</code>."
+        )
     parts.append("<p class='note'><b>Pending audit:</b> local Argos round-trip-translation negatives "
                  "(<code>candidate_kind=rtt_perturbed</code>, <code>group=negative_rtt</code>, "
                  "<code>label_status=rtt_generated_pending_audit</code>) translate a deterministic prose sentence "
@@ -4546,11 +4631,23 @@ def render_triplets_reader(out_dir: Path) -> Path:
             f"{esc(json.dumps(rtt_neg_r.get('type_stats') or {}, ensure_ascii=False))}</code> · hop stats <code>"
             f"{esc(json.dumps(rtt_neg_r.get('hop_stats') or {}, ensure_ascii=False))}</code>.</p>"
         )
+    if rtt_selection_reader:
+        parts.append(
+            "<p class='note'>Selection RTT breakdown: plans/doc <code>"
+            f"{esc(rtt_neg_r.get('plans_per_doc'))}</code> · by density tier <code>"
+            f"{esc(json.dumps(rtt_neg_r.get('by_density_tier') or {}, ensure_ascii=False))}</code> · by segment count <code>"
+            f"{esc(json.dumps(rtt_neg_r.get('by_segment_count') or {}, ensure_ascii=False))}</code> · tier stats <code>"
+            f"{esc(json.dumps(rtt_neg_r.get('tier_stats') or {}, ensure_ascii=False))}</code> · segment stats <code>"
+            f"{esc(json.dumps(rtt_neg_r.get('segment_stats') or {}, ensure_ascii=False))}</code> · plan pairing <code>"
+            f"{esc(json.dumps(rtt_neg_r.get('plan_pairing') or {}, ensure_ascii=False))}</code>.</p>"
+        )
     if rtt_per_doc:
         if rtt_typed_reader:
             parts.append("<table class='edits'><tr><th>doc_id</th><th>lang</th><th>requested</th><th>generated</th>"
                          "<th>shortfall</th><th>attempts</th><th>skip reasons</th><th>pivots</th><th>pivot chains</th>"
-                         "<th>by type</th><th>by hops</th><th>record ids</th></tr>")
+                         "<th>by type</th><th>by hops</th>"
+                         + ("<th>by density tier</th><th>by segment count</th>" if rtt_selection_reader else "")
+                         + "<th>record ids</th></tr>")
         else:
             parts.append("<table class='edits'><tr><th>doc_id</th><th>lang</th><th>requested</th><th>generated</th>"
                          "<th>shortfall</th><th>attempts</th><th>skip reasons</th><th>pivots</th><th>record ids</th></tr>")
@@ -4567,6 +4664,11 @@ def render_triplets_reader(out_dir: Path) -> Path:
                     f"<td>{esc(json.dumps(st.get('pivot_chain_counts') or {}, ensure_ascii=False))}</td>"
                     f"<td>{esc(json.dumps(st.get('by_type') or {}, ensure_ascii=False))}</td>"
                     f"<td>{esc(json.dumps(st.get('by_hops') or {}, ensure_ascii=False))}</td>"
+                )
+            if rtt_selection_reader:
+                base_cells += (
+                    f"<td>{esc(json.dumps(st.get('by_density_tier') or {}, ensure_ascii=False))}</td>"
+                    f"<td>{esc(json.dumps(st.get('by_segment_count') or {}, ensure_ascii=False))}</td>"
                 )
             parts.append(base_cells + f"<td>{esc(', '.join(st.get('record_ids') or []))}</td></tr>")
         parts.append("</table>")

@@ -65,7 +65,7 @@ DEFAULT_EVALUATION_CONFIG: dict[str, Any] = {
 }
 ALLOWED_EVALUATION_STRATA = (
     "source_role", "positive_tier", "negative_complexity", "source_lang", "target_lang", "negative_op",
-    "anchor_id", "direction", "rtt_type", "rtt_hops",
+    "anchor_id", "direction", "rtt_type", "rtt_hops", "rtt_density_tier", "rtt_segment_count",
 )
 
 
@@ -202,6 +202,22 @@ def _triplet_rtt_metadata(t: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
     return rtt_type, hops, chain, pivot
 
 
+def _triplet_rtt_selection_metadata(t: dict[str, Any]) -> tuple[Any, Any, Any]:
+    """Return (density_tier, segment_count, selection_plan_id) for selection RTT triplets."""
+    rn = t.get("rtt_negative")
+    if not isinstance(rn, dict):
+        return None, None, None
+    density = t.get("density_tier") if t.get("density_tier") is not None else rn.get("density_tier")
+    segment_count = (
+        t.get("segment_count") if t.get("segment_count") is not None else rn.get("segment_count")
+    )
+    plan_id = (
+        t.get("selection_plan_id") if t.get("selection_plan_id") is not None
+        else rn.get("selection_plan_id")
+    )
+    return density, segment_count, plan_id
+
+
 def _triplet_stratum_value(t: dict[str, Any], key: str) -> str:
     if key == "direction":
         return direction_of(str(t.get("source_lang")), str(t.get("target_lang")))
@@ -210,6 +226,10 @@ def _triplet_stratum_value(t: dict[str, Any], key: str) -> str:
     if key in ("rtt_type", "rtt_hops"):
         rtt_type, hops, _chain, _pivot = _triplet_rtt_metadata(t)
         val = rtt_type if key == "rtt_type" else hops
+        return "n/a" if val is None else str(val)
+    if key in ("rtt_density_tier", "rtt_segment_count"):
+        density, segment_count, _plan_id = _triplet_rtt_selection_metadata(t)
+        val = density if key == "rtt_density_tier" else segment_count
         return "n/a" if val is None else str(val)
     val = t.get(key)
     return "n/a" if val is None else str(val)
@@ -1065,10 +1085,13 @@ def evaluate_triplet_dataset(
             label_status = "gold_by_construction"
             negative_kind = "deterministic_gold"
         rtt_type_meta, rtt_hops_meta, rtt_chain_meta, rtt_pivot_meta = _triplet_rtt_metadata(t)
+        rtt_density_meta, rtt_segment_count_meta, rtt_plan_id_meta = _triplet_rtt_selection_metadata(t)
         trip_rows.append({
             "triplet_id": tid, "anchor_id": t.get("anchor_id"), "topic": t.get("topic"),
             "rtt_type": rtt_type_meta, "rtt_hops": rtt_hops_meta,
             "rtt_pivot_chain": rtt_chain_meta, "rtt_pivot": rtt_pivot_meta,
+            "rtt_density_tier": rtt_density_meta, "rtt_segment_count": rtt_segment_count_meta,
+            "rtt_selection_plan_id": rtt_plan_id_meta,
             "source_lang": t.get("source_lang"), "target_lang": t.get("target_lang"),
             "source_role": t.get("source_role"), "positive_tier": t.get("positive_tier"),
             "negative_op": t.get("negative_op"), "negative_record_id": t.get("negative_record_id"),
@@ -1219,6 +1242,12 @@ def evaluate_triplet_dataset(
     by_rtt_pivot = group_triplet_table(
         [r for r in trip_rows if r.get("rtt_pivot") is not None], ["rtt_pivot"]
     )
+    by_rtt_density_tier = group_triplet_table(
+        [r for r in trip_rows if r.get("rtt_density_tier") is not None], ["rtt_density_tier"]
+    )
+    by_rtt_segment_count = group_triplet_table(
+        [r for r in trip_rows if r.get("rtt_segment_count") is not None], ["rtt_segment_count"]
+    )
     by_neg_error_count = group_triplet_table(
         [r for r in trip_rows if r.get("negative_injected_error_count") is not None],
         ["negative_injected_error_count"],
@@ -1297,6 +1326,8 @@ def evaluate_triplet_dataset(
             "by_rtt_type": by_rtt_type,
             "by_rtt_hops": by_rtt_hops,
             "by_rtt_pivot": by_rtt_pivot,
+            "by_rtt_density_tier": by_rtt_density_tier,
+            "by_rtt_segment_count": by_rtt_segment_count,
             "by_negative_injected_error_count": by_neg_error_count,
             "by_source_lang": by_src,
             "by_target_lang": by_tgt,
@@ -1884,9 +1915,9 @@ def triplet_summary_to_markdown(summary: dict[str, Any]) -> str:
     lines.append("### By negative complexity (single vs multi)")
     lines.append("")
     lines.append(_triplet_table(tr.get("by_negative_complexity") or [], ["negative_complexity"], ["negative_complexity"]))
-    if tr.get("by_rtt_type") or tr.get("by_rtt_hops") or tr.get("by_rtt_pivot"):
+    if tr.get("by_rtt_type") or tr.get("by_rtt_hops") or tr.get("by_rtt_pivot") or tr.get("by_rtt_density_tier") or tr.get("by_rtt_segment_count"):
         lines.append("")
-        lines.append("### RTT triplets by RTT type / hops / pivot (pending audit; not gold)")
+        lines.append("### RTT triplets by RTT type / hops / pivot / density tier / segment count (pending audit; not gold)")
         lines.append("")
         if tr.get("by_rtt_type"):
             lines.append(_triplet_table(tr["by_rtt_type"], ["rtt_type"], ["rtt_type"]))
@@ -1896,6 +1927,12 @@ def triplet_summary_to_markdown(summary: dict[str, Any]) -> str:
             lines.append("")
         if tr.get("by_rtt_pivot"):
             lines.append(_triplet_table(tr["by_rtt_pivot"], ["rtt_pivot"], ["rtt_pivot"]))
+            lines.append("")
+        if tr.get("by_rtt_density_tier"):
+            lines.append(_triplet_table(tr["by_rtt_density_tier"], ["rtt_density_tier"], ["rtt_density_tier"]))
+            lines.append("")
+        if tr.get("by_rtt_segment_count"):
+            lines.append(_triplet_table(tr["by_rtt_segment_count"], ["rtt_segment_count"], ["rtt_segment_count"]))
             lines.append("")
     lines.append("")
     lines.append("### By negative error count (injected errors)")
