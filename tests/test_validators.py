@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from synth_mqm.improve import build_improve_user_prompt, build_improved_row, validate_improve_payload
+from synth_mqm.improve import (
+    build_improve_user_prompt,
+    build_improved_row,
+    is_eligible_better_row,
+    validate_improve_payload,
+)
 from synth_mqm.llm_perturb import (
     LLM_OPS,
     PERTURB_VERIFY_SCHEMA,
@@ -43,8 +48,8 @@ def test_scoring_weights_and_scores():
     assert score_errors([e1], 0)["words"] == 1
 
 
-def _validate_improve(payload, target, doc_id="d1"):
-    return validate_improve_payload(payload, target, doc_id)
+def _validate_improve(payload, target, doc_id="d1", **kwargs):
+    return validate_improve_payload(payload, target, doc_id, **kwargs)
 
 
 def test_improve_validator_accepts_and_rejects():
@@ -68,10 +73,39 @@ def test_improve_validator_accepts_and_rejects():
     assert row["annotations"]["label_status"] == "agent_claimed_improvement"
     assert row["validation"]["reconstructs_improved_text"] is True
 
-    # zero-edit valid payload
+    # zero-edit payload is rejected under the default no-op BETTER policy
     ok0, probs0, info0 = _validate_improve({"doc_id": "d1", "improved_text": target, "edits": []}, target)
-    assert ok0, probs0
-    assert info0["n_edits"] == 0
+    assert not ok0 and any("no_effective_edits" in p or "no_op_better_rejected" in p for p in probs0)
+    assert info0["n_edits"] == 0 and info0["no_op_better"] is True
+    assert info0["rejection_reason"] == "no_op_better_rejected"
+    # explicit opt-out keeps the legacy acceptance but still flags no_op_better
+    ok0b, probs0b, info0b = _validate_improve(
+        {"doc_id": "d1", "improved_text": target, "edits": []}, target, exclude_noop_better=False
+    )
+    assert ok0b, probs0b and info0b["no_op_better"] is True
+    zero_row = build_improved_row("en2is", {
+        "doc_id": "d1", "source_lang": "en", "target_lang": "is", "source_text": "src", "target_text": target,
+        "meta": {"sourceTitle": "S", "targetTitle": "T"}, "stats": {},
+    }, {"doc_id": "d1", "improved_text": target, "edits": []}, info0b, provenance={"provider": "replay"})
+    assert zero_row["no_op_better"] is True
+    # reusable eligibility helper
+    assert row["no_op_better"] is False
+    assert is_eligible_better_row(row) is True
+    assert is_eligible_better_row(zero_row) is False
+    for bad_row in (
+        {**row, "no_op_better": True},
+        {**row, "edits": []},
+        {**row, "edits": [{"original": "25", "improved": "25"}]},
+        {**row, "candidate_text": row["default_text"]},
+        {**row, "validation": {"n_edits": 0}},
+        {**row, "candidate_text": target},
+    ):
+        assert is_eligible_better_row(bad_row) is False, bad_row
+    assert is_eligible_better_row(row, human_text=row["candidate_text"] + "x") is True
+    assert is_eligible_better_row(row, human_text=row["candidate_text"]) is False
+    legacy_row = {"record_id": "a1:fr:better", "candidate_kind": "better", "candidate_text": "BFR", "default_text": "HFR"}
+    assert is_eligible_better_row(legacy_row) is True
+    assert is_eligible_better_row({**legacy_row, "candidate_text": "HFR"}) is False
 
     # reconstruction mismatch
     bad = dict(ok_payload, improved_text="Completely different text.")
@@ -82,12 +116,12 @@ def test_improve_validator_accepts_and_rejects():
     ok, problems, _ = _validate_improve(dict(ok_payload, doc_id="d2"), target)
     assert not ok and any("doc_id mismatch" in p for p in problems)
 
-    # no-op edit is ignored (harmless "keep unchanged" entry) when its metadata is valid
+    # no-op edit is ignored for effective edits, leaving zero effective edits -> rejected
     noop = {"doc_id": "d1", "edits": [{"original": "25", "improved": "25", "category": "accuracy/mistranslation", "severity": "major", "reason": "x"}]}
     ok, problems, info_noop = _validate_improve(noop, target)
-    assert ok, problems
+    assert not ok and any("no_effective_edits" in p for p in problems)
     assert info_noop["ignored_noop_edits"] == 1 and info_noop["n_edits"] == 0
-    assert info_noop["improved_text"] == target
+    assert info_noop["improved_text"] == target and info_noop["no_op_better"] is True
     # ... but a no-op with invalid metadata is still a validation problem
     bad_noop = {"doc_id": "d1", "edits": [{"original": "25", "improved": "25", "category": "bad/cat", "severity": "major", "reason": "x"}]}
     ok, problems, _ = _validate_improve(bad_noop, target)

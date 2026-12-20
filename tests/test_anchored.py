@@ -68,7 +68,12 @@ def _write_fixture(tmp_path: Path, data_dir: Path):
     for lang, target in (("cs", CS_TEXT.replace("ji podpořili", "ji nepodpořili", 1)), ("de", DE_TEXT)):
         doc_id = f"{anchor_id}:{lang}"
         rid_imp = f"improve:en2{lang}:{doc_id}:{IMPROVE_PROMPT_VERSION}"
-        entries.append({"request_id": rid_imp, "response": {"doc_id": doc_id, "improved_text": target, "edits": []}})
+        orig = target[:12]
+        improved = orig + " " + target[12:]
+        entries.append({"request_id": rid_imp, "response": {"doc_id": doc_id, "improved_text": improved, "edits": [{
+            "original": orig, "improved": orig + " ", "category": "fluency/grammar",
+            "severity": "minor", "reason": "test minimal edit",
+        }]}})
         sentence = select_op_sentences(target, ["negation"], 13, doc_id)["negation"]
         words = sentence.split(" ")
         edited = words[0] + " ne " + " ".join(words[1:])

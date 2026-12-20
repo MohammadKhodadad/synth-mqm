@@ -284,11 +284,16 @@ def test_v3_config_strength_tiers_and_v1_v2_snapshots(tmp_path):
         "heavy": {"edits": [6, 8], "count": 20},
     }
     assert "counts" not in v3_raw["llm_perturbation"]
-    # Other kernels equal v2; RTT v3 selection config remains as before.
+    # Other kernels equal v2 (except explicit v3 policy keys); RTT v3 selection config remains as before.
     for key in ("languages", "seed", "acquisition", "multi_perturbation", "triplets", "llm", "output"):
         if key == "multi_perturbation":
             continue
-        assert v3_raw[key] == v2_raw[key], key
+        if key == "triplets":
+            assert v3_raw["triplets"]["exclude_noop_better"] is True
+            v3_trip = {k: v for k, v in v3_raw["triplets"].items() if k != "exclude_noop_better"}
+            assert v3_trip == v2_raw["triplets"], key
+        else:
+            assert v3_raw[key] == v2_raw[key], key
     assert v3_raw["multi_perturbation"]["ops"] == v2_raw["multi_perturbation"]["ops"]
     assert v3_raw["multi_perturbation"]["enabled"] == v2_raw["multi_perturbation"]["enabled"]
     assert v3_raw["llm_perturbation"]["ops"] == v2_raw["llm_perturbation"]["ops"]

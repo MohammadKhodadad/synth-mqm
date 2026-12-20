@@ -49,6 +49,7 @@ from . import __version__, cx, topics
 from .doc_stress import make_doc_stress_rows
 from .improve import (
     IMPROVE_SCHEMA,
+    NO_OP_BETTER_REASON,
     build_improve_system_prompt,
     build_improve_user_prompt,
     build_improved_row,
@@ -1357,7 +1358,11 @@ def run_anchored_llm_improvements(backend, anchors: list[dict[str, Any]], cfg: d
         ok, problems, info = validate_improve_payload(resp.parsed, doc["target_text"], doc["doc_id"])
         if not ok:
             _log_call(calls, request_id=rid, kind="improve", doc_id=doc["doc_id"], op=None, status="rejected", resp=resp, problems=problems)
-            failures.append({"request_id": rid, "kind": "improve", "doc_id": doc["doc_id"], "status": "rejected", "problems": problems})
+            failure = {"request_id": rid, "kind": "improve", "doc_id": doc["doc_id"], "status": "rejected", "problems": problems}
+            if info.get("rejection_reason") == NO_OP_BETTER_REASON or info.get("no_op_better"):
+                failure["reason"] = NO_OP_BETTER_REASON
+                failure["no_op_better"] = True
+            failures.append(failure)
             continue
         payload = {"doc_id": doc["doc_id"], "improved_text": info["improved_text"], "edits": info["edits"]}
         row = build_improved_row(lp, doc, payload, info, provenance={

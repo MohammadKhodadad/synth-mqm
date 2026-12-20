@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from .anchored import _is_prose_like
+from .improve import is_eligible_better_row
 from .llm_perturb import levenshtein_ratio
 from .perturb import legacy_prose_sentences, word_count
 
@@ -1186,14 +1187,22 @@ def _eligible_rtt_bases(
     base_rows: list[dict[str, Any]], base_tier: str,
 ) -> list[dict[str, Any]]:
     """Ordered per-document eligible bases: list of {doc fields, bases: [row, ...]}."""
-    better_rows = [
+    all_better_candidates = [
         r for r in base_rows
         if r.get("candidate_kind") == "better" or str(r.get("base_tier")) == "better"
     ]
-    better_ids = {id(r) for r in better_rows}
+    all_better_ids = {id(r) for r in all_better_candidates}
     human_rows = [
         r for r in base_rows
-        if id(r) not in better_ids and (r.get("candidate_kind") == "human" or str(r.get("base_tier")) == "human")
+        if id(r) not in all_better_ids and (r.get("candidate_kind") == "human" or str(r.get("base_tier")) == "human")
+    ]
+    human_text_by_doc = {
+        str(r.get("doc_id")): str(r.get("candidate_text"))
+        for r in human_rows if isinstance(r.get("candidate_text"), str)
+    }
+    better_rows = [
+        r for r in all_better_candidates
+        if is_eligible_better_row(r, human_text=human_text_by_doc.get(str(r.get("doc_id"))))
     ]
     better_by_doc = {str(r.get("doc_id")): r for r in better_rows}
     docs: list[dict[str, Any]] = []

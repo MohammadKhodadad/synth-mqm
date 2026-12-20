@@ -57,9 +57,11 @@ from . import __version__, wikipages
 from .anchored import _is_prose_like
 from .improve import (
     IMPROVE_SCHEMA,
+    NO_OP_BETTER_REASON,
     build_improve_system_prompt,
     build_improve_user_prompt,
     build_improved_row,
+    is_eligible_better_row,
     validate_improve_payload,
 )
 from .llm import (
@@ -254,6 +256,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "triplets": {
         "source_roles": ["human", "better"],
         "positive_tiers": ["human", "better"],
+        "exclude_noop_better": True,
         "pairs_per_anchor": 4,
         "negatives_per_positive": 2,
         # Number of multi-error negatives selected from the n>=2 pool per (pair, source_role, positive_tier) combo
@@ -310,6 +313,21 @@ def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise ValueError(f"duplicate JSON key in config: {k!r}")
         out[k] = v
     return out
+
+
+def _is_better_base_row(row: dict[str, Any]) -> bool:
+    return (
+        str(row.get("base_tier")) == "better"
+        or row.get("candidate_kind") in ("better", "agent_improved")
+    )
+
+
+def _eligible_base_rows(base_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Base rows eligible for negatives/triplets: all human rows + eligible BETTER rows only."""
+    return [
+        b for b in base_rows
+        if (not _is_better_base_row(b)) or is_eligible_better_row(b)
+    ]
 
 
 def is_counts_mode(cfg: dict[str, Any]) -> bool:
@@ -481,6 +499,10 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
         if bad:
             raise ValueError(f"triplets.{key}: unknown role/tier {bad}; allowed: ['human', 'better']")
         tcfg[key] = vals
+    excl_noop = tcfg.get("exclude_noop_better", True)
+    if not isinstance(excl_noop, bool):
+        raise ValueError("triplets.exclude_noop_better must be a boolean")
+    tcfg["exclude_noop_better"] = excl_noop
     pairs = tcfg.get("pairs_per_anchor")
     total_pairs = len(langs) * (len(langs) - 1)
     if not _is_int(pairs) or int(pairs) < 1:
@@ -1016,6 +1038,15 @@ def _run_json_requests(backend: Any, requests: list[JSONRequest], concurrency: i
     return out
 
 
+def _problems_indicate_noop_better(problems: Any) -> bool:
+    if isinstance(problems, list):
+        return any(
+            "no_effective_edits" in str(p) or "no_op_better_rejected" in str(p)
+            for p in problems
+        )
+    return "no_effective_edits" in str(problems) or "no_op_better_rejected" in str(problems)
+
+
 def run_triplet_improvements(
     backend: Any,
     anchors: list[dict[str, Any]],
@@ -1031,6 +1062,7 @@ def run_triplet_improvements(
     plans: list[dict[str, Any]] = []
     requests: list[JSONRequest] = []
     meta_by_rid: dict[str, dict[str, Any]] = {}
+    exclude_noop_better = bool(cfg["triplets"].get("exclude_noop_better", True))
     for a in anchors:
         en_doc = a["docs"][ANCHOR_LANG]
         for lang in a["languages"]:
@@ -1042,8 +1074,15 @@ def run_triplet_improvements(
             rid = f"improve:{ANCHOR_LANG}2{lang}:{did}:{IMPROVE_PROMPT_VERSION}"
             target_text = doc["text"]
 
-            def validator(payload: dict[str, Any], _t: str = target_text, _d: str = did) -> tuple[bool, Any]:
-                ok, problems, _ = validate_improve_payload(payload, _t, _d)
+            def validator(
+                payload: dict[str, Any],
+                _t: str = target_text,
+                _d: str = did,
+                _excl: bool = exclude_noop_better,
+            ) -> tuple[bool, Any]:
+                ok, problems, _ = validate_improve_payload(
+                    payload, _t, _d, exclude_noop_better=_excl
+                )
                 return ok, problems
 
             requests.append(JSONRequest(
@@ -1067,16 +1106,27 @@ def run_triplet_improvements(
             _log_rejected_error(calls, failures, backend=backend, kind="improve", request_id=rid,
                                 doc_id=did, op=None, exc=res)
             failures[-1]["lang"] = lang
+            res_problems = getattr(res, "problems", None)
+            if _problems_indicate_noop_better(res_problems):
+                failures[-1]["reason"] = NO_OP_BETTER_REASON
+                failures[-1]["problems"] = res_problems
+                failures[-1]["no_op_better"] = True
             print(f"[llm] rejected {did} ({lang}): validation error", flush=True)
             continue
         if res is None:
             raise LLMError(f"no response produced for improve request {rid!r}")
         resp = res
-        ok, problems, info = validate_improve_payload(resp.parsed, doc["text"], did)
+        ok, problems, info = validate_improve_payload(
+            resp.parsed, doc["text"], did, exclude_noop_better=exclude_noop_better
+        )
         if not ok:
             _log_call(calls, request_id=rid, kind="improve", doc_id=did, op=None, status="rejected", resp=resp, problems=problems)
-            failures.append({"request_id": rid, "kind": "improve", "doc_id": did, "lang": lang, "status": "rejected",
-                             "problems": problems})
+            failure = {"request_id": rid, "kind": "improve", "doc_id": did, "lang": lang, "status": "rejected",
+                       "problems": problems}
+            if info.get("rejection_reason") == NO_OP_BETTER_REASON or info.get("no_op_better"):
+                failure["reason"] = NO_OP_BETTER_REASON
+                failure["no_op_better"] = True
+            failures.append(failure)
             print(f"[llm] rejected {did} ({lang}): {problems[:1]}", flush=True)
             continue
         payload = {"doc_id": did, "improved_text": info["improved_text"], "edits": info["edits"]}
@@ -1226,7 +1276,8 @@ def build_negative_rows(
     seed: int,
     pools_by_lang: dict[str, dict[str, dict[str, list[str]]]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Deterministic single-error negative pool for every base row (human for all langs; better for non-en)."""
+    """Deterministic single-error negative pool for every eligible base row (human for all langs; eligible better for non-en)."""
+    base_rows = _eligible_base_rows(base_rows)
     neg_ops = list(cfg["triplets"]["negative_ops"])
     if pools_by_lang is None:
         pools_by_lang = _triplet_pools(anchors, langs, seed)
@@ -1403,6 +1454,7 @@ def build_multi_negative_rows(
     apply them sequentially with span mapping/rejection of overlapping combinations. Failed attempts
     and reasons are counted; all base/k/op/combo distributions are recorded in the returned info.
     """
+    base_rows = _eligible_base_rows(base_rows)
     mcfg = cfg["multi_perturbation"]
     mseed = int(mcfg["seed"])
     enabled = bool(mcfg["enabled"])
@@ -1727,6 +1779,7 @@ def build_counts_negative_rows(
     enabled = bool(mcfg["enabled"])
     ops_pool = [str(o) for o in mcfg["ops"]]
     counts_cfg = {str(k): mcfg["counts"][k] for k in sorted(mcfg["counts"], key=lambda x: int(x))}
+    base_rows = _eligible_base_rows(base_rows)
     base_ids = [str(b["record_id"]) for b in base_rows]
     config_info = {"enabled": enabled, "counts": copy.deepcopy(counts_cfg), "ops": list(ops_pool), "seed": mseed}
     if "ne_swap_policy" in mcfg:
@@ -2193,6 +2246,7 @@ def build_strength_tier_negative_rows(
         for name, t in mcfg["strength_tiers"].items()
     }
     targets = strength_tier_targets(st_cfg)
+    base_rows = _eligible_base_rows(base_rows)
     base_ids = [str(b["record_id"]) for b in base_rows]
     config_info = {
         "enabled": enabled, "strength_tiers": copy.deepcopy(st_cfg), "ops": list(ops_pool), "seed": mseed,
@@ -3203,10 +3257,11 @@ def build_llm_perturb_rows(
     """
     if isinstance((cfg.get("llm_perturbation") or {}).get("strength_tiers"), dict):
         return build_llm_strength_tier_rows(
-            backend, anchors, base_rows, langs, cfg, seed,
+            backend, anchors, _eligible_base_rows(base_rows), langs, cfg, seed,
             deterministic_neg_rows=deterministic_neg_rows, calls=calls, failures=failures,
             concurrency=concurrency, no_llm=no_llm, max_output_tokens=max_output_tokens,
         )
+    base_rows = _eligible_base_rows(base_rows)
     calls = calls if calls is not None else []
     failures = failures if failures is not None else []
     lcfg = cfg["llm_perturbation"]
@@ -3553,6 +3608,7 @@ def build_llm_strength_tier_rows(
     Reuses the unchanged per-n job machinery (`_run_llm_perturb_job`) and pending-audit row schema;
     rows carry top-level `perturbation_tier` and provenance selection='strength_tiers'.
     """
+    base_rows = _eligible_base_rows(base_rows)
     calls = calls if calls is not None else []
     failures = failures if failures is not None else []
     lcfg = cfg["llm_perturbation"]
@@ -4259,6 +4315,9 @@ def build_triplets(
     multi_negpp = int(trip_cfg.get("multi_negatives_per_positive", 0))
     rtt_negpp = int(trip_cfg.get("rtt_negatives_per_positive", 0))
     anchor_by_id = {a["anchor_id"]: a for a in anchors}
+    better_by_id = {
+        rid: row for rid, row in better_by_id.items() if is_eligible_better_row(row)
+    }
     doc_index = {(a["anchor_id"], lg): a["docs"][lg] for a in anchors for lg in langs}
     neg_by_key: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for r in neg_rows:
@@ -4702,10 +4761,10 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
             max_output_tokens=int(overrides.get("improve_max_output_tokens") or cfg["llm"].get("improve_max_output_tokens") or 8000),
             calls=calls, failures=failures, concurrency=concurrency,
         )
-    better_by_id = {r["record_id"]: r for r in better_rows}
+    better_by_id = {r["record_id"]: r for r in better_rows if is_eligible_better_row(r)}
 
     # -- 3. deterministic negatives (legacy single+multi OR per-error counts) --------------------
-    base_rows = [*human_rows, *better_rows]
+    base_rows = _eligible_base_rows([*human_rows, *better_rows])
     pools_by_lang = _triplet_pools(anchors, langs, seed)
     if is_counts_mode(cfg):
         neg_rows, negatives_info = build_counts_negative_rows(
@@ -5224,6 +5283,17 @@ def _write_triplet_outputs(
     better_accepted_by_lang = dict(Counter(r["lang"] for r in better_rows))
     better_rejected = [f for f in failures if f.get("kind") == "improve" and f.get("status") == "rejected"]
     better_rejected_by_lang = dict(Counter(f.get("lang") or str(f.get("doc_id") or "").rsplit(":", 1)[-1] for f in better_rejected))
+    better_noop_rejected = [
+        f for f in better_rejected
+        if f.get("reason") == NO_OP_BETTER_REASON
+        or f.get("no_op_better") is True
+        or _problems_indicate_noop_better(f.get("problems"))
+    ]
+    better_noop_rejected_by_lang = dict(Counter(
+        f.get("lang") or str(f.get("doc_id") or "").rsplit(":", 1)[-1]
+        for f in better_noop_rejected
+    ))
+    exclude_noop_better_policy = bool(cfg["triplets"].get("exclude_noop_better", True))
 
     backend_name = backend.name if backend is not None else "none"
     provider_labels = sorted({str(c.get("provider") or "") for c in calls if c.get("provider")})
@@ -5260,6 +5330,7 @@ def _write_triplet_outputs(
         "reasoning_effort": (overrides.get("reasoning_effort") or llm_cfg.get("reasoning_effort")) if backend_name == "openai" else None,
         "no_llm": bool(no_llm), "concurrency": concurrency,
         "source_roles": list(cfg["triplets"]["source_roles"]), "positive_tiers": list(cfg["triplets"]["positive_tiers"]),
+        "exclude_noop_better": exclude_noop_better_policy,
         "pairs_per_anchor": int(cfg["triplets"]["pairs_per_anchor"]),
         "negatives_per_positive": int(cfg["triplets"]["negatives_per_positive"]),
         "multi_negatives_per_positive": int(cfg["triplets"].get("multi_negatives_per_positive", 0)),
@@ -5304,9 +5375,16 @@ def _write_triplet_outputs(
         "better": {
             "expected": expected_better, "accepted": len(better_rows), "rejected": len(better_rejected),
             "accepted_by_lang": better_accepted_by_lang, "rejected_by_lang": better_rejected_by_lang,
+            "exclude_noop_better": exclude_noop_better_policy,
+            "no_op_rejected": len(better_noop_rejected),
+            "no_op_rejected_by_lang": better_noop_rejected_by_lang,
             "no_llm": bool(no_llm), "no_better_for_en": True,
             "note": "BETTER rows exist only for non-English languages; rejected docs are listed in failures.jsonl and "
-                    "simply have no better row (triplets needing a better source/positive for that doc/lang are omitted).",
+                    "simply have no better row (triplets needing a better source/positive for that doc/lang are omitted). "
+                    "With triplets.exclude_noop_better=true (default), zero-effective-edit BETTER responses are rejected "
+                    "with reason no_op_better_rejected (no_effective_edits), no better row is emitted, and human rows "
+                    "remain available as source/positive/negative-base fallback; eligible BETTER rows carry "
+                    "no_op_better=false and no-op rows are excluded from all pools/references.",
         },
         "prompt_versions": {
             "improve": IMPROVE_PROMPT_VERSION, "perturb": PERTURB_PROMPT_VERSION,
@@ -5584,6 +5662,16 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
     lines.append("")
     b = manifest["better"]
     lines.append(f"**BETTER acceptance:** {b['accepted']}/{b['expected']} non-English docs accepted; rejected: {b['rejected']} ({json.dumps(b['rejected_by_lang'], ensure_ascii=False)}); accepted by language: {json.dumps(b['accepted_by_lang'], ensure_ascii=False)}. No BETTER row exists for English.")
+    if b.get("exclude_noop_better"):
+        lines.append(
+            f"- **No-op BETTER exclusion (`triplets.exclude_noop_better=true`):** zero-effective-edit BETTER "
+            "responses (`edits` empty/all-noop or `improved_text == TARGET`) are rejected with reason "
+            f"`no_op_better_rejected` (`no_effective_edits`); no-op rejected requests: {b.get('no_op_rejected', 0)} "
+            f"({json.dumps(b.get('no_op_rejected_by_lang') or {}, ensure_ascii=False)}). No better row is emitted for "
+            "these requests; triplets, deterministic/LLM/RTT bases and pools fall back to the human row. Valid "
+            "BETTER rows carry `no_op_better: false`; ineligible/no-op better rows are excluded from positives, "
+            "sources, negative bases and triplet references."
+        )
     if failures:
         lines.append("")
         lines.append("### Failures / rejected docs")
@@ -6162,6 +6250,19 @@ def render_triplets_reader(out_dir: Path) -> Path:
             "for <code>word_drop</code>/<code>char_typo</code>, substantive-only clean <code>parenthetical_delete</code>, "
             "and strict-prose <code>unrelated_insert</code> pool. Heuristic, not a full parser; legacy datasets "
             "without policy/marker remain accepted.</p>"
+        )
+    _noop_better_rd = (manifest.get("config") or {}).get("exclude_noop_better")
+    _better_rd = manifest.get("better") or {}
+    if _noop_better_rd is True:
+        parts.append(
+            "<p class='note'><b>No-op BETTER exclusion "
+            "(<code>triplets.exclude_noop_better=true</code>):</b> zero-effective-edit BETTER responses "
+            "(<code>edits</code> empty/all-noop or <code>improved_text == TARGET</code>) are rejected with reason "
+            "<code>no_op_better_rejected</code> (<code>no_effective_edits</code>); no better row is emitted and "
+            "source/positive/negative-base selection falls back to the human row. Valid BETTER rows carry "
+            f"<code>no_op_better=false</code>; no-op rejected requests: {_better_rd.get('no_op_rejected', 0)} "
+            f"({esc(json.dumps(_better_rd.get('no_op_rejected_by_lang') or {}, ensure_ascii=False))}). Legacy "
+            "datasets without the policy key remain accepted.</p>"
         )
     groups_rd = manifest.get("groups") or {}
     if groups_rd:

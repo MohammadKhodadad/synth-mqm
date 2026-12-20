@@ -68,6 +68,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from synth_mqm.anchored import _is_prose_like  # noqa: E402
+from synth_mqm.improve import is_eligible_better_row  # noqa: E402
 from synth_mqm.llm import load_env  # noqa: E402
 from synth_mqm.llm_perturb import (  # noqa: E402
     LLM_OPS,
@@ -117,6 +118,16 @@ REQUIRED_FILES = (
 JSONL_FILES = ("documents.jsonl", "anchors.jsonl", "candidates.jsonl", "triplets.jsonl")
 SOURCE_ROLES = {"human", "better"}
 POSITIVE_TIERS = {"human", "better"}
+NO_OP_BETTER_REJECTION_REASON = "no_op_better_rejected"
+
+
+def _problems_indicate_noop_better(problems: object) -> bool:
+    if isinstance(problems, list):
+        return any(
+            "no_effective_edits" in str(p) or "no_op_better_rejected" in str(p)
+            for p in problems
+        )
+    return "no_effective_edits" in str(problems) or "no_op_better_rejected" in str(problems)
 DELETION_OPS = {"punct_delete", "sentence_delete", "word_drop", "parenthetical_delete"}
 REPLACEMENT_REPLAY_OPS = {"num_swap", "ne_swap", "word_swap", "char_typo", "punct_add", "case_error", "span_repeat"}
 ADDITION_OPS = {"sentence_duplicate", "unrelated_insert"}
@@ -1823,6 +1834,12 @@ def validate(dataset_dir: Path) -> list[str]:
         errors.append("manifest config.no_better_for_en must be true")
     if cfg.get("batch") is not False:
         errors.append("manifest config.batch must be false (sync only)")
+    noop_policy_configured = "exclude_noop_better" in cfg
+    if noop_policy_configured and not isinstance(cfg.get("exclude_noop_better"), bool):
+        errors.append(
+            f"manifest config.exclude_noop_better invalid: {cfg.get('exclude_noop_better')!r} (must be boolean)"
+        )
+    noop_policy_true = noop_policy_configured and cfg.get("exclude_noop_better") is True
     src_roles_cfg = cfg.get("source_roles") or []
     pos_tiers_cfg = cfg.get("positive_tiers") or []
     neg_ops_cfg = cfg.get("negative_ops") or []
@@ -2427,9 +2444,29 @@ def validate(dataset_dir: Path) -> list[str]:
     row_by_id: dict[str, dict[str, Any]] = {}
     expected_human = {(aid, lg) for aid in anchor_by_id for lg in languages}
     seen_human: set[tuple[str, str]] = set()
+    _better_rows_raw_v = [r for r in rows if r.get("candidate_kind") == "better"]
+    _human_rows_raw_v = [r for r in rows if r.get("candidate_kind") == "human"]
+    _human_text_by_doc_v = {
+        str(r.get("doc_id")): r.get("candidate_text")
+        for r in _human_rows_raw_v if isinstance(r.get("candidate_text"), str)
+    }
+    noop_marker_present = any("no_op_better" in r for r in _better_rows_raw_v)
+    noop_policy_dataset = noop_policy_true or noop_marker_present
+    _ineligible_better_ids: set[str] = set()
+    if noop_policy_dataset:
+        for r in _better_rows_raw_v:
+            rid_b = str(r.get("record_id"))
+            if not is_eligible_better_row(
+                r, human_text=_human_text_by_doc_v.get(str(r.get("doc_id")))
+            ):
+                _ineligible_better_ids.add(rid_b)
     # Eligible LLM base rows per config (`llm_perturbation.base_tier`; legacy = non-English human+better).
     _human_rows_llm = [r for r in rows if r.get("candidate_kind") == "human"]
-    _better_rows_llm = [r for r in rows if r.get("candidate_kind") == "better"]
+    _better_rows_llm = [
+        r for r in rows
+        if r.get("candidate_kind") == "better"
+        and (not noop_policy_dataset or str(r.get("record_id")) not in _ineligible_better_ids)
+    ]
     _better_by_doc_llm = {str(r.get("doc_id")): r for r in _better_rows_llm}
     if llm_legacy_eligibility:
         eligible_bases_llm = [
@@ -2471,7 +2508,14 @@ def validate(dataset_dir: Path) -> list[str]:
     rtt_plan_cfg = rtt_norm_cfg if isinstance(rtt_norm_cfg, dict) else rcfg
     expected_selection_plans: dict[tuple[str, int], dict[str, Any]] = {}
     if rtt_selection_cfg is not None and isinstance(rtt_plan_cfg, dict):
-        base_rows_for_sel = [r for r in rows if r.get("candidate_kind") in ("human", "better")]
+        base_rows_for_sel = [
+            r for r in rows
+            if r.get("candidate_kind") == "human"
+            or (
+                r.get("candidate_kind") == "better"
+                and (not noop_policy_dataset or str(r.get("record_id")) not in _ineligible_better_ids)
+            )
+        ]
         for _dp in _eligible_rtt_bases(base_rows_for_sel, rtt_base_tier):
             _did_s = str(_dp["doc_id"])
             _bases_s = list(_dp["bases"])
@@ -2585,6 +2629,22 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append(f"{rid}: better record_id must be {expected_rid!r}")
             if r.get("role") != "better" or r.get("base_tier") != "better":
                 errors.append(f"{rid}: better row must have role='better' and base_tier='better'")
+            if "no_op_better" in r and not isinstance(r.get("no_op_better"), bool):
+                errors.append(
+                    f"{rid}: better row no_op_better must be boolean, got {r.get('no_op_better')!r}"
+                )
+            if noop_policy_dataset:
+                if "no_op_better" not in r:
+                    errors.append(
+                        f"{rid}: better row missing boolean no_op_better marker "
+                        "(no-op BETTER exclusion policy active)"
+                    )
+                if str(rid) in _ineligible_better_ids:
+                    errors.append(
+                        f"{rid}: ineligible/no-op better row "
+                        "(no_op_better=true, empty/no-op edits, n_edits==0, or candidate_text == human/"
+                        "default/base text; no-op BETTER exclusion policy)"
+                    )
             if r.get("perturbation") is not None:
                 errors.append(f"{rid}: better row perturbation must be null")
             if status != "agent_claimed_improvement":
@@ -2808,6 +2868,8 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append(f"{rid}: base_text != base row candidate_text")
                 if base_rid != f"{aid}:{lg}:{tier}":
                     errors.append(f"{rid}: base_record_id must be {aid}:{lg}:{tier}")
+            if str(base_rid) in _ineligible_better_ids:
+                errors.append(f"{rid}: perturbed negative row references ineligible/no-op better base {base_rid!r}")
             if not isinstance(base_text, str) or not base_text:
                 errors.append(f"{rid}: base_text missing")
                 base_text = ""
@@ -3015,6 +3077,8 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append(f"{rid}: base_text != base row candidate_text")
                 if base_rid != f"{aid}:{lg}:{tier}":
                     errors.append(f"{rid}: base_record_id must be {aid}:{lg}:{tier}")
+            if str(base_rid) in _ineligible_better_ids:
+                errors.append(f"{rid}: llm_perturbed negative row references ineligible/no-op better base {base_rid!r}")
             if not isinstance(base_text, str) or not base_text:
                 errors.append(f"{rid}: base_text missing")
                 base_text = ""
@@ -3122,6 +3186,8 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append(f"{rid}: base_text != base row candidate_text")
                 if base_rid != f"{aid}:{lg}:{tier}":
                     errors.append(f"{rid}: base_record_id must be {aid}:{lg}:{tier}")
+            if str(base_rid) in _ineligible_better_ids:
+                errors.append(f"{rid}: rtt_perturbed negative row references ineligible/no-op better base {base_rid!r}")
             if not isinstance(base_text, str) or not base_text:
                 errors.append(f"{rid}: base_text missing")
                 base_text = ""
@@ -3623,6 +3689,27 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append(f"{tid}: positive_record_id must be {aid}:{g}:{tier}")
         if g == "en" and ((pos_row or {}).get("candidate_kind") == "better"):
             errors.append(f"{tid}: English target positive must never be a better row")
+        if noop_policy_dataset:
+            if src_row is not None and str(t.get("source_record_id")) in _ineligible_better_ids:
+                errors.append(
+                    f"{tid}: source_record_id {t.get('source_record_id')!r} references ineligible/no-op better row"
+                )
+            if pos_row is not None and str(t.get("positive_record_id")) in _ineligible_better_ids:
+                errors.append(
+                    f"{tid}: positive_record_id {t.get('positive_record_id')!r} references ineligible/no-op better row"
+                )
+            if neg_row is not None and str(neg_row.get("base_record_id")) in _ineligible_better_ids:
+                errors.append(
+                    f"{tid}: negative base {neg_row.get('base_record_id')!r} references ineligible/no-op better row"
+                )
+            for _label_t, _row_t in (("source", src_row), ("positive", pos_row)):
+                if _row_t is None or _row_t.get("candidate_kind") != "better":
+                    continue
+                _human_t = row_by_id.get(f"{aid}:{_row_t.get('lang')}:human")
+                if _human_t is not None and _row_t.get("candidate_text") == _human_t.get("candidate_text"):
+                    errors.append(
+                        f"{tid}: better {_label_t} row candidate_text == human text (ineligible/no-op better)"
+                    )
         # text consistency with referenced rows
         for key, row_obj, text_key in (("source", src_row, "source_text"), ("positive", pos_row, "positive_text"), ("negative", neg_row, "negative_text")):
             if row_obj is not None and t.get(text_key) != row_obj.get("candidate_text"):
@@ -6088,6 +6175,78 @@ def validate(dataset_dir: Path) -> list[str]:
         errors.append("manifest better.accepted_by_lang mismatch")
     if better.get("no_better_for_en") is not True:
         errors.append("manifest better.no_better_for_en must be true")
+    if noop_policy_configured:
+        if "exclude_noop_better" not in better:
+            errors.append(
+                "manifest better.exclude_noop_better missing "
+                "(required when config.exclude_noop_better is present)"
+            )
+        elif better.get("exclude_noop_better") != cfg.get("exclude_noop_better"):
+            errors.append(
+                f"manifest better.exclude_noop_better {better.get('exclude_noop_better')!r} != "
+                f"config.exclude_noop_better {cfg.get('exclude_noop_better')!r}"
+            )
+        if not isinstance(better.get("no_op_rejected"), int) or isinstance(
+            better.get("no_op_rejected"), bool
+        ) or better.get("no_op_rejected") < 0:
+            errors.append(
+                f"manifest better.no_op_rejected invalid/missing: {better.get('no_op_rejected')!r}"
+            )
+        if not isinstance(better.get("no_op_rejected_by_lang"), dict):
+            errors.append(
+                f"manifest better.no_op_rejected_by_lang invalid/missing: "
+                f"{better.get('no_op_rejected_by_lang')!r}"
+            )
+    else:
+        if "exclude_noop_better" in better:
+            errors.append(
+                "manifest better.exclude_noop_better present but config.exclude_noop_better absent"
+            )
+        if "no_op_rejected" in better or "no_op_rejected_by_lang" in better:
+            errors.append(
+                "manifest better no-op exclusion counts present but config.exclude_noop_better absent"
+            )
+    if noop_policy_configured:
+        _usage_fail = usage.get("failures") or []
+        _noop_fail = [
+            f for f in _usage_fail
+            if f.get("kind") == "improve" and f.get("status") == "rejected"
+            and (
+                f.get("reason") == NO_OP_BETTER_REJECTION_REASON
+                or f.get("no_op_better") is True
+                or _problems_indicate_noop_better(f.get("problems"))
+            )
+        ]
+        if better.get("no_op_rejected") != len(_noop_fail):
+            errors.append(
+                f"manifest better.no_op_rejected {better.get('no_op_rejected')!r} != "
+                f"actual no-op rejected improve failures {len(_noop_fail)}"
+            )
+        _noop_by_lang = dict(Counter(
+            f.get("lang") or str(f.get("doc_id") or "").rsplit(":", 1)[-1] for f in _noop_fail
+        ))
+        if better.get("no_op_rejected_by_lang") != _noop_by_lang:
+            errors.append(
+                f"manifest better.no_op_rejected_by_lang {better.get('no_op_rejected_by_lang')!r} != "
+                f"actual {_noop_by_lang!r}"
+            )
+    if noop_policy_true:
+        _report_p = dataset_dir / "REPORT.md"
+        _reader_p = dataset_dir / "reader.html"
+        if _report_p.exists():
+            _rt = _report_p.read_text(encoding="utf-8")
+            if "triplets.exclude_noop_better=true" not in _rt or "no_op_better_rejected" not in _rt:
+                errors.append(
+                    "REPORT.md missing no-op BETTER exclusion policy note "
+                    "(triplets.exclude_noop_better=true / no_op_better_rejected)"
+                )
+        if _reader_p.exists():
+            _rr = _reader_p.read_text(encoding="utf-8")
+            if "triplets.exclude_noop_better=true" not in _rr or "no_op_better_rejected" not in _rr:
+                errors.append(
+                    "reader.html missing no-op BETTER exclusion policy note "
+                    "(triplets.exclude_noop_better=true / no_op_better_rejected)"
+                )
 
     # ---- usage / failures / llm consistency --------------------------------------------------
     calls = usage.get("calls") or []

@@ -238,6 +238,7 @@
       "human",
       "better"
     ],
+    "exclude_noop_better": true,
     "pairs_per_anchor": 4,
     "negatives_per_positive": 3,
     "multi_negatives_per_positive": 1,

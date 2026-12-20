@@ -919,7 +919,12 @@ def test_v3_config_and_v1_v2_snapshots_unchanged():
     assert v2["name"] == "triplets-8lang-5docs-v2"
     assert "selection" not in v2["rtt_perturbation"]
     for key in ("languages", "seed", "acquisition", "triplets", "evaluation", "llm", "output"):
-        assert v3_raw[key] == v2[key], key
+        if key == "triplets":
+            assert v3_raw["triplets"]["exclude_noop_better"] is True
+            v3_trip = {k: v for k, v in v3_raw["triplets"].items() if k != "exclude_noop_better"}
+            assert v3_trip == v2["triplets"], key
+        else:
+            assert v3_raw[key] == v2[key], key
     # v3 strength-tier blocks replace v2 counts (perturbation-strength-tiers task).
     assert "strength_tiers" in v3_raw["multi_perturbation"] and "counts" not in v3_raw["multi_perturbation"]
     assert "strength_tiers" in v3_raw["llm_perturbation"] and "counts" not in v3_raw["llm_perturbation"]

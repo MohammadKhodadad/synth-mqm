@@ -38,6 +38,7 @@ from . import __version__
 from .doc_stress import DOC_STRESS_OPS, make_doc_stress_rows
 from .improve import (
     IMPROVE_SCHEMA,
+    NO_OP_BETTER_REASON,
     build_improve_system_prompt,
     build_improve_user_prompt,
     build_improved_row,
@@ -345,6 +346,11 @@ def _log_rejected_error(calls: list[dict[str, Any]], failures: list[dict[str, An
               batch=bool(getattr(exc, "batch", False)), batch_id=getattr(exc, "batch_id", None))
     failure: dict[str, Any] = {"request_id": request_id, "kind": kind, "doc_id": doc_id,
                                **({"op": op} if op else {}), "status": "rejected", "error": str(exc)[:600]}
+    exc_problems = getattr(exc, "problems", None)
+    if "no_effective_edits" in str(exc_problems) or "no_op_better_rejected" in str(exc_problems):
+        failure["reason"] = NO_OP_BETTER_REASON
+        failure["problems"] = exc_problems
+        failure["no_op_better"] = True
     if getattr(exc, "response_text", None):
         failure["response_excerpt"] = str(exc.response_text)[:1500]
     failures.append(failure)
@@ -388,7 +394,11 @@ def run_llm_improvements(backend, selected: list[dict[str, Any]], lp: str, src: 
         ok, problems, info = validate_improve_payload(resp.parsed, doc["target_text"], did)
         if not ok:
             _log_call(calls, request_id=request_id, kind="improve", doc_id=did, op=None, status="rejected", resp=resp, problems=problems)
-            failures.append({"request_id": request_id, "kind": "improve", "doc_id": did, "status": "rejected", "problems": problems})
+            failure = {"request_id": request_id, "kind": "improve", "doc_id": did, "status": "rejected", "problems": problems}
+            if info.get("rejection_reason") == NO_OP_BETTER_REASON or info.get("no_op_better"):
+                failure["reason"] = NO_OP_BETTER_REASON
+                failure["no_op_better"] = True
+            failures.append(failure)
             continue
         # use the mechanically reconstructed text and normalized edits (no-ops dropped)
         payload = {"doc_id": did, "improved_text": info["improved_text"], "edits": info["edits"]}

@@ -66,6 +66,11 @@ def _prepare_workspace(tmp_path: Path):
     docs_path.write_text("\n".join(json.dumps(d) for d in (doc1, doc2)) + "\n", encoding="utf-8")
 
     # replay fixture: improvement for both docs, one accepted negation perturbation, one skipped
+    improved1 = target1.replace("doctor", "physician", 1)
+    better_edits1 = [{
+        "original": "doctor", "improved": "physician", "category": "accuracy/mistranslation",
+        "severity": "major", "reason": "source says physician",
+    }]
     sent1 = select_op_sentences(target1, ["negation"], 13, "m1")["negation"]
     words = sent1.split()
     edited1 = words[0] + " not " + " ".join(words[1:])
@@ -73,7 +78,7 @@ def _prepare_workspace(tmp_path: Path):
 
     fixture = tmp_path / "replay.jsonl"
     entries = [
-        {"request_id": f"improve:en2is:m1:{IMPROVE_PROMPT_VERSION}", "response": {"doc_id": "m1", "improved_text": target1, "edits": []}},
+        {"request_id": f"improve:en2is:m1:{IMPROVE_PROMPT_VERSION}", "response": {"doc_id": "m1", "improved_text": improved1, "edits": better_edits1}},
         {"request_id": f"improve:en2is:e1:{IMPROVE_PROMPT_VERSION}", "response": {"doc_id": "e1", "improved_text": improved2, "edits": [
             {"original": "price was low", "improved": "price was high", "category": "accuracy/mistranslation", "severity": "major", "reason": "source says high"}
         ]}},
@@ -192,7 +197,7 @@ def test_e2e_replay_build_is_deterministic(tmp_path, monkeypatch):
     html = (out1 / "reader.html").read_text(encoding="utf-8")
     assert "REPLAY" in html and "model label replay" in html and "subagent" not in html.lower()
 
-    # audit sheet has one line per claimed edit (0-edit doc -> 1 row, e1 -> 1 row) + 1 LLM row + header
+    # audit sheet has one line per claimed edit (m1 -> 1 row, e1 -> 1 row) + 1 LLM row + header
     import csv as _csv
     with (out1 / "audit_sheet.csv").open(encoding="utf-8", newline="") as fh:
         audit_rows = list(_csv.DictReader(fh))
@@ -200,8 +205,8 @@ def test_e2e_replay_build_is_deterministic(tmp_path, monkeypatch):
     llm_audit = next(a for a in audit_rows if a["candidate_kind"] == "llm_perturbed")
     assert "[[" in llm_audit["context_marked"] and "not" in llm_audit["context_marked"]
     assert llm_audit["mqm_type"] and llm_audit["mqm_severity"]
-    zero_edit = next(a for a in audit_rows if a["record_id"].endswith("m1-better"))
-    assert "0 edits claimed" in zero_edit["note"]
+    m1_audit = next(a for a in audit_rows if a["record_id"].endswith("m1-better"))
+    assert m1_audit["original_excerpt"] == "doctor" and m1_audit["changed_excerpt"] == "physician"
 
 
 def _load_validator():
@@ -381,7 +386,18 @@ def test_build_with_mocked_batch_backend_records_batch_provenance_and_discount(t
         user_text = body["messages"][1]["content"]
         if cid.startswith("improve:"):
             did = docid_re.search(user_text).group(1)
-            content = json.dumps({"doc_id": did, "improved_text": target_re.search(user_text).group(1), "edits": []})
+            target = target_re.search(user_text).group(1)
+            if "doctor" in target:
+                orig, new = "doctor", "physician"
+            else:
+                orig, new = "price was low", "price was high"
+            content = json.dumps({
+                "doc_id": did, "improved_text": target.replace(orig, new, 1),
+                "edits": [{
+                    "original": orig, "improved": new, "category": "accuracy/mistranslation",
+                    "severity": "major", "reason": "source mismatch",
+                }],
+            })
         else:
             content = json.dumps({"edited_sentence": None, "note": None, "skip": True, "reason": "test skip"})
         return 200, {"choices": [{"message": {"content": content}, "finish_reason": "stop"}],

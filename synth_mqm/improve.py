@@ -101,14 +101,81 @@ def _word_diff_stats(a: str, b: str) -> dict[str, Any]:
             "target_words": len(wa), "improved_words": len(wb)}
 
 
-def validate_improve_payload(payload: dict[str, Any], target_text: str, expected_doc_id: str) -> tuple[bool, Any, dict[str, Any]]:
+NO_OP_BETTER_REASON = "no_op_better_rejected"
+NO_OP_BETTER_PROBLEM = (
+    "no_effective_edits: no_op_better_rejected — improvement made no effective edits "
+    "(edits empty/all-no-op or improved_text equals TARGET)"
+)
+
+
+def is_eligible_better_row(row: dict[str, Any], *, human_text: str | None = None) -> bool:
+    """Whether a BETTER row is eligible as a positive/source/negative base.
+
+    Legacy datasets without ``no_op_better`` remain readable; zero-edit/no-op rows are ineligible
+    when flagged ``no_op_better=True``, have empty/absent/ineffective edits (if present), have
+    validation n_edits/valid_edits_applied == 0, or candidate_text equals default/base/human text.
+    """
+    if not isinstance(row, dict):
+        return False
+    kind = row.get("candidate_kind")
+    if kind is not None and kind not in ("better", "agent_improved"):
+        return False
+    marker = row.get("no_op_better")
+    if marker is True:
+        return False
+    if marker is not None and not isinstance(marker, bool):
+        return False
+    if "edits" in row:
+        edits = row.get("edits")
+        if not isinstance(edits, list) or not edits:
+            return False
+        effective = False
+        for edit in edits:
+            if not isinstance(edit, dict):
+                continue
+            orig, new = edit.get("original"), edit.get("improved")
+            if isinstance(orig, str) and isinstance(new, str) and orig != new:
+                effective = True
+                break
+        if not effective:
+            return False
+    val = row.get("validation")
+    if isinstance(val, dict):
+        if val.get("no_op_better") is True:
+            return False
+        for key in ("n_edits", "valid_edits_applied"):
+            if key in val and (
+                not isinstance(val.get(key), int) or isinstance(val.get(key), bool) or val.get(key) <= 0
+            ):
+                return False
+    cand = row.get("candidate_text")
+    if not isinstance(cand, str) or not cand:
+        return False
+    for key in ("default_text", "base_text"):
+        ref = row.get(key)
+        if isinstance(ref, str) and cand == ref:
+            return False
+    if isinstance(human_text, str) and cand == human_text:
+        return False
+    return True
+
+
+def validate_improve_payload(
+    payload: dict[str, Any],
+    target_text: str,
+    expected_doc_id: str,
+    *,
+    exclude_noop_better: bool = True,
+) -> tuple[bool, Any, dict[str, Any]]:
     """Validate an improvement JSON payload against TARGET. Returns (ok, problems, info).
 
     Accepts the edit-only contract `{doc_id, edits}` (improved_text is reconstructed mechanically by
     applying the edits to TARGET) and the legacy contract with an explicit `improved_text` (which must
-    then equal the reconstructed text). No-op edits (`original == improved`) are ignored rather than
-    rejected; unknown/non-unique originals, bad category/severity/reason, paragraph-structure changes
-    and rewrites (char similarity < 0.75) are validation problems.
+    then equal the reconstructed text). No-op edits (`original == improved`) are ignored for the
+    effective edit count; a payload with zero effective edits / improved_text == TARGET is rejected
+    (`no_effective_edits` / `no_op_better_rejected`) unless `exclude_noop_better` is False. Unknown/
+    non-unique originals, bad category/severity/reason, paragraph-structure changes and rewrites
+    (char similarity < 0.75) are validation problems.
     """
     problems: list[str] = []
     if not isinstance(payload, dict):
@@ -179,6 +246,9 @@ def validate_improve_payload(payload: dict[str, Any], target_text: str, expected
     char_sim = difflib.SequenceMatcher(None, target_text, work, autojunk=False).ratio()
     if char_sim < 0.75:
         problems.append(f"improved_text similarity too low ({char_sim:.2f} < 0.75) — looks like a rewrite, not a minimal-edit improvement")
+    no_effective_edits = (len(valid_edits) == 0) or (final_text == target_text)
+    if exclude_noop_better and no_effective_edits:
+        problems.append(NO_OP_BETTER_PROBLEM)
     wd = _word_diff_stats(target_text, work)
     info = {
         "n_edits": len(valid_edits),
@@ -190,6 +260,10 @@ def validate_improve_payload(payload: dict[str, Any], target_text: str, expected
         "same_paragraph_breaks": same_breaks,
         "char_similarity": round(char_sim, 4),
         "word_diff": wd,
+        "no_effective_edits": bool(no_effective_edits),
+        "no_op_better": bool(no_effective_edits),
+        "rejection_reason": (NO_OP_BETTER_REASON if (exclude_noop_better and no_effective_edits) else None),
+        "exclude_noop_better": bool(exclude_noop_better),
         "problems": problems,
     }
     return (len(problems) == 0), problems, info
@@ -214,6 +288,12 @@ def build_improved_row(
         "word_diff": info["word_diff"],
         "problems": list(info.get("problems") or []),
     }
+    no_op_better = bool(
+        info.get("no_op_better")
+        or info.get("no_effective_edits")
+        or validation["n_edits"] == 0
+        or payload.get("improved_text") == doc["target_text"]
+    )
     prov = {
         "improver": provenance.get("provider", "openai"),
         "model": provenance.get("model"),
@@ -241,6 +321,7 @@ def build_improved_row(
         "candidate_text": payload["improved_text"],
         "default_text": doc["target_text"],
         "edits": payload.get("edits") or [],
+        "no_op_better": no_op_better,
         "validation": validation,
         "provenance": prov,
         "annotations": {
