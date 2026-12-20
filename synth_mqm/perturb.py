@@ -200,11 +200,27 @@ ENTITY_MAX_CHARS = 45
 
 # Internal particles are allowed ONLY lowercase between two capitalized name tokens.
 # Leading/trailing particles are rejected (e.g. "Blinder and", "Production of", "Préparer la").
+# Coordination conjunctions (and/y/e/und/et) are intentionally NOT particles so separate names are
+# never merged into one entity ("Paris and Berlin", "Snyder and Mark Hamill").
 _ENTITY_PARTICLES = {
-    "of", "the", "and", "de", "von", "van", "der", "den", "da", "do", "dos", "das", "di",
+    "of", "the", "de", "von", "van", "der", "den", "da", "do", "dos", "das", "di",
     "du", "des", "la", "le", "les", "el", "al", "del", "della", "delle", "dei", "degli",
-    "y", "e", "und", "zu", "zum", "zur", "am", "im", "ten", "ter", "dem",
+    "zu", "zum", "zur", "am", "im", "ten", "ter", "dem",
 }
+# A leading capitalized noble/name particle is valid only in this exact capitalized form and
+# only before another name token (e.g. "Von Neumann"); lowercase leading particles are rejected.
+_CAPITALIZED_LEADING_NAME_PARTICLES = {"Von", "Van"}
+# Leading articles are not part of an entity span ("Les États-Unis d'Amérique" -> extract the
+# proper name without the article); other leading function words reject the whole span.
+_LEADING_ARTICLE_WORDS = {
+    "the", "a", "an", "le", "la", "les", "un", "une", "des", "du", "der", "die", "das",
+    "den", "dem", "el", "los", "las", "o", "os", "as", "um", "uma",
+}
+# Lowercase particles allowed inside a hyphenated name token (e.g. "Ростов-на-Дону").
+_HYPHEN_INTERNAL_PARTICLES = {
+    "на", "де", "ла", "ле", "ди", "да", "до", "ван", "фон", "дер", "дель", "дос", "ду",
+}
+_ROMAN_ORDINAL_RE = re.compile(r"^[IVXLCDM]+(?:e|er|ère|ere|ème|eme|st|nd|rd|th|º|ª)$")
 
 # Lowercase function words / sentence adverbs / determiners / pronouns that cannot be a
 # substantive token of a strict proper-name entity.
@@ -225,37 +241,64 @@ _ENTITY_STOPWORDS_LOWER = {
     "all", "one", "two", "three", "first", "second", "third", "during", "after", "before",
     "later", "earlier", "meanwhile", "only", "even", "who", "whom", "whose", "which", "what",
     "where", "why", "how", "because", "although", "though", "since", "until", "upon", "per",
+    "among", "through", "throughout", "within", "without", "across", "along", "around",
+    "behind", "below", "beneath", "beside", "beyond", "despite", "except", "inside",
+    "outside", "toward", "towards", "underneath", "via", "versus", "plus", "minus", "near",
+    "next", "like", "unlike", "regarding", "concerning", "according", "including",
+    "following", "elsewhere", "moreover", "furthermore", "nevertheless", "otherwise",
+    "instead", "indeed", "perhaps", "probably", "possibly", "usually", "generally",
+    "typically", "commonly", "widely", "mainly", "mostly", "sometimes", "recently",
+    "currently", "previously", "formerly", "initially", "finally", "eventually",
+    "subsequently", "consequently", "accordingly", "additionally", "alternatively",
+    "similarly", "likewise", "especially", "particularly", "notably", "importantly",
+    "interestingly", "surprisingly", "unfortunately", "fortunately", "clearly",
+    "obviously", "certainly", "definitely", "actually", "really", "simply", "merely",
+    "roughly", "approximately", "nearly", "almost", "enough", "several", "various",
+    "numerous", "different", "other", "another", "possible", "impossible",
+    "likely", "unlikely", "available", "present", "absent", "necessary", "useful",
+    "relevant", "related", "due", "able", "unable", "given", "based", "compared",
+    "existing", "remaining", "overall", "full", "whole", "total", "half", "last",
+    "previous", "average", "contrary", "known", "similar", "therefore",
     # French
     "le", "les", "un", "une", "et", "ou", "mais", "dans", "sur", "sous", "avec", "sans",
     "pour", "par", "au", "aux", "ce", "cet", "cette", "ces", "qui", "que", "quoi",
-    "dont", "où", "quand", "si", "comme", "plus", "moins", "très", "tout", "tous", "toute",
+    "dont", "où", "quand", "si", "comme", "moins", "très", "tout", "tous", "toute",
     "toutes", "elle", "il", "ils", "elles", "nous", "vous", "je", "tu", "son", "sa", "ses",
     "leur", "leurs", "cependant", "toutefois", "ainsi", "donc", "alors", "puis", "aussi",
     "encore", "déjà", "ne", "se", "me", "te", "à", "été", "être", "avoir", "fait", "faire",
     "peut", "doit", "selon", "entre", "vers", "chez", "depuis", "pendant", "avant", "après",
-    "contre", "des", "du",
+    "contre", "des", "du", "dès", "surtout", "souvent", "toujours", "jamais", "ensuite",
+    "enfin", "néanmoins", "pourtant", "peut-être", "probablement", "généralement", "actuellement", "principalement", "spécialement", "simplement",
+    "première", "premier", "deuxième", "seconde", "troisième", "quatrième", "cinquième",
     # German
     "der", "die", "das", "den", "dem", "eine", "eines", "einem", "einer", "einen",
-    "oder", "aber", "wenn", "als", "wie", "wo", "was", "wer", "mit", "von", "zu", "zur",
+    "oder", "aber", "wenn", "als", "wie", "wo", "was", "wer", "mit", "zu", "zur",
     "zum", "aus", "bei", "nach", "vor", "über", "unter", "zwischen", "durch", "für",
     "gegen", "ohne", "um", "ist", "sind", "war", "waren", "wird", "werden", "hat", "haben",
     "sich", "nicht", "auch", "nur", "noch", "schon", "während", "jedoch", "deshalb",
     "darum", "diese", "dieser", "dieses", "diesen", "denen", "deren", "man", "er", "sie",
     "es", "wir", "ihr", "ich", "sein", "seine", "seinen", "ihre", "ihren", "kein",
-    "keine",
+    "keine", "vielleicht", "wahrscheinlich", "möglich", "allgemein", "besonders",
+    "häufig", "immer", "nie", "niemals", "bereits", "trotzdem", "außerdem", "daher",
+    "folglich", "insgesamt", "meistens", "ungefähr", "etwa", "fast",
     # Portuguese
     "o", "os", "uma", "uns", "umas", "do", "da", "dos", "em", "na", "nos", "nas", "por", "pelo", "pela", "pelos", "pelas", "para", "com", "sobre", "como", "quando", "enquanto", "porém", "quem", "onde", "não",
     "muito", "muita", "muitos", "muitas", "menos", "todo", "toda", "todos", "todas",
     "esta", "este", "estes", "estas", "esse", "essa", "esses", "essas", "seu", "sua",
     "seus", "suas", "ao", "aos", "às", "também", "além", "assim", "então", "depois",
-    "antes", "após", "desde", "até", "contra", "sob", "são", "foi", "foram", "ser",
+    "antes", "após", "desde", "até", "contra", "sob", "foi", "foram", "ser",
     "estar", "tem", "têm", "ele", "ela", "eles", "elas", "nós", "eu", "você",
+    "normalmente", "possível", "possivelmente", "geralmente", "atualmente",
+    "principalmente", "especialmente", "simplesmente", "primeira", "primeiro",
+    "segunda", "segundo", "terceira", "terceiro", "quarta", "quarto", "quinta", "quinto",
     # Spanish
     "el", "la", "los", "las", "unos", "unas", "del", "y", "u", "al", "con", "sin", "cuando",
     "mientras", "pero", "sino", "quien", "quienes", "donde", "muy", "más", "estos", "ese", "esa", "esos", "esas", "su", "sus", "mi",
     "mis", "tus", "lo", "ya", "además", "así", "entonces", "después",
     "hasta", "bajo", "fue", "fueron", "tiene", "tienen", "él", "ella",
-    "ellos", "ellas", "nosotros", "yo", "tú",
+    "ellos", "ellas", "nosotros", "yo", "tú", "posible", "posiblemente",
+    "generalmente", "actualmente", "simplemente",
+    "primera", "primero", "tercera", "tercero", "cuarta", "cuarto",
     # Russian
     "и", "в", "во", "не", "на", "но", "что", "как", "он", "она", "они", "мы", "вы", "я",
     "ты", "с", "со", "по", "к", "ко", "у", "о", "об", "от", "до", "за", "из", "для",
@@ -367,15 +410,16 @@ def _char_script(ch: str) -> str | None:
 
 
 def _token_script(token: str) -> str | None:
+    # Every alphabetic character must be Latin or Cyrillic; unknown scripts (e.g. Greek in
+    # mixed-script acronyms like ΔL / СССΔ) are rejected rather than silently discarded.
     scripts = {_char_script(ch) for ch in token if ch.isalpha()}
-    scripts.discard(None)
-    if len(scripts) != 1:
+    if len(scripts) != 1 or None in scripts:
         return None
     return next(iter(scripts))
 
 
 def _is_acronym_token(token: str) -> bool:
-    if not (2 <= len(token) <= 8) or token in _ROMAN_NUMERALS:
+    if not (2 <= len(token) <= 8) or token in _ROMAN_NUMERALS or _ROMAN_ORDINAL_RE.match(token):
         return False
     if not token[0].isalpha():
         return False
@@ -389,11 +433,27 @@ def _is_acronym_token(token: str) -> bool:
     return _token_script(token) is not None
 
 
+def _is_elision_token(token: str) -> bool:
+    """French/Italian-style elision token: d'Arc, l'Europe, qu'...</? (only simple d'/l'/etc.)."""
+    return (
+        len(token) >= 3
+        and token[0].casefold() in "dlmnjstc"
+        and token[1] in "'’"
+        and token[2].isalpha() and token[2].isupper()
+        and _token_script(token) is not None
+    )
+
+
 def _is_name_token(token: str) -> bool:
-    if len(token) < 2 or not token[0].isalpha() or not token[0].isupper():
+    if len(token) < 2 or _ROMAN_ORDINAL_RE.match(token) or token in _ROMAN_NUMERALS:
+        return False
+    elision = _is_elision_token(token)
+    if (not token[0].isupper()) and not elision:
         return False
     script = _token_script(token)
     if script is None:
+        return False
+    if token[0] in "'’-" or token[-1] in "'’-":
         return False
     for i, ch in enumerate(token):
         if ch.isalpha():
@@ -403,16 +463,31 @@ def _is_name_token(token: str) -> bool:
         if ch in "'’-":
             if i == 0 or i == len(token) - 1:
                 return False
-            if not token[i + 1].isalpha() or not token[i + 1].isupper():
+            if token[i + 1] in "'’-":
                 return False
-            continue
+            nxt = token[i + 1]
+            if nxt.isupper():
+                continue
+            if ch == "-":
+                # Hyphenated names with a lowercase internal particle (Ростов-на-Дону).
+                k = i + 1
+                while k < len(token) and token[k].isalpha():
+                    k += 1
+                comp = token[i + 1:k]
+                if comp.casefold() in _HYPHEN_INTERNAL_PARTICLES and k < len(token) and token[k] == "-":
+                    continue
+            return False
+        return False
+    # Roman ordinal forms with lowercase suffix (XIXe, XVIIIe, Xe, Ier) are not names/acronyms.
+    if _ROMAN_ORDINAL_RE.match(token):
         return False
     # Notation/junk shape (e.g. CMg, XVe, TCn): two+ capitals followed by lowercase suffix.
-    if len(token) >= 3 and token[:2].isupper() and token[2:].islower():
-        return False
-    # All-caps tokens are acronyms only (handled by _is_acronym_token, incl. Roman-numeral guard).
-    if all(ch.isupper() for ch in token):
-        return False
+    if "-" not in token and "'" not in token and "’" not in token:
+        if len(token) >= 3 and token[:2].isupper() and token[2:].islower():
+            return False
+        # All-caps tokens are acronyms only (handled by _is_acronym_token, incl. Roman guard).
+        if all(ch.isupper() for ch in token):
+            return False
     return True
 
 
@@ -442,6 +517,14 @@ def _strict_entity_problems(text: Any) -> list[str]:
         if part in _ENTITY_PARTICLES:
             if idx == 0 or idx == len(parts) - 1:
                 problems.append(f"leading/trailing particle {part!r}")
+            continue
+        if low in _ENTITY_PARTICLES:
+            if idx == 0 and part in _CAPITALIZED_LEADING_NAME_PARTICLES and len(parts) > 1:
+                substantive += 1
+                strong += 1
+                scripts.add(str(_token_script(part)))
+                continue
+            problems.append(f"particle {part!r} must be lowercase/internal")
             continue
         if _is_acronym_token(part):
             substantive += 1
@@ -545,7 +628,7 @@ def _entity_spans(text: str) -> list[tuple[int, int, str]]:
     function words, leading/trailing particles, bare common words before digits, long clauses
     (>4 tokens or >45 chars), mixed scripts and mixed-CJK text. No model/NER calls.
     """
-    if not isinstance(text, str) or not text or has_cjk(text):
+    if not isinstance(text, str) or not text:
         return []
     ents: list[tuple[int, int, str]] = []
     for sent in _eligible_sents(text, min_words=6):
@@ -590,12 +673,40 @@ def _entity_spans(text: str) -> list[tuple[int, int, str]]:
                 break
             run_text = st[run[0][0]:run[-1][1]]
             valid = is_strict_named_entity(run_text)
-            if valid and len(run) == 1:
-                # A single capitalised word at sentence start is usually just sentence case.
+            if not valid and len(run) > 1 and run[0][2].casefold() in _LEADING_ARTICLE_WORDS:
+                trimmed = run[1:]
+                while len(trimmed) > 1 and trimmed[0][2].casefold() in _LEADING_ARTICLE_WORDS:
+                    trimmed = trimmed[1:]
+                trimmed_text = st[trimmed[0][0]:trimmed[-1][1]]
+                if is_strict_named_entity(trimmed_text):
+                    run = trimmed
+                    run_text = trimmed_text
+                    valid = True
+            if valid:
+                first_raw = run[0][2]
+                first_low = first_raw.casefold()
+                has_internal_name_shape = (
+                    "-" in first_raw or "'" in first_raw or "’" in first_raw
+                )
+                strong_single = bool(
+                    _is_acronym_token(first_raw)
+                    or (has_internal_name_shape and _is_name_token(first_raw))
+                )
                 prefix = st[:run[0][0]]
                 at_sentence_start = not prefix.strip(_SENT_STARTS + " \t")
                 if at_sentence_start:
-                    valid = False
+                    if len(run) == 1:
+                        # Sentence-initial single ordinary capitalized words are usually sentence
+                        # case; acronyms and hyphenated/apostrophe names are stronger signals.
+                        if not strong_single:
+                            valid = False
+                    elif (
+                        first_low in _ENTITY_STOPWORDS_LOWER
+                        or _ROMAN_ORDINAL_RE.match(first_raw)
+                    ):
+                        # Sentence-initial multiword candidates led by function words / stopwords
+                        # / adjectives / adverbs are not named entities.
+                        valid = False
             if valid:
                 tail = st[run[-1][1]:]
                 if re.match(r"\s+\d", tail):

@@ -43,14 +43,14 @@ VALID_ENTITIES = [
     "United States of America", "Bank of America", "Albert Einstein", "NASA", "DVD",
     "University of Oxford", "Federal Reserve System", "O'Brien", "Wyn-Harris",
     "Timothy David Snyder", "Percy Wyn-Harris", "Marginal Cost", "Incremental Cost",
-    "Simon and Schuster",
     # fr / de / pt / es
     "Jeremy Rifkin", "Académie Française", "Rio de la Plata", "Yale University Press",
     "Alpine Railway", "Europa Central", "Universidade de Yale", "Tony Judt",
+    "Jeanne d'Arc", "États-Unis d'Amérique", "São Paulo",
     # ru (Cyrillic proper names / acronym)
-    "Иосиф Сталин", "Москва", "Лев Троцкий", "США", "Сагарматха",
-    # Other scripts / punctuation / acronym+digits
-    "Sagarmāthā", "H1N1",
+    "Иосиф Сталин", "Москва", "Лев Троцкий", "США", "Сагарматха", "Ростов-на-Дону",
+    # Other scripts / punctuation / acronym+digits / leading noble particle
+    "Sagarmāthā", "H1N1", "Von Neumann",
 ]
 
 INVALID_ENTITIES = [
@@ -61,11 +61,24 @@ INVALID_ENTITIES = [
     "Quand la de", "Dans la", "Der Aufbau de", "The de", "In the", "On the",
     "Este and", "Form von Investitionen", "Chinese and Russian",
     "The Making of Modern", "May", "Of America", "America Of",
+    # sentence-initial / multiword function-word/adjective/adverb phrases from v2 audit
+    "Among the COVID-19", "Dès le XVIIIe", "Through the Institute", "Average", "Contrary",
+    "Known", "Similar", "Therefore", "Primera", "Normalmente", "Posible",
+    "Primera División", "Normalmente la gente",
+    # Roman ordinal forms (with lowercase French/Spanish suffix)
+    "XIXe", "XVIIIe", "XVIIe", "XVIe", "XXIe", "Xe", "Ier", "XVIIIème",
     # lowercase / bad shape / dots / symbols
     "united states", "lowercase name", "D.Phil.", "U-laga", "Mið-", "XVe", "CMg",
     "TCn", "Ilechukwu and", "  Albert Einstein", "Albert  Einstein",
-    # CJK / mixed-CJK / mixed-script junk
+    # coordination conjunctions are not entity particles (separate names, never merged)
+    "Paris and Berlin", "Berlin and Niels Bohr", "Cruz and Hawley", "India and China",
+    "DTaP and Tdap", "Snyder and Mark Hamill", "Albert Einstein and Niels Bohr",
+    "Simon and Schuster", "Paris et Berlin", "Paris y Berlin",
+    # CJK / mixed-CJK / mixed-script / unknown-script acronyms
     "東京", "日本", "U字型の費用曲線の右半分となるが", "МоскваCity", "Tokyo東京",
+    "ΔL", "ΔLΔQ", "СССРΔ",
+    # uppercase/internal particles must be lowercase
+    "Bank OF America", "United States OF America", "Bank Of America", "Bank THE America",
     # long clauses (>4 tokens or >45 chars)
     "Alexander Hamilton George Washington Thomas Jefferson James Madison",
     "Abcdefghijklmnopqrstuvwxyz Abcdefghijklmnopqrstuvwxyz",
@@ -93,7 +106,10 @@ def test_strict_named_entity_multilingual_matrix():
     assert any("too many tokens" in p or "too long" in p for p in strict_ne_swap_problems(
         "Alexander Hamilton George Washington Thomas Jefferson James Madison", "Albert Einstein"
     ))
-    assert any("leading/trailing particle" in p for p in strict_ne_swap_problems("Blinder and", "Albert Einstein"))
+    blinder_probs = strict_ne_swap_problems("Blinder and", "Albert Einstein")
+    assert any(
+        "leading/trailing particle" in p or "not proper-name shape" in p for p in blinder_probs
+    ), blinder_probs
     assert any("common" in p or "substantive" in p for p in strict_ne_swap_problems("Febre", "Albert Einstein"))
 
 
@@ -132,12 +148,14 @@ def test_entities_comparable_shapes_shared_tokens_and_scripts():
     assert any("case-variant/equal" in p for p in strict_ne_swap_problems("Albert Einstein", "Albert Einstein"))
     assert any("not comparable shape" in p for p in strict_ne_swap_problems("NASA", "Albert Einstein"))
     assert any("cross-script" in p for p in strict_ne_swap_problems("Москва", "Moscow"))
-    assert any("substring" in p for p in strict_ne_swap_problems("Yale", "Yale University")) or \
-        any("not comparable shape" in p for p in strict_ne_swap_problems("Yale", "Yale University"))
+    yale_problems = strict_ne_swap_problems("Yale", "Yale University")
+    assert any("substring pair" in p for p in yale_problems), yale_problems
+    assert any("not comparable shape" in p for p in yale_problems), yale_problems
+    assert any("mixed" in p or "not strict" in p for p in strict_ne_swap_problems("ΔL", "Albert Einstein"))
 
 
 def test_extract_entities_sentence_initial_cjk_common_and_valid_multilingual():
-    # Valid proper names (including Russian and particles) are extracted; CJK docs/sentences are skipped.
+    # Valid proper names (including Russian and internal particles) are extracted.
     en = "In 1998 Albert Einstein visited Berlin and met Niels Bohr near the United States of America."
     ents = extract_entities(en)
     for expected in ("Albert Einstein", "Berlin", "Niels Bohr", "United States of America"):
@@ -145,23 +163,87 @@ def test_extract_entities_sentence_initial_cjk_common_and_valid_multilingual():
     ru = "В 1998 году Иосиф Сталин встретился с Львом Троцким в Москве и посетил Берлин."
     ru_ents = extract_entities(ru)
     assert "Иосиф Сталин" in ru_ents and "Москве" in ru_ents, ru_ents
-    assert extract_entities("東京は日本の首都です。Albert Einstein visited Berlin.") == []
+    # P1-1: sentence-level CJK skip (not whole-document short-circuit). Pure-CJK sentences and
+    # mixed-CJK sentences are skipped; valid non-CJK sentences in the same doc are still kept.
+    assert extract_entities("東京は日本の首都です。") == []
     assert extract_entities("U字型の費用曲線の右半分となるので、Valmiki は比較された。") == []
+    mixed_doc = (
+        "東京は日本の首都です。Albert Einstein visited Berlin in 1998 and met Niels Bohr. "
+        "京都は古い都市です。Marie Curie worked in Paris for many years."
+    )
+    mixed_ents = extract_entities(mixed_doc)
+    for expected in ("Albert Einstein", "Berlin", "Niels Bohr", "Marie Curie", "Paris"):
+        assert expected in mixed_ents, (expected, mixed_ents)
+    assert "東京" not in mixed_ents and "京都" not in mixed_ents
+    # Regression for docs with only a few CJK sentences among valid prose.
+    few_cjk = (
+        "The Oxford committee published a detailed report in 1998. 東京は日本の首都です。"
+        "Albert Einstein visited Berlin and met Niels Bohr in the city. 京都は古い都市です。"
+        "Marie Curie worked in Paris for many years."
+    )
+    assert "Albert Einstein" in extract_entities(few_cjk)
+    assert "Niels Bohr" in extract_entities(few_cjk)
+    assert "Marie Curie" in extract_entities(few_cjk)
     # Sentence-initial single capitalized word is not treated as an entity.
     sent = extract_entities("Snyder visited Paris and later London during the long summer holiday.")
     assert "Snyder" not in sent and "Paris" in sent and "London" in sent, sent
-    # Common-word+digit / leading stopword / common-word examples are not extracted.
+    # Sentence-initial acronyms and strong hyphen/apostrophe names are allowed.
+    assert "NASA" in extract_entities("NASA launched a new satellite into orbit around the Earth in 1998.")
+    assert "DVD" in extract_entities("DVD is a digital optical disc storage format used for video.")
+    # Valid names with elision / hyphenated lowercase particles / leading particles.
+    assert "Jeanne d'Arc" in extract_entities(
+        "Jeanne d'Arc was a French heroine who led an army in the fifteenth century."
+    )
+    assert "États-Unis d'Amérique" in extract_entities(
+        "Les États-Unis d'Amérique ont signé ce traité au dix-huitième siècle."
+    )
+    assert "São Paulo" in extract_entities("São Paulo is a large city in Brazil with many cultural institutions.")
+    assert "Ростов-на-Дону" in extract_entities(
+        "Ростов-на-Дону является крупным городом на юге России и важным центром."
+    )
+    assert "Von Neumann" in extract_entities(
+        "Von Neumann worked on the mathematical foundations of quantum mechanics."
+    )
+    # P1-2 actual v2 false-accept phrases are rejected as entities and not extracted.
+    for bad in (
+        "Among the COVID-19", "Dès le XVIIIe", "Through the Institute", "Average", "Contrary",
+        "Known", "Similar", "Therefore", "Primera", "Normalmente", "Posible",
+        "XIXe", "XVIIIe", "XVIIe", "XVIe", "XXIe", "Xe",
+    ):
+        assert not is_strict_named_entity(bad), bad
     for text, bad in (
         ("La Figura 1 muestra el coste marginal en este modelo económico.", "Figura"),
         ("No Brasil, a Febre do vale do Rift foi estudada por muitos pesquisadores.", "No Brasil"),
         ("No Brasil, a Febre do vale do Rift foi estudada por muitos pesquisadores.", "Febre"),
         ("Thus the cost of producing the marginal unit has two components in this model.", "Thus the"),
         ("Préparer la salade prend quinze minutes dans cette cuisine.", "Préparer la"),
+        ("Among the COVID-19 vaccines are several highly effective products.", "Among the COVID-19"),
+        ("Dès le XVIIIe siècle, la poésie a connu de nombreux changements.", "Dès le XVIIIe"),
+        ("Through the Institute many students found work in the city.", "Through the Institute"),
+        ("Average cost changes when production increases in this simple model.", "Average"),
+        ("Contrary to the report the committee did not mention the older factory.", "Contrary"),
+        ("Known cases were discussed by the researchers during the long lecture.", "Known"),
+        ("Similar results appeared in the second study of this market.", "Similar"),
+        ("Therefore the economists compared the long and short decisions.", "Therefore"),
+        ("Primera parte del informe describe los costes de producción.", "Primera"),
+        ("Normalmente los economistas comparan las decisiones de largo plazo.", "Normalmente"),
+        ("Posible mejora del modelo fue discutida durante la conferencia.", "Posible"),
     ):
         got = extract_entities(text)
-        assert bad not in got, (bad, got)
-    # Mixed-CJK text is skipped as a whole (strict CJK target-text skip).
-    assert extract_entities("東京 is a city. Albert Einstein visited Berlin in 1998 and met colleagues.") == []
+        assert bad not in got, (bad, text, got)
+    # Coordination conjunctions never merge separate names into one entity span.
+    coord_ents = extract_entities(
+        "Albert Einstein and Niels Bohr visited Berlin and Paris during the long summer."
+    )
+    for expected in ("Albert Einstein", "Niels Bohr", "Berlin", "Paris"):
+        assert expected in coord_ents, (expected, coord_ents)
+    assert "Albert Einstein and Niels Bohr" not in coord_ents
+    assert "Berlin and Paris" not in coord_ents
+    for bad_coord in (
+        "Paris and Berlin", "Berlin and Niels Bohr", "Cruz and Hawley", "India and China",
+        "DTaP and Tdap", "Snyder and Mark Hamill",
+    ):
+        assert not is_strict_named_entity(bad_coord), bad_coord
 
 
 def test_op_ne_swap_strict_seeded_pool_rejection_and_no_same_doc_fallback():
@@ -429,6 +511,22 @@ def test_ne_swap_validator_tamper_and_legacy_compat(tmp_path, monkeypatch):
     _expect_strict("tamper_ne_marker_non_perturbed", non_pert_id,
                    lambda r: r.setdefault("provenance", {}).update({"ne_swap_policy": "strict_v1"}),
                    "only allowed on deterministic ne_swap rows")
+    # Manifest negatives.ne_swap_policy must match config policy (and cannot be an extra key).
+    for tamper_name, mutate_policy in (
+        ("tamper_neg_policy_wrong", lambda m: m["negatives"].update({"ne_swap_policy": "strict_v2"})),
+        ("tamper_neg_policy_missing", lambda m: m["negatives"].pop("ne_swap_policy", None)),
+    ):
+        d_neg_pol = _copy(tamper_name)
+        m_pol = json.loads((d_neg_pol / "manifest.json").read_text(encoding="utf-8"))
+        mutate_policy(m_pol)
+        (d_neg_pol / "manifest.json").write_text(
+            json.dumps(m_pol, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        errs_pol = validator.validate(d_neg_pol)
+        assert any(
+            "manifest negatives.ne_swap_policy != config.multi_perturbation.ne_swap_policy" in e
+            for e in errs_pol
+        ), (tamper_name, errs_pol[:10])
     # Bad config policy (manifest config tamper; no JSONL edit needed).
     d_cfg = _copy("tamper_ne_bad_config_policy")
     manifest = json.loads((d_cfg / "manifest.json").read_text(encoding="utf-8"))
@@ -451,6 +549,18 @@ def test_ne_swap_validator_tamper_and_legacy_compat(tmp_path, monkeypatch):
     assert legacy_ne and all(r["provenance"].get("ne_swap_policy") == "strict_v1" for r in legacy_ne)
     legacy_manifest = json.loads((legacy_out / "manifest.json").read_text(encoding="utf-8"))
     assert "ne_swap_policy" not in legacy_manifest["config"]["multi_perturbation"]
+    # Extra manifest negatives.ne_swap_policy key when config has no policy key is rejected too.
+    d_extra = _copy_from(legacy_out, "tamper_neg_policy_extra")
+    m_extra = json.loads((d_extra / "manifest.json").read_text(encoding="utf-8"))
+    m_extra["negatives"]["ne_swap_policy"] = "strict_v1"
+    (d_extra / "manifest.json").write_text(
+        json.dumps(m_extra, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    errs_extra = validator.validate(d_extra)
+    assert any(
+        "manifest negatives.ne_swap_policy present but config.multi_perturbation.ne_swap_policy absent" in e
+        for e in errs_extra
+    ), errs_extra[:10]
     d_legacy = _copy_from(legacy_out, "legacy_stripped_markers")
     rows_l = _jsonl(d_legacy / "candidates.jsonl")
     for r in rows_l:
