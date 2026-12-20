@@ -107,14 +107,24 @@ def test_splitter_ordinal_date_abbreviation_and_quote_guards():
         parts = split_sentences(text)
         assert len(parts) == n, (text, [x.text for x in parts])
         assert all(has_balanced_quotes(x.text) for x in parts), [x.text for x in parts]
-    # Inch/foot marks and apostrophes are not quote pairs; unbalanced single-quote fragments fail.
+    # Inch/foot marks, possessives, decades and apostrophes are not quote pairs; unbalanced
+    # single-quote fragments (including word-final apostrophe before punctuation) fail.
     assert has_balanced_quotes('The 15" screen is large and bright.')
     assert is_strict_prose_sentence('The 15" screen is large and bright.', min_words=4)
     assert has_balanced_quotes("The students' books are on the table.")
+    decade = "The '90s were a period of rapid technological change in many countries."
+    assert has_balanced_quotes(decade)
+    assert is_strict_prose_sentence(decade, min_words=4)
+    assert not is_junk_sentence(decade)
+    assert len(split_sentences(decade)) == 1
     fragment_single = "This is a long fragment with enough words ending with'"
     assert not has_balanced_quotes(fragment_single)
     assert not is_strict_prose_sentence(fragment_single, min_words=4)
     assert is_junk_sentence(fragment_single)
+    trailing_quote = "The committee report ended with'."
+    assert not has_balanced_quotes(trailing_quote)
+    assert not is_strict_prose_sentence(trailing_quote, min_words=4)
+    assert is_junk_sentence(trailing_quote)
     # Orphan/unbalanced quote fragments are not eligible prose/sentence targets.
     for frag in (
         "” orphan closing quote fragment with enough words for a sentence.",
@@ -185,6 +195,9 @@ def test_junk_citation_title_eligibility_and_unrelated_insert_pool():
         "The university opened a new library in 1998 for all local students.",
         "The local press reported the story in detail during the same week.",
         "Researchers from Vienna explained the results during a public lecture.",
+        "Hello, Mary. How are you today?",
+        "The event happened in Paris, 1998.",
+        "The festival was held in the city (organized by local volunteers, 2019).",
     ):
         assert not is_junk_sentence(ok_line), ok_line
         assert is_strict_prose_sentence(ok_line, min_words=4), ok_line
@@ -265,7 +278,8 @@ def test_parenthetical_delete_quality_residue_and_cjk_latin_gloss():
     assert is_strict_parenthetical(valid_inner)
     for bad_inner in (
         "1563-1620", "c. 1500", "1998", "18 August 1969", "published by Oxford University Press, 1998",
-        "or even the electoral", "see above", "Ming dynasty 1368-1644", "englisch marginal cost",
+        "or even the electoral", "see above", "see above for details",
+        "see also the table below", "Ming dynasty 1368-1644", "englisch marginal cost",
         "ISBN 978-3-406-68414-2",
     ):
         assert not is_strict_parenthetical(bad_inner), bad_inner
@@ -292,6 +306,7 @@ def test_parenthetical_delete_quality_residue_and_cjk_latin_gloss():
         "The text (or even the electoral) was discussed during a long public lecture.",
         "The change, (which affects many workers in the factory).",
         "The process, (which uses several large machines in the factory), changed over time.",
+        "The process (see above for details) was described at length during the lecture.",
     ):
         assert op_parenthetical_delete(bad_text, random.Random("s"), {}) is None, bad_text
     # CJK document with Latin gloss parenthetical: no deletion row.
@@ -525,13 +540,10 @@ def test_text_policy_toy_generation_markers_manifest_report_reader_and_tamper(tm
 
 def test_text_policy_multirow_grounding_and_char_typo_boundary_tamper(tmp_path, monkeypatch):
     validator = _load_validator()
-    ops = [
-        "char_typo", "word_drop", "parenthetical_delete", "sentence_delete",
-        "sentence_duplicate", "sentence_truncate", "unrelated_insert",
-    ]
+    ops = list(triplets.DEFAULT_NEGATIVE_OPS)
     patch = {
         "multi_perturbation": {
-            "enabled": True, "counts": {"1": "all", "2": 120}, "ops": ops, "seed": 13,
+            "enabled": True, "counts": {"1": "all", "2": 180}, "ops": ops, "seed": 13,
             "text_policy": "strict_v1",
         },
         "triplets": {
@@ -554,9 +566,20 @@ def test_text_policy_multirow_grounding_and_char_typo_boundary_tamper(tmp_path, 
         if r.get("candidate_kind") == "perturbed" and r.get("complexity") == "single"
     ]
     assert multi and singles
+    # Regression: all 13 default ops (incl. case_error after sentence_truncate) generate rows
+    # where the truncated candidate sentence begins lowercase via composed case_error.
+    assert any(
+        "sentence_truncate" in (r.get("perturbation_ops") or [])
+        and "case_error" in (r.get("perturbation_ops") or [])
+        for r in multi
+    )
 
-    def _row_with(op: str) -> dict:
-        return next(r for r in multi if op in (r.get("perturbation_ops") or []))
+    def _row_with(op: str, pred=None) -> dict:
+        for r in multi:
+            if op in (r.get("perturbation_ops") or []):
+                if pred is None or pred(r):
+                    return r
+        raise AssertionError(f"no multi row for {op}")
 
     def _err_for(row: dict, op: str) -> dict:
         return next(e for e in row["annotations"]["errors"] if e.get("perturbation") == op)
@@ -570,13 +593,15 @@ def test_text_policy_multirow_grounding_and_char_typo_boundary_tamper(tmp_path, 
         _write_jsonl(d / "candidates.jsonl", rs)
         _resync(d)
 
-    def _expect_multi(name: str, op: str, mutate, needle: str, extra: str = ""):
-        row = _row_with(op)
+    def _expect_multi_row(name: str, row: dict, mutate, needle: str, extra: str = ""):
         d = _copy(out, tmp_path / name)
         _mut_row(d, row["record_id"], mutate)
         errs = validator.validate(d)
         assert any(needle in e and (not extra or extra in e) for e in errs), (name, needle, errs[:15])
         assert not any("sha256" in e.lower() or "hash mismatch" in e.lower() for e in errs)
+
+    def _expect_multi(name: str, op: str, mutate, needle: str, extra: str = ""):
+        _expect_multi_row(name, _row_with(op), mutate, needle, extra)
 
     # Metadata-only tampering on valid multi rows (candidate unchanged) must fail grounding.
     _expect_multi(
@@ -593,9 +618,13 @@ def test_text_policy_multirow_grounding_and_char_typo_boundary_tamper(tmp_path, 
 
     def _mut_sentence_delete(r: dict) -> None:
         err = _err_for(r, "sentence_delete")
+        base = str(r.get("base_text") or "")
+        cand = str(r.get("candidate_text") or "")
+        # Pick an unaffected real base sentence (not one modified by another composed op):
+        # repointing to a sentence still present unchanged must fail deletion grounding.
         cands = [
-            s.text for s in prose_sentences(str(r.get("base_text") or ""), min_words=8)
-            if s.text != err.get("removed_text")
+            s.text for s in prose_sentences(base, min_words=8)
+            if s.text != err.get("removed_text") and base.count(s.text) == cand.count(s.text) > 0
         ]
         assert cands, r["record_id"]
         err["removed_text"] = cands[0]
@@ -625,6 +654,69 @@ def test_text_policy_multirow_grounding_and_char_typo_boundary_tamper(tmp_path, 
         "span text mismatch",
     )
 
+    def _row_has_existing_base_sentence(r: dict, op: str) -> bool:
+        err = _err_for(r, op)
+        base = str(r.get("base_text") or "")
+        cand = str(r.get("candidate_text") or "")
+        return any(
+            s.text != err.get("span_text")
+            and cand[s.start:s.end] == s.text
+            and not (s.start == err.get("span_start") and s.end == err.get("span_end"))
+            for s in prose_sentences(base, min_words=4)
+        )
+
+    def _repoint_to_existing_base_sentence(r: dict, op: str) -> None:
+        err = _err_for(r, op)
+        base = str(r.get("base_text") or "")
+        cand = str(r.get("candidate_text") or "")
+        for s in prose_sentences(base, min_words=4):
+            if s.text == err.get("span_text"):
+                continue
+            if cand[s.start:s.end] == s.text and not (
+                s.start == err.get("span_start") and s.end == err.get("span_end")
+            ):
+                err["span_start"], err["span_end"], err["span_text"] = s.start, s.end, s.text
+                return
+        raise AssertionError(f"no existing base sentence location for {r['record_id']}")
+
+    ui_row = _row_with("unrelated_insert", lambda r: _row_has_existing_base_sentence(r, "unrelated_insert"))
+    _expect_multi_row(
+        "tamper_multi_unrelated_insert_repoint", ui_row,
+        lambda r: _repoint_to_existing_base_sentence(r, "unrelated_insert"),
+        "strict unrelated_insert span_text already occurs in base_text",
+    )
+    dup_row = _row_with("sentence_duplicate", lambda r: _row_has_existing_base_sentence(r, "sentence_duplicate"))
+    _expect_multi_row(
+        "tamper_multi_sentence_duplicate_repoint", dup_row,
+        lambda r: _repoint_to_existing_base_sentence(r, "sentence_duplicate"),
+        "strict sentence_duplicate span_text",
+    )
+
+    def _mut_duplicate_to_original(r: dict) -> None:
+        err = _err_for(r, "sentence_duplicate")
+        span = str(err.get("span_text") or "")
+        cand = str(r.get("candidate_text") or "")
+        first = cand.find(span)
+        assert 0 <= first < int(err["span_start"]), r["record_id"]
+        err["span_start"], err["span_end"] = first, first + len(span)
+
+    orig_dup_row = None
+    for r in multi:
+        if "sentence_duplicate" not in (r.get("perturbation_ops") or []):
+            continue
+        e = _err_for(r, "sentence_duplicate")
+        span = str(e.get("span_text") or "")
+        if span and 0 <= str(r.get("candidate_text") or "").find(span) < int(e.get("span_start", 0)):
+            orig_dup_row = r
+            break
+    assert orig_dup_row is not None
+    _expect_multi_row(
+        "tamper_multi_sentence_duplicate_original_occurrence", orig_dup_row,
+        _mut_duplicate_to_original,
+        "strict sentence_duplicate span_text",
+        "points to the original occurrence",
+    )
+
     def _mut_multi_duplicate(r: dict) -> None:
         err = _err_for(r, "sentence_duplicate")
         span = str(err.get("span_text") or "")
@@ -645,6 +737,27 @@ def test_text_policy_multirow_grounding_and_char_typo_boundary_tamper(tmp_path, 
     _expect_multi(
         "tamper_multi_sentence_duplicate", "sentence_duplicate", _mut_multi_duplicate,
         "span text mismatch",
+    )
+
+    def _fabricated_truncate_original(r: dict) -> str | None:
+        e = _err_for(r, "sentence_truncate")
+        rem = str(e.get("removed_text") or "")
+        if not rem:
+            return None
+        fab = f"The committee published a detailed report about production costs, {rem}"
+        if rem not in fab or fab == e.get("original_span_text"):
+            return None
+        return fab if is_strict_prose_sentence(fab, min_words=14) else None
+
+    trunc_row = _row_with(
+        "sentence_truncate", lambda r: _fabricated_truncate_original(r) is not None
+    )
+    fab_orig = _fabricated_truncate_original(trunc_row)
+    assert fab_orig is not None
+    _expect_multi_row(
+        "tamper_multi_sentence_truncate_original", trunc_row,
+        lambda r: _err_for(r, "sentence_truncate").update({"original_span_text": fab_orig}),
+        "strict sentence_truncate original_span_text/removed_text not grounded",
     )
 
     # char_typo strict validator must reject boundary edits (index 0 or last), while the generator

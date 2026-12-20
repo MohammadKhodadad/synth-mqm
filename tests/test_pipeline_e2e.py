@@ -523,16 +523,21 @@ def test_real_replay_fixture_builds_dataset(tmp_path):
     rows = [json.loads(line) for line in (out / "candidates.jsonl").open(encoding="utf-8")]
     # P1-4 strict deterministic text eligibility filters low-quality legacy deterministic
     # candidates from the old 163-row replay build; after correction-round junk tightening
-    # (ordinary prose no longer skipped) this rebuild yields 80 deterministic rows (161 total).
-    # Classic LLM replay selection is preserved via llm_perturb's legacy sentence selector
-    # (46 LLM rows unchanged).
+    # (ordinary prose no longer skipped) this rebuild yields 70 deterministic perturbed rows
+    # and 161 rows total: perturbed 70, llm_perturbed 46, doc_stress 30, cx_pe 5, cx_mt 5,
+    # agent_improved 5 (restored 3 prose rows versus the prior 158-row state; LLM 46 unchanged).
+    # Classic LLM replay selection is preserved via llm_perturb's legacy sentence selector.
     assert len(docs) == 5 and len(rows) == 161
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["prompt_versions"] == {"improve": IMPROVE_PROMPT_VERSION, "perturb": PERTURB_PROMPT_VERSION}
     kinds: dict[str, int] = {}
     for r in rows:
         kinds[r["candidate_kind"]] = kinds.get(r["candidate_kind"], 0) + 1
-    assert kinds["agent_improved"] == 5 and kinds["llm_perturbed"] == 46
+    assert kinds == {
+        "perturbed": 70, "llm_perturbed": 46, "doc_stress": 30,
+        "cx_pe": 5, "cx_mt": 5, "agent_improved": 5,
+    }
+    assert manifest["counts"]["by_kind"] == kinds
     assert _load_validator().validate(out) == []
 
 

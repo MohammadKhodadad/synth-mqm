@@ -124,7 +124,7 @@ def _feed_quotes(stack: list[str], text: str, start: int = 0, end: int | None = 
             else:
                 stack.append(ch)
         elif ch == "'":
-            # Apostrophe inside a word (don't) or foot mark (5') is not a quote.
+            # Apostrophe inside a word (don't), foot mark (5') or elided decade ('90s) is not a quote.
             if prev.isalnum() and nxt.isalnum():
                 continue
             if (
@@ -132,8 +132,17 @@ def _feed_quotes(stack: list[str], text: str, start: int = 0, end: int | None = 
                 and not (stack and stack[-1] == "'")
             ):
                 continue
+            if (
+                nxt.isdigit()
+                and (not prev or prev.isspace() or prev in "([{\"«“‘„—–-")
+            ):
+                continue
             if stack and stack[-1] == "'":
                 stack.pop()
+                continue
+            # A word-final unmatched apostrophe before punctuation ("... with'.") is unbalanced.
+            if prev.isalnum() and nxt in ".!?;:":
+                ok = False
                 continue
             # Opening single quote before a word at a boundary.
             if nxt.isalnum() and (not prev or prev.isspace() or prev in "([{\"«“‘„—–-"):
@@ -303,19 +312,18 @@ _JUNK_RE = re.compile(
     r"(?i)(?:\bdoi\s*:\s*10\.|\b10\.\d{4,9}/|\bisbn(?:-1[03])?\b|\b97[89][-\d]{10,}\b|"
     r"\b(?:pp?|vol|no|eds?)\.\s*\d+\b|\[\d+\]|https?://|www\.)"
 )
-# Citation-like trailing parenthetical: "(Rowman and Littlefield, 2000)", "(2012)", "(c. 1500)".
-_CITATION_TAIL_RE = re.compile(
-    r"(?i)\(\s*(?:[^()]{0,90}[,;]\s*)?(?:c\.\s*|ca\.\s*)?(?:1[5-9]|20)\d{2}"
-    r"(?:\s*[-–—]\s*(?:1[5-9]|20)?\d{2,4})?\s*\)\s*[.!?]?\s*$"
+_YEAR_TAIL = r"(?:1[5-9]|20)\d{2}"
+_PUBLISHER_CUE_RE = re.compile(
+    r"(?i)\b(?:press|publisher|publishing|books?|verlag|editions?|academic|university\s+press|"
+    r"college\s+press|copyright|published|accessed|retrieved|isbn|doi|pp?\.|vol\.)\b"
 )
 _CITATION_LINE_RE = re.compile(
     r"(?i)(?:\bisbn\b|\bdoi\b|\bpp?\.\s*\d|\bvol\.\s*\d|"
-    r"\(\s*[^()]{0,90}\b(?:1[5-9]|20)\d{2}\b[^()]*\)\s*[.!?]?\s*$|"
-    r"\b(?:university press|academic press|verlag|books|publishing|editions?|press)\s*,\s*"
+    r"\b(?:university press|academic press|verlag|publishing|editions?|press)\s*,\s*"
     r"(?:1[5-9]|20)\d{2}\b|"
     r"^(?:übersetzung aus|translated by|edited by|herausgegeben von)\b|"
-    r"^[A-Z][\w'’-]+,\s*[A-Z][\w'’-]+\.\s+\S.*[.!?]\s*$|"
-    r"^[^.!?\n]{2,80},\s*(?:1[5-9]|20)\d{2}\.?\s*$)"
+    r"^(?!(?:hello|hi|hey|dear|goodbye|bye|thanks|thank\s+you|sorry|please|yes|no|well|oh|ah|welcome)\b)"
+    r"[A-Z][\w'’-]+,\s*[A-Z][\w'’-]+\.\s+\S[^!?]*\.\s*$)"
 )
 _CITATION_ACCESS_RE = re.compile(
     r"(?i)\baccessed\s+(?:on\s+)?(?:\d{1,2}\s+[A-Za-z]+\s+)?(?:1[5-9]|20)\d{2}\b|"
@@ -325,6 +333,46 @@ _ARCHIVE_FOOTER_RE = re.compile(
     r"(?i)(?:原始内容存档|原始內容存檔|存档于|存檔於|archived from|from the original on|"
     r"wayback machine|retrieved from|at the wayback|（中文|\(中文|afrit af|geymt þann|sótt )"
 )
+_TITLE_CONNECTORS = {
+    "and", "of", "the", "de", "la", "del", "van", "von", "for", "und", "der", "die", "das",
+    "y", "e", "&",
+}
+
+
+def _is_citation_tail(text: str) -> bool:
+    """True for citation-like trailing parentheticals: book/publisher/year references.
+
+    Examples: "(Rowman and Littlefield, 2000)", "(Theory and Applications of Microeconomics,
+    2012)", "(published by Oxford University Press, 1998)", "(2012)". Ordinary explanatory tails
+    such as "(organized by local volunteers, 2019)" are not flagged.
+    """
+    m = re.search(r"\(([^()]*)\)\s*[.!?]?\s*$", text or "")
+    if not m:
+        return False
+    inner = m.group(1).strip()
+    if not inner:
+        return False
+    if re.fullmatch(rf"(?:[cC]\.\s*|[cC][aA]\.\s*)?{_YEAR_TAIL}(?:\s*[-–—]\s*{_YEAR_TAIL})?", inner):
+        return True
+    if re.search(rf"\b{_YEAR_TAIL}\b", inner) and _PUBLISHER_CUE_RE.search(inner):
+        return True
+    m2 = re.fullmatch(rf"(.+?)\s*[,;]\s*{_YEAR_TAIL}(?:\s*[-–—]\s*{_YEAR_TAIL})?", inner)
+    if m2:
+        words = m2.group(1).split()
+        if 1 <= len(words) <= 8 and all(w in _TITLE_CONNECTORS or (w[:1].isupper()) for w in words):
+            return True
+    return False
+
+
+def _is_bare_publisher_year_line(line: str) -> bool:
+    """Citation-like bare publisher/author line ("Rowman and Littlefield, 2000."), not prose."""
+    m = re.match(r"^(.{2,80}),\s*(?:1[5-9]|20)\d{2}\.?\s*$", line or "")
+    if not m:
+        return False
+    words = m.group(1).split()
+    if not (1 <= len(words) <= 8):
+        return False
+    return all(w in _TITLE_CONNECTORS or (w[:1].isupper()) for w in words)
 
 
 def _looks_like_citation_or_title_line(line: str) -> bool:
@@ -332,6 +380,8 @@ def _looks_like_citation_or_title_line(line: str) -> bool:
     if not t:
         return True
     if _CITATION_LINE_RE.search(t) or _ARCHIVE_FOOTER_RE.search(t):
+        return True
+    if _is_bare_publisher_year_line(t):
         return True
     return False
 
@@ -345,7 +395,7 @@ def _sentence_context_is_junk(text: str, sent: Sent) -> bool:
     line = text[line_start:line_end].strip()
     # A line that itself is citation/title-like (e.g. "Wall Around the West ... (Rowman and
     # Littlefield, 2000)." or "Black Earth. Der Holocaust ... ISBN ...") is not prose.
-    if _looks_like_citation_or_title_line(line) or _CITATION_TAIL_RE.search(line):
+    if _looks_like_citation_or_title_line(line) or _is_citation_tail(line):
         return True
     if any(m in line.lower() for m in _JUNK_MARKERS) and len(line) <= 500:
         return True
@@ -374,7 +424,12 @@ def is_junk_sentence(text: str) -> bool:
         return True
     if _JUNK_RE.search(t) or _ARCHIVE_FOOTER_RE.search(t):
         return True
-    if _CITATION_LINE_RE.search(t) or _CITATION_TAIL_RE.search(t) or _CITATION_ACCESS_RE.search(t):
+    if (
+        _CITATION_LINE_RE.search(t)
+        or _is_citation_tail(t)
+        or _CITATION_ACCESS_RE.search(t)
+        or _is_bare_publisher_year_line(t)
+    ):
         return True
     if _SUBTITLE_LIKE_RE.match(t):
         return True
@@ -1515,6 +1570,14 @@ def is_strict_parenthetical(inner: str, *, doc_has_cjk: bool = False) -> bool:
     if not has_balanced_quotes(t) or "[" in t or "]" in t:
         return False
     if _quote_fragment(t):
+        return False
+    # Cross-reference/see-also parentheticals are low-substance deletions even when they contain
+    # enough stopword-filtered words (e.g. "(see above for details)", "(see also the table below)").
+    if re.search(
+        r"(?i)^(?:see(?:\s+also)?|cf\.?|refer\s+to|compare(?:\s+with)?|"
+        r"as\s+(?:above|below|noted|discussed|mentioned|described))\b",
+        t,
+    ):
         return False
     toks = t.split()
     if not (3 <= len(toks) <= 18):

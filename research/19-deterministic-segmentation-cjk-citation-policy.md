@@ -13,12 +13,13 @@ datasets, exports, staging, evaluations and configs are untouched and still vali
   `im 18. Jahrh.`) while still splitting real sentence-end years/dates (`1998. The next...`),
   personal initials and abbreviations (`Thomas W. Simons`, `D.Phil.`, `s.s.`).
 - `split_sentences` tracks quote balance for ASCII/fullwidth double quotes, single quotes
-  (`'…'`, with apostrophes/possessives like `don't`/`students'` ignored), German quotes
-  (`„…“`, `‚…‘`), French `«…»`, CJK `「…」『…』【…】`: punctuation inside an open quote does not
-  split until the quote closes; inch/foot marks (`15"`, `5'`) are not treated as quotes;
+  (`'…'`, with apostrophes/possessives like `don't`/`students'`, decade elisions like `'90s`
+  and inch/foot marks (`15"`, `5'`) ignored), German quotes (`„…“`, `‚…‘`), French `«…»`, CJK
+  `「…」『…』【…】`: punctuation inside an open quote does not split until the quote closes;
   embedded CJK quotes before reporting particles (`「…。」と言った。`) stay in one sentence while
   `「これはよい。」次へ進む。` splits before the next sentence. Orphan closing/opening quote
-  fragments (including trailing unmatched single quote) are rejected by strict prose eligibility.
+  fragments (including trailing unmatched `'` and word-final `'` before punctuation such as
+  `"... with'."`) are rejected by strict prose eligibility.
   `sentence_delete`/`sentence_duplicate`/`sentence_truncate` operate on whole strict prose sentence
   units and never duplicate/delete a fragment that leaves unbalanced quotes.
 - `is_strict_prose_sentence` is the shared validator/generator strict unit check: capitalised or
@@ -28,16 +29,19 @@ datasets, exports, staging, evaluations and configs are untouched and still vali
 
 ### 1.2 Citation/reference/URL/DOI/ISBN/archive-footer/book-title/subtitle skips
 - Expanded `is_junk_sentence` markers/regexes (tightened to avoid ordinary prose): URLs
-  (`http://`, `https://`, `www.`), DOI patterns (`doi:10.…`, `10.\d{4,9}/`), ISBN/ISSN-like
-  numbers, `pp.`/`vol.`/`no.` citation fields, retrieval/archive footers (English + CJK
+  (`http://`, `https://`, `www.`), DOI patterns (`doi:10.…`, `10.\d{4,9}/`), ISBN-like numbers,
+  `pp.`/`vol.` citation fields, retrieval/archive footers (English + CJK
   `原始内容存档于`/`原始內容存檔`/`存檔於` and other project languages), date-bearing
   accessed/retrieved citation patterns, reference/bibliography headings, author/title lines
-  (`Smith, John. A Book Title.`), bare publisher/year lines (`Rowman and Littlefield, 2000.`,
-  `Cambridge University Press, 1998.`), citation tails such as
-  `(Rowman and Littlefield, 2000)`, and line-leading `translated by`/`edited by`/`übersetzung
-  aus`/`herausgegeben von`. Ordinary prose using `accessed`, `edited by`, `book`, `press` or a
-  university/year in a normal sentence is not rejected; only explicitly citation/gloss-shaped
-  lines are skipped.
+  strictly shaped like `Smith, John. A Book Title.` (not greetings such as
+  `Hello, Mary. How are you today?`), bare publisher/year lines (`Rowman and Littlefield, 2000.`,
+  `Cambridge University Press, 1998.` — requiring title/pub connectors, not ordinary prose such
+  as `The event happened in Paris, 1998.`), citation-shaped parenthetical tails such as
+  `(Rowman and Littlefield, 2000)`, `(published by Oxford University Press, 1998)` or `(2012)`
+  (not explanatory `(organized by local volunteers, 2019)`), and line-leading `translated by`/
+  `edited by`/`übersetzung aus`/`herausgegeben von`. Ordinary prose using `accessed`, `edited by`,
+  `book`, `press` or a university/year in a normal sentence is not rejected; only explicitly
+  citation/gloss-shaped lines are skipped.
 - Context-aware eligibility (`_sentence_context_is_junk`): a sentence on a citation/bibliography
   line (`_CITATION_*` / archive / junk markers) is not eligible. Neighbor-line dropping was
   removed, so short ordinary prose adjacent to a citation line remains eligible. Audit examples
@@ -65,10 +69,12 @@ datasets, exports, staging, evaluations and configs are untouched and still vali
   number-like content (`(1563-1620)`, `(c. 1500)`, `(1998)`, `(18 August 1969)`,
   `(Ohio, 18 de agosto de 1969)`), dynasty/ISBN/DOI/citation/translation/citation-marker
   parentheticals, gloss-position language markers (`(englisch marginal cost)`, `(English: ...)`,
-  `(auch Marginalkosten; englisch marginal cost)`), non-substantive fragments
-  (`(or even the electoral)`), and Latin-only glosses/names in CJK sentences
-  (`(D… marginal cost)`, `(Edward Lisle Strutt)`, `(La Divina Commedia)`). Ordinary keyword use
-  (`press`, `book`) inside substantive explanatory parentheticals is allowed (not a blocklist).
+  `(auch Marginalkosten; englisch marginal cost)`), low-substance cross-reference/see-also
+  parentheticals (`(see above)`, `(see above for details)`, `(see also the table below)`),
+  non-substantive fragments (`(or even the electoral)`), and Latin-only glosses/names in CJK
+  sentences (`(D… marginal cost)`, `(Edward Lisle Strutt)`, `(La Divina Commedia)`). Ordinary
+  keyword use (`press`, `book`) inside substantive explanatory parentheticals is allowed (not a
+  blocklist).
 - Deletion computes a clean join: removes adjacent whitespace when safe, rejects candidates
   leaving a stray unmatched comma/semicolon/colon after the deleted parenthetical
   (`The process (…) , changed`), scans punctuation/spacing residue only in a local ±3-character
@@ -117,12 +123,22 @@ datasets, exports, staging, evaluations and configs are untouched and still vali
   - `parenthetical_delete`: removed span is a strict parenthetical with matching note, clean
     local candidate punctuation/spacing around the deletion point, and grounded in base/candidate
     change;
-  - `unrelated_insert`: inserted span must be a strict complete prose sentence and exact note,
-    grounded as an actual insertion;
+  - `unrelated_insert`: inserted span must be a strict complete prose sentence with exact note and
+    must not already occur in `base_text` (a genuinely new insertion, not existing base prose);
   - `sentence_delete`/`sentence_duplicate`: removed/inserted unit strict complete prose sentence,
-    exact note, candidate quote balance, grounded in base/candidate change;
-  - `sentence_truncate`: original sentence strict (>=14 words), removed text note/grounding,
-    candidate sentence after truncation strict (no fragment/junk/unbalanced quote).
+    exact note, candidate quote balance; `sentence_delete` is grounded as a base→candidate change;
+    `sentence_duplicate` span is verified as a real insertion/duplication (removing the declared
+    span must measurably restore similarity to `base_text`, and repointing to the original copy of
+    an exact duplicate is rejected);
+  - `sentence_truncate`: original sentence strict (>=14 words), removed text grounded in
+    base/candidate change, candidate sentence after truncation strict (no fragment/junk/unbalanced
+    quote). The validator extracts the candidate sentence unit ending at the truncation point,
+    undoes later same-row strict edits inside that unit (e.g. `num_swap`, `span_repeat`,
+    `case_error`, `parenthetical_delete`) and requires the reconstructed pre-truncation sentence to match
+    `original_span_text`'s kept prefix + terminal period (so fabricated clean sentences containing
+    `removed_text` fail grounding). A lowercased sentence-initial letter is accepted only when a
+    same-row `case_error` error covers exactly that initial character (canonical ops order:
+    `sentence_truncate` then `case_error`); otherwise the candidate sentence must start normally.
   Existing type/severity/weight/span/replay/score checks remain active; tests cover single and
   hash-resynced **multi-row** metadata-only tampering for `word_drop`, `parenthetical_delete`,
   `sentence_delete`, `sentence_truncate`, `unrelated_insert`, `sentence_duplicate`, plus
@@ -144,29 +160,30 @@ artifact was written.
 Existing v2 has **3197 rows** (2692 deterministic `perturbed` rows, 5442 deterministic errors).
 **No legacy row has `provenance.text_policy`** and config has no text policy, so under full
 `strict_v1` all 2692/2692 deterministic rows fail the marker requirement (legacy/unrepaired).
-Content strict checks (new helpers, excluding missing markers) flag **302 errors on 292 rows**
-(after correction-round tightening/keyword/parenthetical/residue changes):
+Content strict checks (new helpers, excluding missing markers) flag **297 errors on 288 rows**
+(after second correction round: duplicate/insertion grounding, quote decade/apostrophe cleanup,
+junk/parenthetical filter narrowing; previous count was 302 errors on 292 rows):
 
 | op | errors total | strict-content fail | failure classes (multi-label where noted) |
 |----|--------------|---------------------|-------------------------------------------|
 | word_drop | 382 | 42 | 42 CJK phrase removed (`ヒトラーとスターリン`, `第一次世界大戦とマロリーのエヴェレスト`, `公共衛生組織視`, …) |
 | char_typo | 416 | 48 | 48 CJK text target (`ヒトラーとスターリン`→`ヒトラーとスータリン`, `珠穆朗玛峰高度之谜`, `DNAワクチン`, …) |
 | parenthetical_delete | 312 | 130 | 55 year/date/range/number (`(Theory and Applications of Microeconomics, 2012)`, `(Ohio, 18 de agosto de 1969)`), 50 non-substantive/citation/gloss (`(auch Marginalkosten; englisch marginal cost)` etc.), 23 Latin gloss/name in CJK sentence (`(La Divina Commedia)`, `(Edward Lisle Strutt)`), 2 residue (preceding comma before terminal, e.g. `en:poetry:fr:human:neg_parenthetical_delete`) |
-| sentence_delete | 470 | 28 | 16 citation/reference/book-title (`Der Holocaust und warum er sich wiederholen kann.`), 7 other non-strict fragments/unbalanced brackets, 5 candidate unbalanced quotes, 4 unbalanced quote fragments (multi-label) |
-| sentence_duplicate | 450 | 19 | 7 citation/reference/book-title, 5 unbalanced quote fragment (`Black Earth: … Warning».`), 4 other non-strict, 7 candidate unbalanced quotes (multi-label) |
+| sentence_delete | 470 | 24 | 12 citation/reference/book-title (`Der Holocaust und warum er sich wiederholen kann.`), 7 other non-strict fragments/unbalanced brackets, 5 candidate unbalanced quotes, 4 unbalanced quote fragments (multi-label) |
+| sentence_duplicate | 450 | 18 | 6 citation/reference/book-title, 5 unbalanced quote fragment (`Black Earth: … Warning».`), 4 other non-strict, 7 candidate unbalanced quotes (multi-label) |
 | sentence_truncate | 272 | 24 | 24 candidate sentence fragment/quote residue, 2 unbalanced quote fragment (multi-label) |
 | unrelated_insert | 474 | 11 | 3 archive footer/retrieval (`（原始内容存档于2020-02-19） （中文（简体））.`), 3 citation/book title (`Wall Around the West… (Rowman and Littlefield, 2000).`, `New York: Columbia University Press (1961).`), 3 other non-strict (mis-split brackets), 2 unbalanced quote fragment (multi-label) |
 | other ops | 3378 | 0 | no strict content failures under the new affected-op checks |
 
 Refined target-sentence junk hits per op (base sentence at error position, `is_junk_sentence`):
-case_error 34, char_typo 27, ne_swap 27, num_swap 31, parenthetical_delete 26, punct_add 16,
-punct_delete 13, sentence_delete 30, sentence_duplicate 20, sentence_truncate 14, span_repeat 19,
-unrelated_insert 36, word_drop 25, word_swap 22 (heuristic upper-bound flags, not the strict
+case_error 29, char_typo 26, ne_swap 27, num_swap 27, parenthetical_delete 14, punct_add 16,
+punct_delete 12, sentence_delete 29, sentence_duplicate 20, sentence_truncate 14, span_repeat 18,
+unrelated_insert 34, word_drop 22, word_swap 22 (heuristic upper-bound flags, not the strict
 failure counts above).
-Parenthetical deletion dry-run on the 40 documents after the local-window fix: **266** strict
-candidates, **204 accepted clean**, **62 rejected locally** (61 stray unmatched comma after the
-deleted parenthetical, 1 genuine local `,.` residue) versus the pre-fix 241 candidates / 47
-accepted / 189 rejected by far-later document punctuation.
+Parenthetical deletion dry-run on the 40 documents after the local-window and cross-reference
+filter fixes: **267** strict candidates, **204 accepted clean**, **63 rejected locally** (62 stray
+unmatched comma after the deleted parenthetical, 1 genuine local `,.` residue) versus the pre-fix
+241 candidates / 47 accepted / 189 rejected by far-later document punctuation.
 The two exact audit ordinal examples (`Mitte des 18. Jahrhunderts`, `im 17. Jahrhundert`) are now
 kept intact by `split_sentences`; old v2 rows produced by the legacy splitter remain legacy and
 are not repaired here.
@@ -177,14 +194,14 @@ sentences with 8-30 word units and terminal punctuation; `min/median/max` per do
 
 | lang | docs with eligible | eligible total | eligible min/median/max | strict pool total | pool min/median/max | skipped (top reasons) |
 |------|--------------------|----------------|--------------------------|-------------------|---------------------|-----------------------|
-| en | 5/5 | 1,363 | 95/265/553 | 1,066 | 77/210/447 | newline 203, too_short 184, other_non_strict 13, citation/junk/fragment 7 |
-| fr | 5/5 | 697 | 18/110/378 | 498 | 10/49/288 | newline 129, too_short 26, other 9, citation/junk/fragment 6, no_terminal 1 |
-| de | 5/5 | 914 | 67/121/475 | 775 | 48/88/422 | too_short 173, newline 134, citation/junk/fragment 21, other 19, no_terminal 3 |
-| pt | 5/5 | 724 | 2/40/562 | 533 | 2/30/413 | newline 96, too_short 62, other 4, citation/junk/fragment 2 |
-| es | 5/5 | 423 | 8/72/199 | 285 | 8/51/124 | newline 150, too_short 86, citation/junk/fragment 6, other 5 |
-| zh | 5/5 | 570 | 19/115/222 | 175 | 10/32/63 | newline 106, too_short 91, citation/junk/fragment 9, other 3 |
+| en | 5/5 | 1,367 | 95/265/554 | 1,066 | 77/210/447 | newline 203, too_short 184, other_non_strict 13, citation/junk/fragment 5 |
+| fr | 5/5 | 702 | 18/114/379 | 501 | 10/51/289 | newline 129, too_short 26, other 9, citation/junk/fragment 4, no_terminal 1 |
+| de | 5/5 | 915 | 67/121/476 | 776 | 48/88/423 | too_short 173, newline 134, citation/junk/fragment 19, other 19, no_terminal 3 |
+| pt | 5/5 | 725 | 2/40/563 | 533 | 2/30/413 | newline 96, too_short 62, other 4, citation/junk/fragment 1 |
+| es | 5/5 | 424 | 9/72/199 | 286 | 9/51/124 | newline 150, too_short 86, citation/junk/fragment 5, other 5 |
+| zh | 5/5 | 570 | 19/115/222 | 175 | 10/32/63 | newline 106, too_short 92, citation/junk/fragment 9, other 3 |
 | ja | 5/5 | 803 | 14/137/379 | 167 | 3/23/71 | newline 149, too_short 62, citation/junk/fragment 8, other 4 |
-| ru | 5/5 | 455 | 3/61/231 | 392 | 2/51/197 | too_short 192, newline 91, other 26, citation/junk/fragment 22 |
+| ru | 5/5 | 466 | 3/65/233 | 401 | 2/55/199 | too_short 192, newline 91, other 26, citation/junk/fragment 14 |
 
 This is a dry-run only; v2 remains legacy with its 2692 deterministic rows. Examples of retained
 strict pool sentences: en `A particular instance of poetry is a poem and is written by a poet.`;
@@ -197,38 +214,50 @@ script can be rerun with `uv run python scripts/audit_text_policy.py`.
 
 - New `tests/test_deterministic_text_policy.py` (7 tests): ordinal/date/abbrev split guards
   (including `Jänner`, `Okt.`, `Jahrh.`) and audit examples; quote-aware splitting
-  (ASCII/German `„…“`/`‚…‘`, French `«…»`, CJK `「…」`, single quotes, inch/foot marks, embedded
-  vs separate CJK quote sentences) and orphan fragment rejection; citation/archive/URL/DOI/ISBN/
-  book-title/subtitle eligibility + ordinary-prose non-junk tests and adjacent-prose retention;
-  strict `unrelated_insert` pool filtering (bad-only returns None; good selected only) and strict
-  `_triplet_pools`; CJK `word_drop`/`char_typo` skip pure zh/ja phrases with other CJK ops
-  preserved; parenthetical year/date/citation/non-substantive/CJK Latin gloss/local-residue/clean-
-  spacing tests including early-valid + later-double-space/punctuation, stray-comma rejection and
-  ordinary `press`/`book` substantive parentheticals; v3/v1/v2 config snapshot + `text_policy`
-  validation; offline single-op toy build with `text_policy="strict_v1"` and all default
-  deterministic ops (3 anchors, `--no-llm`), manifest config/negatives/report/reader policy
-  checks, strict marker on all deterministic rows only, hash-resynced tamper rejections for CJK
-  word_drop/char_typo, parenthetical, unrelated insert, sentence delete/duplicate/truncate
-  citation/quote fragments, wrong notes, marker missing/wrong/non-deterministic, bad config and
-  manifest policy mismatch/missing/extra, and legacy config/marker compatibility; offline
-  **multi-op toy build** (120 multi rows, all 7 affected ops) validating with 0 errors plus
-  hash-resynced **metadata-only multi-row tamper** rejections (word_drop, parenthetical_delete,
-  sentence_delete with another real base sentence, sentence_truncate with kept-prefix fragment,
-  unrelated_insert, sentence_duplicate) and interior/boundary char_typo tamper (deletion first/
-  last char and first-pair transposition rejected).
+  (ASCII/German `„…“`/`‚…‘`, French `«…»`, CJK `「…」`, single quotes, inch/foot marks, `'90s`
+  decade elision, trailing unmatched apostrophe before punctuation, embedded vs separate CJK
+  quote sentences) and orphan fragment rejection; citation/archive/URL/DOI/ISBN/book-title/
+  subtitle eligibility + ordinary-prose non-junk tests including `Hello, Mary. How are you
+  today?`, `The event happened in Paris, 1998.`, year-bearing explanatory `(organized by local
+  volunteers, 2019)` and adjacent-prose retention; strict `unrelated_insert` pool filtering
+  (bad-only returns None; good selected only) and strict `_triplet_pools`; CJK `word_drop`/
+  `char_typo` skip pure zh/ja phrases with other CJK ops preserved; parenthetical year/date/
+  citation/non-substantive/cross-reference (`(see above for details)`, `(see also the table
+  below)`)/CJK Latin gloss/local-residue/clean-spacing tests including early-valid +
+  later-double-space/punctuation, stray-comma rejection and ordinary `press`/`book` substantive
+  parentheticals; v3/v1/v2 config snapshot + `text_policy` validation; offline single-op toy
+  build with `text_policy="strict_v1"` and all default deterministic ops (3 anchors, `--no-llm`),
+  manifest config/negatives/report/reader policy checks, strict marker on all deterministic rows
+  only, hash-resynced tamper rejections for CJK word_drop/char_typo, parenthetical, unrelated
+  insert, sentence delete/duplicate/truncate citation/quote fragments, wrong notes, marker
+  missing/wrong/non-deterministic, bad config and manifest policy mismatch/missing/extra, and
+  legacy config/marker compatibility; offline **multi-op toy build with all 13 default ops**
+  (`counts={"1":"all","2":180}`, seed 13, including `sentence_truncate+case_error`) validating
+  with 0 errors plus hash-resynced **metadata-only multi-row tamper** rejections (word_drop,
+  parenthetical_delete, sentence_delete with another unaffected real base sentence,
+  sentence_truncate removed prefix / fabricated strict `original_span_text` containing
+  `removed_text`, unrelated_insert and sentence_duplicate repointed to an existing base sentence
+  at its base offsets, sentence_duplicate repointed to the original copy, other span-text
+  mismatch) and interior/boundary char_typo tamper (deletion first/last char and first-pair
+  transposition rejected).
 - **Classic LLM replay + legacy RTT/anchored compatibility:** `llm_perturb.py` sentence
   selection/context uses `legacy_prose_sentences` (pre-P1-4 sentence-pool rules) so archived
   classic replay fixtures keep matching their recorded target sentences (46 LLM perturbed rows
   unchanged); `anchored._is_prose_like` uses `legacy_is_junk_sentence` and `rtt_perturb.py` uses
   `legacy_prose_sentences`, keeping existing v1/v2 RTT rows validators passing and RTT source
   selection unchanged. Strict deterministic ops/pools use the new strict helpers. The real-replay
-  regression is **161 rows** (80 deterministic rows; 46 LLM rows unchanged; junk tightening after
-  correction round restored 3 deterministic prose rows from the earlier 158-row state; no
-  LLM/triplet v2/v3 artifact changed).
-- `uv run pytest -q` -> **172 passed** (171 previous + 1 new multi-row correction test).
-- Scoped ruff on touched Python/tests/script
+  regression is **161 rows** (`manifest.counts.by_kind`: `perturbed=70`, `llm_perturbed=46`,
+  `doc_stress=30`, `cx_pe=5`, `cx_mt=5`, `agent_improved=5`; junk tightening after the
+  correction round restored 3 deterministic perturbed prose rows versus the earlier 158-row
+  state; 46 LLM rows unchanged; no LLM/triplet v2/v3 artifact changed).
+- `uv run pytest -q` -> **172 passed** (same test count; existing multi-row/toy/P2 assertions were
+  extended for truncate+case_error, insertion/truncate grounding tamper, and prose filter fixes).
+- Scoped ruff on touched Python/tests/scripts
   (`synth_mqm/perturb.py synth_mqm/triplets.py scripts/validate_triplets.py
-  scripts/audit_text_policy.py tests/test_deterministic_text_policy.py`) -> All checks passed.
+  scripts/audit_text_policy.py tests/test_deterministic_text_policy.py
+  tests/test_pipeline_e2e.py`) -> All checks passed.
+- Additional offline all-default-ops toy builds (`counts={"1":"all","2":180}`, seeds 7 and 42)
+  also validate with 0 errors (24 docs / 451 rows each).
 - `validate_triplets.py` plain and `--env-file .env` (secret scan) on v2 dataset, v2 staging and
   v1 dataset -> OK (40 documents; 3197/3197/3050 candidates; 210 triplets; all checks passed).
 - `validate_dataset.py` plain and `--env-file .env` on v1/v2 datasets -> OK.
@@ -241,22 +270,28 @@ script can be rerun with `uv run python scripts/audit_text_policy.py`.
   uses tightened line-local marker/citation-tail regexes and no longer drops neighbor-line prose;
   it cannot recognize every bibliography entry, prose-like citation fragment, or bare
   author/title line without a pattern match (possible over/under-skip). Quote tracking handles
-  ASCII single/double, `‚…‘`/`„…“`, French `«…»`, CJK brackets and inch/foot marks, but nested
-  quotes and unusual punctuation remain heuristic. Multi-row strict grounding uses character+token
-  diff segments (not a full per-op replay); metadata-only tampering with unrelated/absent text is
-  rejected, while a declaration changed to text coincidentally present in another changed segment
-  is a theoretical residual heuristic boundary.
+  ASCII single/double, `‚…‘`/`„…“`, French `«…»`, CJK brackets, `'90s` elisions, apostrophes/
+  possessives and inch/foot marks; nested quotes and unusual punctuation remain heuristic.
+  Multi-row strict grounding uses character+token diff segments plus duplicate-removal similarity
+  and truncated-unit reconstruction (not a full per-op replay); metadata-only repointing of
+  insertion/duplicate spans to existing base prose, original duplicate copies, fabricated truncate
+  originals and absent/removed text is rejected. Known documented heuristic boundary: a
+  `sentence_delete` removed_text changed to a different real base sentence that was itself
+  modified by another op (e.g. `char_typo`) can still pass via base/candidate count decrease; the
+  tamper test therefore selects an unaffected real base sentence, and the same residual applies
+  to rare coincidental changed-segment/count evidence.
 - **No CJK tokenizer/NER:** CJK `word_drop`/`char_typo` skip CJK tokens rather than using a
   morphological tokenizer/unit model; this is honest but leaves mixed-script documents only
   editable on non-CJK alphabetic tokens and can skip otherwise valid CJK edits.
 - **Parentheticals are conservative:** any digit/year/date/range/citation/gloss or Latin-only
   parenthetical in a CJK sentence is rejected; a substantive explanatory parenthetical containing
   a number is also skipped (lower coverage, higher precision). Content-unit filtering is lexical
-  (stopword list), not syntactic parsing; ordinary `press`/`book` words are allowed, and residue
-  scanning is local (±3 chars) with stray unmatched comma/semicolon/colon candidates rejected
-  (61 of 266 v2 doc candidates rejected this way, plus 1 local `,.` residue).
-- **v2 legacy rows unrepaired:** 2692 deterministic v2 rows lack `text_policy` markers; 292 rows
-  (302 errors) additionally fail new content strict checks. v1/v2 artifacts were not modified;
+  (stopword list), not syntactic parsing; cross-reference/see-also phrases are rejected
+  conservatively, ordinary `press`/`book` words are allowed, and residue scanning is local
+  (±3 chars) with stray unmatched comma/semicolon/colon candidates rejected (62 of 267 v2 doc
+  candidates rejected this way, plus 1 local `,.` residue).
+- **v2 legacy rows unrepaired:** 2692 deterministic v2 rows lack `text_policy` markers; 288 rows
+  (297 errors) additionally fail new content strict checks. v1/v2 artifacts were not modified;
   regeneration/export/staging/eval is deferred to the combined v3 rebuild.
 - **No full v3 build/eval:** v3 config with `text_policy="strict_v1"` was load/validated and
   exercised in offline toy builds only; no live calls, dataset export, staging, evaluation or HF
