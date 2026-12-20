@@ -120,6 +120,15 @@ datasets, exports, staging, evaluations and configs are untouched and still vali
     the raw or normalized base→candidate diff/count decrease, so deletions or edits applied to the
     original copy are still grounded when the duplicated copy preserves the removed/changed text
     (e.g. `sentence_duplicate+parenthetical_delete`, `+word_drop`, `+sentence_delete`, `char_typo`).
+    The duplicate span itself is grounded by requiring removal of the declared copy to improve
+    similarity to `base_text` (and reject repointing to the original copy). For custom op orders
+    where a later `sentence_delete` removes the *original* copy and the surviving copy is the
+    inserted duplicate (e.g. `sentence_duplicate` before `sentence_delete`), the validator accepts
+    the duplicate only when a same-row `sentence_delete.removed_text` equals the duplicate span
+    text and candidate-minus-declared-copy matches `base_text` with that sentence removed using the
+    generator whitespace rule (exact equality when the row has only duplicate+delete; high
+    similarity >= 0.85 when other errors also edited the text). Duplicate `span_text` must be a
+    trimmed sentence unit (leading/trailing whitespace boundary shifts are rejected).
   - `word_drop`: removed span must be a single non-CJK alphabetic content word with note
     `single content word deleted`, grounded in base/candidate change;
   - `char_typo`: non-CJK alphabetic original/span, exactly one-character **interior** deletion or
@@ -264,7 +273,12 @@ script can be rerun with `uv run python scripts/audit_text_policy.py`.
   seed 0 pins the non-first `sentence_truncate+case_error` lowercase-continuation row, seed 1 pins
   `sentence_duplicate+sentence_truncate` where the removed clause survives in the duplicate copy,
   seed 6 pins `sentence_duplicate+parenthetical_delete` where the parenthetical survives in the
-  duplicate copy plus a hash-resynced unrelated-parenthetical tamper on that row), the 5-op toy
+  duplicate copy plus a hash-resynced unrelated-parenthetical tamper on that row), custom op-order
+  regression (given order with `sentence_duplicate` before `sentence_delete`, pinning the surviving
+  duplicate row where the original copy is deleted, plus seven more permutations covering
+  duplicate before/after delete, parenthetical_delete, word_drop, truncate and case_error; hash-
+  resynced duplicate-repoint tamper on the custom-order row and duplicate span leading/trailing
+  whitespace-boundary tampers rejected), the 5-op toy
   (`sentence_truncate,parenthetical_delete,word_drop,char_typo,case_error`; 119 multi rows incl.
   truncate+word_drop where the dropped word is in the kept prefix) and a custom `Test Article` toy
   with a parenthetical inside the truncated kept prefix exercising
@@ -288,7 +302,11 @@ script can be rerun with `uv run python scripts/audit_text_policy.py`.
 - Additional offline all-default-ops toy validation (`counts={"1":0,"2":120}`, seeds 0..10, 13 and
   42), the 5-op toy (119 multi rows) and the custom parenthetical-infix toy all validate with
   **0 errors**; earlier all-default-ops 180-row toys (seeds 7, 13, 42) also re-validate with 0
-  errors.
+  errors. Custom order exploration: all 120 permutations of each of 3 five-op sets
+  (`{sentence_duplicate,word_drop,sentence_delete,parenthetical_delete,char_typo}`;
+  `{sentence_duplicate,sentence_delete,sentence_truncate,case_error,parenthetical_delete}`;
+  `{sentence_duplicate,word_drop,sentence_truncate,case_error,unrelated_insert}`), each
+  `counts={"1":0,"2":120}` seed 0, validated with **0 errors** (360/360 toys).
 - `validate_triplets.py` plain and `--env-file .env` (secret scan) on v2 dataset, v2 staging and
   v1 dataset -> OK (40 documents; 3197/3197/3050 candidates; 210 triplets; all checks passed).
 - `validate_dataset.py` plain and `--env-file .env` on v1/v2 datasets -> OK.
@@ -309,15 +327,19 @@ script can be rerun with `uv run python scripts/audit_text_policy.py`.
   replay); metadata-only repointing of insertion/duplicate spans to existing base prose, original
   duplicate copies, fabricated truncate originals (including appended benign strict suffixes),
   unrelated parenthetical deletions on duplicate rows and absent/removed text is rejected.
-  Whitespace restoration tries a small set of leading/trailing space/tab forms for composed
-  deletion ops and accepts only exact reconstructed expected-sentence equality; earlier-composed
-  base grounding still uses full-normalized-original containment or related base-sentence suffix
-  similarity, so a whitespace-only or closely related suffix fabrication at the boundary remains
-  heuristic. Known documented heuristic boundary: a `sentence_delete` removed_text changed to a
-  different real base sentence that was itself modified by another op (e.g. `char_typo`) can still
-  pass via base/candidate count decrease (or duplicate-normalized count decrease); the tamper
-  test therefore selects an unaffected real base sentence, and the same residual applies to rare
-  coincidental changed-segment/count evidence.
+  Duplicate grounding for custom `sentence_duplicate`-before-`sentence_delete` orders requires a
+  matching same-row deleted sentence and exact normalized equality when only those two errors
+  exist (high similarity >= 0.85 when other errors edited the text), so coordinated retargeting
+  with additional edits/whitespace-only differences remains a heuristic boundary; declared
+  duplicate spans must be trimmed sentence units. Whitespace restoration tries a small set of
+  leading/trailing space/tab forms for composed deletion ops and accepts only exact reconstructed
+  expected-sentence equality; earlier-composed base grounding still uses full-normalized-original
+  containment or related base-sentence suffix similarity, so a whitespace-only or closely related
+  suffix fabrication at the boundary remains heuristic. Known documented heuristic boundary: a
+  `sentence_delete` removed_text changed to a different real base sentence that was itself
+  modified by another op (e.g. `char_typo`) can still pass via base/candidate count decrease (or
+  duplicate-normalized count decrease); the tamper test therefore selects an unaffected real base
+  sentence, and the same residual applies to rare coincidental changed-segment/count evidence.
 - **No CJK tokenizer/NER:** CJK `word_drop`/`char_typo` skip CJK tokens rather than using a
   morphological tokenizer/unit model; this is honest but leaves mixed-script documents only
   editable on non-CJK alphabetic tokens and can skip otherwise valid CJK edits.

@@ -628,6 +628,64 @@ def test_text_policy_truncate_composition_multiseed_and_whitespace_regressions(
     assert any("strict parenthetical_delete removed_text" in e for e in tamper_errs), tamper_errs[:10]
     assert not any("sha256" in e.lower() or "hash mismatch" in e.lower() for e in tamper_errs)
 
+    # Custom op orders: duplicates can precede deletion/truncate/case ops in any configured order.
+    # The given order pins sentence_duplicate before sentence_delete where the original copy is
+    # deleted and the surviving duplicate remains (seed 0).
+    custom_orders = [
+        ["sentence_duplicate", "word_drop", "sentence_delete", "parenthetical_delete", "char_typo"],
+        ["char_typo", "parenthetical_delete", "sentence_delete", "word_drop", "sentence_duplicate"],
+        ["sentence_duplicate", "sentence_delete", "word_drop", "parenthetical_delete", "char_typo"],
+        ["sentence_duplicate", "parenthetical_delete", "sentence_delete", "word_drop", "char_typo"],
+        ["sentence_duplicate", "sentence_truncate", "sentence_delete", "case_error", "parenthetical_delete"],
+        ["sentence_delete", "sentence_duplicate", "word_drop", "char_typo", "parenthetical_delete"],
+        ["sentence_truncate", "case_error", "sentence_duplicate", "sentence_delete", "word_drop"],
+        ["word_drop", "sentence_truncate", "sentence_duplicate", "sentence_delete", "parenthetical_delete"],
+    ]
+    out_custom0 = None
+    for order_i, order in enumerate(custom_orders):
+        out_o = _build_toy(
+            tmp_path, monkeypatch, anchors_n=3, no_llm=True,
+            build_dir=f"out_custom_order_{order_i}", patch=_multi_patch(order, 0, 120),
+        )
+        assert validator.validate(out_o) == [], order
+        if order_i == 0:
+            out_custom0 = out_o
+            rows_o = _jsonl(out_o / "candidates.jsonl")
+            row = next(
+                r for r in rows_o
+                if r.get("record_id")
+                == "en:third-article:es:human:multi_6_sentence_duplicate+sentence_delete"
+            )
+            dup = next(e for e in row["annotations"]["errors"] if e["perturbation"] == "sentence_duplicate")
+            dele = next(e for e in row["annotations"]["errors"] if e["perturbation"] == "sentence_delete")
+            assert dup["span_text"] == dele["removed_text"]
+            assert row["candidate_text"] == " " + row["base_text"]
+            assert row["candidate_text"][dup["span_start"]:dup["span_end"]] == dup["span_text"]
+    assert out_custom0 is not None
+
+    # Hash-resynced tamper on the duplicate-before-delete row: repointing the duplicate error to a
+    # different existing base sentence must still reject.
+    d_dup_del_tamper = _copy(out_custom0, tmp_path / "tamper_duplicate_before_delete")
+    rs_d = _jsonl(d_dup_del_tamper / "candidates.jsonl")
+    for r in rs_d:
+        if r["record_id"] == "en:third-article:es:human:multi_6_sentence_duplicate+sentence_delete":
+            dup = next(
+                e for e in r["annotations"]["errors"] if e["perturbation"] == "sentence_duplicate"
+            )
+            cand = r["candidate_text"]
+            alt = next(
+                s.text for s in prose_sentences(str(r["base_text"]), min_words=4)
+                if s.text != dup["span_text"] and s.text in cand
+            )
+            p = cand.find(alt)
+            dup["span_start"], dup["span_end"], dup["span_text"] = p, p + len(alt), alt
+            break
+    _write_jsonl(d_dup_del_tamper / "candidates.jsonl", rs_d)
+    _resync(d_dup_del_tamper)
+    dd_errs = validator.validate(d_dup_del_tamper)
+    assert any("strict sentence_duplicate span_text" in e for e in dd_errs), dd_errs[:10]
+    assert not any("sha256" in e.lower() or "hash mismatch" in e.lower() for e in dd_errs)
+
     # 3) Whitespace-inclusive restoration: truncate + word_drop and truncate +
     #    parenthetical_delete applied after truncate inside the kept prefix must reconstruct the
     #    original spaces (not "adetailed" or "costs(conducted ...)").
@@ -868,6 +926,49 @@ def test_text_policy_multirow_grounding_and_char_typo_boundary_tamper(tmp_path, 
         "strict sentence_duplicate span_text",
         "points to the original occurrence",
     )
+
+    # Duplicate span boundary-whitespace tampering (including the preceding/following space in the
+    # declared span) must reject: duplicate span_text must be a trimmed sentence unit.
+    def _dup_space_row(need_leading: bool, need_trailing: bool) -> tuple[dict, dict]:
+        for r in multi:
+            if "sentence_duplicate" not in (r.get("perturbation_ops") or []):
+                continue
+            e = _err_for(r, "sentence_duplicate")
+            c = str(r.get("candidate_text") or "")
+            s, en = int(e.get("span_start", 0)), int(e.get("span_end", 0))
+            if (
+                (not need_leading or (s > 0 and c[s - 1] == " "))
+                and (not need_trailing or (en < len(c) and c[en] == " "))
+            ):
+                return r, e
+        raise AssertionError("no duplicate row for whitespace-boundary tamper")
+
+    ws_lead_row, _ = _dup_space_row(True, False)
+    ws_trail_row, _ = _dup_space_row(False, True)
+
+    def _mut_dup_space_lead(r: dict) -> None:
+        e = _err_for(r, "sentence_duplicate")
+        c = str(r["candidate_text"])
+        s, en = int(e["span_start"]), int(e["span_end"])
+        e["span_start"] = s - 1
+        e["span_text"] = c[s - 1:en]
+
+    def _mut_dup_space_trail(r: dict) -> None:
+        e = _err_for(r, "sentence_duplicate")
+        c = str(r["candidate_text"])
+        s, en = int(e["span_start"]), int(e["span_end"])
+        e["span_end"] = en + 1
+        e["span_text"] = c[s:en + 1]
+
+    for name, row, mut in (
+        ("tamper_multi_sentence_duplicate_space_lead", ws_lead_row, _mut_dup_space_lead),
+        ("tamper_multi_sentence_duplicate_space_trail", ws_trail_row, _mut_dup_space_trail),
+    ):
+        _expect_multi_row(
+            name, row, mut,
+            "strict sentence_duplicate span_text",
+            "surrounding whitespace",
+        )
 
     def _mut_multi_duplicate(r: dict) -> None:
         err = _err_for(r, "sentence_duplicate")

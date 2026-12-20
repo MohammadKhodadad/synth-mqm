@@ -460,6 +460,8 @@ def _check_text_policy_strict(
     def _ground_duplicate(text: Any, s: Any, e: Any) -> str | None:
         if not isinstance(text, str) or not text:
             return "missing/non-string"
+        if text != text.strip():
+            return "span_text includes surrounding whitespace (not a trimmed sentence unit)"
         if not (
             isinstance(s, int) and not isinstance(s, bool)
             and isinstance(e, int) and not isinstance(e, bool)
@@ -475,14 +477,45 @@ def _check_text_policy_strict(
             without.append(cand_s[: s - 1] + cand_s[e:])
         if e < len(cand_s) and cand_s[e] == " ":
             without.append(cand_s[:s] + cand_s[e + 1:])
-        if max(_sim(base_s, w) for w in without) <= _sim(base_s, cand_s):
-            return "not consistent with an inserted/duplicated occurrence in base_text -> candidate_text"
-        # If two exact copies exist, the generator inserts the duplicate after the original; an
-        # error pointing at the first exact copy is repointed metadata, not the inserted span.
-        first_copy = cand_s.find(text)
-        if first_copy == s and cand_s.find(text, s + len(text)) != -1:
-            return "points to the original occurrence, not the inserted duplicate"
-        return None
+        if max(_sim(base_s, w) for w in without) > _sim(base_s, cand_s):
+            # If two exact copies exist, the generator inserts the duplicate after the original; an
+            # error pointing at the first exact copy is repointed metadata, not the inserted span.
+            first_copy = cand_s.find(text)
+            if first_copy == s and cand_s.find(text, s + len(text)) != -1:
+                return "points to the original occurrence, not the inserted duplicate"
+            return None
+        # Custom op orders can run sentence_delete after sentence_duplicate so the original copy is
+        # deleted and only the inserted copy remains (candidate is base with one occurrence of the
+        # sentence removed, plus the duplicate copy). Ground the duplicate against that same-row
+        # sentence_delete declaration by removing the declared copy and comparing to base with the
+        # declared deleted sentence removed. When no other errors exist, require exact equality so
+        # coordinated retargeting to a different base sentence cannot pass.
+        sentence_deletes = [
+            e for e in errs
+            if isinstance(e, dict)
+            and e.get("perturbation") == "sentence_delete"
+            and e.get("removed_text") == text
+        ]
+        if sentence_deletes:
+            has_other_errors = any(
+                isinstance(e, dict)
+                and e.get("perturbation") not in ("sentence_duplicate", "sentence_delete")
+                for e in errs
+            )
+            search_at = 0
+            while True:
+                p = base_s.find(text, search_at)
+                if p < 0:
+                    break
+                base_without = base_s[:p].rstrip() + base_s[p + len(text):]
+                if not has_other_errors:
+                    if any(v == base_without for v in without):
+                        return None
+                elif max(_sim(base_without, v) for v in without) >= 0.85:
+                    return None
+                search_at = p + 1
+            return "not consistent with sentence_delete removing the original copy in base_text"
+        return "not consistent with an inserted/duplicated occurrence in base_text -> candidate_text"
 
     def _reconstruct_truncated_state(
         trunc_pos: int, expected: str, errs_all: list[dict[str, Any]],
