@@ -538,6 +538,122 @@ def test_text_policy_toy_generation_markers_manifest_report_reader_and_tamper(tm
     assert validator.validate(d_legacy) == []
 
 
+def test_text_policy_truncate_composition_multiseed_and_whitespace_regressions(
+    tmp_path, monkeypatch,
+):
+    validator = _load_validator()
+    all_ops = list(triplets.DEFAULT_NEGATIVE_OPS)
+
+    def _multi_patch(ops: list[str], seed: int, count: int) -> dict:
+        return {
+            "multi_perturbation": {
+                "enabled": True, "counts": {"1": 0, "2": count}, "ops": ops, "seed": seed,
+                "text_policy": "strict_v1",
+            },
+            "triplets": {
+                "negative_ops": ops, "negatives_per_positive": 2,
+                "source_roles": ["human", "better"], "positive_tiers": ["human", "better"],
+                "pairs_per_anchor": 4, "multi_negatives_per_positive": 1,
+                "rtt_negatives_per_positive": 0,
+            },
+        }
+
+    # P1-A regressions:
+    # 1) case_error on a non-first sentence makes a lowercase continuation that the splitter
+    #    would merge with the previous sentence (seed 0, en:third-article:...truncate+case_error).
+    # 2) sentence_duplicate before sentence_truncate leaves the removed clause alive in the
+    #    duplicate copy (seed 1, en:third-article:...duplicate+truncate).
+    # Validate all-default-ops toys for multiple seeds (not just seed 13).
+    for seed in (0, 1, 7, 13, 42):
+        out = _build_toy(
+            tmp_path, monkeypatch, anchors_n=3, no_llm=True,
+            build_dir=f"out_multi_seed_{seed}", patch=_multi_patch(all_ops, seed, 120),
+        )
+        assert validator.validate(out) == [], seed
+        rows = _jsonl(out / "candidates.jsonl")
+        multi = [r for r in rows if r.get("complexity") == "multi"]
+        assert multi
+        if seed == 0:
+            row = next(
+                r for r in multi
+                if r["record_id"] == "en:third-article:en:human:multi_4_sentence_truncate+case_error"
+            )
+            trunc = next(e for e in row["annotations"]["errors"] if e["perturbation"] == "sentence_truncate")
+            case = next(e for e in row["annotations"]["errors"] if e["perturbation"] == "case_error")
+            assert 0 < case["span_start"] < trunc["span_start"]
+            assert row["candidate_text"][case["span_start"] - 1] == " "
+        if seed == 1:
+            row = next(
+                r for r in multi
+                if r["record_id"] == "en:third-article:en:human:multi_5_sentence_duplicate+sentence_truncate"
+            )
+            dup = next(e for e in row["annotations"]["errors"] if e["perturbation"] == "sentence_duplicate")
+            trunc = next(e for e in row["annotations"]["errors"] if e["perturbation"] == "sentence_truncate")
+            assert dup["span_text"] in row["candidate_text"]
+            assert trunc["removed_text"] in dup["span_text"]
+
+    # 3) Whitespace-inclusive restoration: truncate + word_drop and truncate +
+    #    parenthetical_delete applied after truncate inside the kept prefix must reconstruct the
+    #    original spaces (not "adetailed" or "costs(conducted ...)").
+    ops5 = ["sentence_truncate", "parenthetical_delete", "word_drop", "char_typo", "case_error"]
+    out5 = _build_toy(
+        tmp_path, monkeypatch, anchors_n=3, no_llm=True, build_dir="out_ops5_truncate",
+        patch=_multi_patch(ops5, 0, 120),
+    )
+    assert validator.validate(out5) == []
+    multi5 = [r for r in _jsonl(out5 / "candidates.jsonl") if r.get("complexity") == "multi"]
+    assert len(multi5) >= 100
+    trunc_word = []
+    for r in multi5:
+        if not {"sentence_truncate", "word_drop"} <= set(r.get("perturbation_ops") or []):
+            continue
+        errs = r["annotations"]["errors"]
+        trunc = next(e for e in errs if e["perturbation"] == "sentence_truncate")
+        word = next(e for e in errs if e["perturbation"] == "word_drop")
+        if (
+            word["span_start"] < trunc["span_start"]
+            and word["removed_text"] in trunc["original_span_text"]
+        ):
+            trunc_word.append(r)
+    assert trunc_word
+
+    # Parenthetical inside the truncated kept prefix: parenthetical_delete runs after truncate
+    # and consumes the leading space; the validator must restore that exact space.
+    base_en = TEXTS["Test Article"]["en"]
+    custom_en = base_en.replace(
+        "In 1998 the Oxford committee published a detailed report about production costs, "
+        "but it did not mention the older factory.",
+        "In 1998 the Oxford committee published a detailed report about production costs "
+        "(conducted by several local researchers), but it did not mention the older factory.",
+    )
+    assert custom_en != base_en
+    custom_root = tmp_path / "custom_paren_root"
+    custom_root.mkdir()
+    with monkeypatch.context() as m:
+        m.setitem(TEXTS["Test Article"], "en", custom_en)
+        out_c = _build_toy(
+            custom_root, m, anchors_n=1, no_llm=True, build_dir="out_paren_truncate_infix",
+            patch=_multi_patch(ops5, 0, 80),
+        )
+        assert validator.validate(out_c) == []
+        rows_c = _jsonl(out_c / "candidates.jsonl")
+        hit = None
+        for r in rows_c:
+            if r.get("complexity") != "multi":
+                continue
+            if not {"sentence_truncate", "parenthetical_delete"} <= set(r.get("perturbation_ops") or []):
+                continue
+            errs = r["annotations"]["errors"]
+            trunc = next(e for e in errs if e["perturbation"] == "sentence_truncate")
+            paren = next(e for e in errs if e["perturbation"] == "parenthetical_delete")
+            inner = paren["removed_text"][1:-1]
+            if paren["span_start"] < trunc["span_start"] and inner in trunc["original_span_text"]:
+                hit = r
+                break
+        assert hit is not None
+        assert "costs." in hit["candidate_text"]
+
+
 def test_text_policy_multirow_grounding_and_char_typo_boundary_tamper(tmp_path, monkeypatch):
     validator = _load_validator()
     ops = list(triplets.DEFAULT_NEGATIVE_OPS)

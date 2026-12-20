@@ -130,15 +130,22 @@ datasets, exports, staging, evaluations and configs are untouched and still vali
     `sentence_duplicate` span is verified as a real insertion/duplication (removing the declared
     span must measurably restore similarity to `base_text`, and repointing to the original copy of
     an exact duplicate is rejected);
-  - `sentence_truncate`: original sentence strict (>=14 words), removed text grounded in
-    base/candidate change, candidate sentence after truncation strict (no fragment/junk/unbalanced
-    quote). The validator extracts the candidate sentence unit ending at the truncation point,
-    undoes later same-row strict edits inside that unit (e.g. `num_swap`, `span_repeat`,
-    `case_error`, `parenthetical_delete`) and requires the reconstructed pre-truncation sentence to match
-    `original_span_text`'s kept prefix + terminal period (so fabricated clean sentences containing
-    `removed_text` fail grounding). A lowercased sentence-initial letter is accepted only when a
-    same-row `case_error` error covers exactly that initial character (canonical ops order:
-    `sentence_truncate` then `case_error`); otherwise the candidate sentence must start normally.
+  - `sentence_truncate`: original sentence strict (>=14 words), `removed_text` non-empty and the
+    final suffix of `original_span_text`, truncated candidate sentence strict (no fragment/junk/
+    unbalanced quote). Instead of relying on `split_sentences`/unit boundaries (which merge
+    lowercase `case_error` continuations or abbreviations), the validator derives the expected
+    truncated sentence (`kept prefix + "."`), inverts all later same-row strict errors after
+    `sentence_truncate` in final-coordinate descending order (replacement original spans, inserted
+    sentence spans incl. generator prefix space, and whitespace-inclusive restoration variants for
+    `word_drop`/`parenthetical_delete`/`sentence_delete`, e.g. consumed leading spaces), and
+    requires the reconstructed sentence ending at the mapped truncation point to equal the expected
+    sentence with sentence boundaries. This handles `sentence_truncate+case_error` on non-first
+    sentences (lowercase continuation merge), `sentence_duplicate+sentence_truncate` (removed clause
+    surviving in the duplicate copy), and `word_drop`/`parenthetical_delete` applied after truncate
+    inside the kept prefix without losing consumed whitespace. `original_span_text` is grounded
+    against a base sentence or (with earlier composed edits/punctuation-deletion sentence merges) a
+    normalized/related base sentence ending in the same removed suffix; fabricated clean originals
+    containing `removed_text` fail reconstruction/grounding.
   Existing type/severity/weight/span/replay/score checks remain active; tests cover single and
   hash-resynced **multi-row** metadata-only tampering for `word_drop`, `parenthetical_delete`,
   `sentence_delete`, `sentence_truncate`, `unrelated_insert`, `sentence_duplicate`, plus
@@ -162,7 +169,9 @@ Existing v2 has **3197 rows** (2692 deterministic `perturbed` rows, 5442 determi
 `strict_v1` all 2692/2692 deterministic rows fail the marker requirement (legacy/unrepaired).
 Content strict checks (new helpers, excluding missing markers) flag **297 errors on 288 rows**
 (after second correction round: duplicate/insertion grounding, quote decade/apostrophe cleanup,
-junk/parenthetical filter narrowing; previous count was 302 errors on 292 rows):
+junk/parenthetical filter narrowing; previous count was 302 errors on 292 rows). The third-round
+validator-only reconstruction fixes do not change the audit script or generator filters, so these
+v2 audit counts, the parenthetical dry-run and the 40-doc dry-run below are unchanged:
 
 | op | errors total | strict-content fail | failure classes (multi-label where noted) |
 |----|--------------|---------------------|-------------------------------------------|
@@ -212,7 +221,7 @@ script can be rerun with `uv run python scripts/audit_text_policy.py`.
 
 ## 5. Tests and verification
 
-- New `tests/test_deterministic_text_policy.py` (7 tests): ordinal/date/abbrev split guards
+- New `tests/test_deterministic_text_policy.py` (8 tests): ordinal/date/abbrev split guards
   (including `Jänner`, `Okt.`, `Jahrh.`) and audit examples; quote-aware splitting
   (ASCII/German `„…“`/`‚…‘`, French `«…»`, CJK `「…」`, single quotes, inch/foot marks, `'90s`
   decade elision, trailing unmatched apostrophe before punctuation, embedded vs separate CJK
@@ -239,7 +248,14 @@ script can be rerun with `uv run python scripts/audit_text_policy.py`.
   `removed_text`, unrelated_insert and sentence_duplicate repointed to an existing base sentence
   at its base offsets, sentence_duplicate repointed to the original copy, other span-text
   mismatch) and interior/boundary char_typo tamper (deletion first/last char and first-pair
-  transposition rejected).
+  transposition rejected). Additional third-round regression test validates all-default-ops toys
+  (`counts={"1":0,"2":120}`) for seeds 0, 1, 7, 13 and 42 (0 errors; seed 0 pins the non-first
+  `sentence_truncate+case_error` lowercase-continuation row, seed 1 pins
+  `sentence_duplicate+sentence_truncate` where the removed clause survives in the duplicate copy),
+  the 5-op toy (`sentence_truncate,parenthetical_delete,word_drop,char_typo,case_error`; 119 multi
+  rows incl. truncate+word_drop where the dropped word is in the kept prefix) and a custom
+  `Test Article` toy with a parenthetical inside the truncated kept prefix exercising
+  `sentence_truncate+parenthetical_delete` whitespace-inclusive reconstruction.
 - **Classic LLM replay + legacy RTT/anchored compatibility:** `llm_perturb.py` sentence
   selection/context uses `legacy_prose_sentences` (pre-P1-4 sentence-pool rules) so archived
   classic replay fixtures keep matching their recorded target sentences (46 LLM perturbed rows
@@ -250,14 +266,16 @@ script can be rerun with `uv run python scripts/audit_text_policy.py`.
   `doc_stress=30`, `cx_pe=5`, `cx_mt=5`, `agent_improved=5`; junk tightening after the
   correction round restored 3 deterministic perturbed prose rows versus the earlier 158-row
   state; 46 LLM rows unchanged; no LLM/triplet v2/v3 artifact changed).
-- `uv run pytest -q` -> **172 passed** (same test count; existing multi-row/toy/P2 assertions were
-  extended for truncate+case_error, insertion/truncate grounding tamper, and prose filter fixes).
+- `uv run pytest -q` -> **173 passed** (172 previous + 1 new multi-seed truncate-composition
+  regression test).
 - Scoped ruff on touched Python/tests/scripts
   (`synth_mqm/perturb.py synth_mqm/triplets.py scripts/validate_triplets.py
   scripts/audit_text_policy.py tests/test_deterministic_text_policy.py
   tests/test_pipeline_e2e.py`) -> All checks passed.
-- Additional offline all-default-ops toy builds (`counts={"1":"all","2":180}`, seeds 7 and 42)
-  also validate with 0 errors (24 docs / 451 rows each).
+- Additional offline all-default-ops toy validation (`counts={"1":0,"2":120}`, seeds 0, 1, 7, 13,
+  42), the 5-op toy (119 multi rows) and the custom parenthetical-infix toy all validate with
+  **0 errors**; earlier all-default-ops 180-row toys (seeds 7, 13, 42) also re-validate with 0
+  errors.
 - `validate_triplets.py` plain and `--env-file .env` (secret scan) on v2 dataset, v2 staging and
   v1 dataset -> OK (40 documents; 3197/3197/3050 candidates; 210 triplets; all checks passed).
 - `validate_dataset.py` plain and `--env-file .env` on v1/v2 datasets -> OK.
@@ -272,10 +290,15 @@ script can be rerun with `uv run python scripts/audit_text_policy.py`.
   author/title line without a pattern match (possible over/under-skip). Quote tracking handles
   ASCII single/double, `‚…‘`/`„…“`, French `«…»`, CJK brackets, `'90s` elisions, apostrophes/
   possessives and inch/foot marks; nested quotes and unusual punctuation remain heuristic.
-  Multi-row strict grounding uses character+token diff segments plus duplicate-removal similarity
-  and truncated-unit reconstruction (not a full per-op replay); metadata-only repointing of
-  insertion/duplicate spans to existing base prose, original duplicate copies, fabricated truncate
-  originals and absent/removed text is rejected. Known documented heuristic boundary: a
+  Multi-row strict grounding uses character+token diff segments, duplicate-removal similarity and
+  reverse-coordinate truncated-sentence reconstruction with whitespace-inclusive deletion
+  restoration variants (not a full per-op replay); metadata-only repointing of insertion/duplicate
+  spans to existing base prose, original duplicate copies, fabricated truncate originals and
+  absent/removed text is rejected. Whitespace restoration tries a small set of leading/trailing
+  space/tab forms for composed deletion ops and accepts only exact reconstructed expected-sentence
+  equality; earlier/merged-sentence base grounding uses normalized kept-prefix containment or
+  related base-sentence similarity, so a whitespace-only or closely related original-text
+  fabrication at the boundary remains heuristic. Known documented heuristic boundary: a
   `sentence_delete` removed_text changed to a different real base sentence that was itself
   modified by another op (e.g. `char_typo`) can still pass via base/candidate count decrease; the
   tamper test therefore selects an unaffected real base sentence, and the same residual applies

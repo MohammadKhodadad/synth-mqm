@@ -53,6 +53,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -436,64 +437,107 @@ def _check_text_policy_strict(
             return "points to the original occurrence, not the inserted duplicate"
         return None
 
-    def _candidate_unit_ending_at(pos: int) -> Any | None:
-        if not (isinstance(pos, int) and not isinstance(pos, bool) and 0 <= pos <= len(cand_s)):
-            return None
-        prefix = cand_s[:pos]
-        sents = split_sentences(prefix)
-        if not sents:
-            return None
-        last = sents[-1]
-        if last.end != len(prefix):
-            return None
-        return last
+    def _reconstruct_truncated_state(
+        trunc_pos: int, expected: str, errs_all: list[dict[str, Any]],
+    ) -> tuple[bool, str]:
+        """Undo strict errors applied after sentence_truncate and match the expected sentence.
 
-    def _reconstruct_truncated_unit(unit: Any, trunc_pos: int, errs_all: list[dict[str, Any]]) -> str:
-        """Undo strict errors applied after sentence_truncate inside the truncated unit."""
+        The candidate text is inverted in final-coordinate descending span order. Replacement and
+        insertion ops have exact inverse text; word_drop/parenthetical_delete/sentence_delete gold
+        spans can consume surrounding whitespace that is absent from removed_text, so exact
+        whitespace-inclusive restoration variants are tried and accepted only when the reconstructed
+        pre-later truncated sentence (ending at the mapped truncation point) matches expected.
+        This avoids relying on split_sentences, which can merge lowercase continuations/abbrevs.
+        """
         trunc_i = op_positions.get("sentence_truncate", 10**6)
-        later = []
+        later: list[dict[str, Any]] = []
         for e in errs_all:
             if not isinstance(e, dict):
                 continue
             i = op_positions.get(str(e.get("perturbation")))
-            if i is not None and i > trunc_i:
-                later.append(e)
-        later.sort(
-            key=lambda x: (
-                int(x.get("span_start", 0)) if isinstance(x.get("span_start"), int) else 0,
-                int(x.get("span_end", 0)) if isinstance(x.get("span_end"), int) else 0,
-            ),
-            reverse=True,
-        )
-        ustart, uend = unit.start, unit.end
-        rev = unit.text
-        for e in later:
+            if i is None or i <= trunc_i:
+                continue
             es, ee = e.get("span_start"), e.get("span_end")
             if not (
                 isinstance(es, int) and not isinstance(es, bool)
                 and isinstance(ee, int) and not isinstance(ee, bool)
+                and 0 <= es <= ee <= len(cand_s)
             ):
                 continue
+            later.append(e)
+        later.sort(
+            key=lambda x: (int(x["span_start"]), int(x["span_end"])),
+            reverse=True,
+        )
+        deletion_indices: list[int] = []
+        option_lists: list[list[str]] = []
+        for idx, e in enumerate(later):
             eop = str(e.get("perturbation"))
-            if eop in ("sentence_duplicate", "unrelated_insert"):
-                if ustart <= es < ee <= uend:
-                    left, right = es - ustart, ee - ustart
-                    if rev[left:right] == e.get("span_text"):
-                        rev = rev[:left] + rev[right:]
-            elif eop in ("word_drop", "parenthetical_delete", "sentence_delete"):
-                if es == ee and ustart < es < uend:
-                    left = es - ustart
-                    rem = e.get("removed_text")
-                    if isinstance(rem, str) and rem:
-                        rev = rev[:left] + rem + rev[left:]
+            if eop not in ("word_drop", "parenthetical_delete", "sentence_delete", "punct_delete"):
+                continue
+            rem = e.get("removed_text")
+            rem_s = rem if isinstance(rem, str) else ""
+            if eop == "parenthetical_delete":
+                opts = [" " * k + rem_s for k in range(0, 5)] + ["\t" + rem_s, rem_s + " "]
+            elif eop == "word_drop":
+                opts = [rem_s, " " + rem_s, rem_s + " ", "\t" + rem_s, rem_s + "\t"]
+            elif eop == "sentence_delete":
+                opts = [rem_s, " " + rem_s, rem_s + " "]
             else:
-                if ustart <= es < ee <= uend:
-                    left, right = es - ustart, ee - ustart
+                opts = [rem_s]
+            deletion_indices.append(idx)
+            option_lists.append(list(dict.fromkeys(opts)))
+        combos = itertools.product(*option_lists) if option_lists else [()]
+        failure_got = ""
+        for combo in combos:
+            choice_map = dict(zip(deletion_indices, combo, strict=False))
+            work = cand_s
+            pos = trunc_pos
+            ok = True
+            for idx, e in enumerate(later):
+                eop = str(e.get("perturbation"))
+                es, ee = int(e["span_start"]), int(e["span_end"])
+                if eop in ("sentence_duplicate", "unrelated_insert"):
+                    span = e.get("span_text")
+                    if not isinstance(span, str) or work[es:ee] != span:
+                        ok = False
+                        break
+                    # Generator inserts one prefix space before the inserted/duplicated sentence;
+                    # the gold span covers the sentence only.
+                    remove_start = es - 1 if es > 0 and work[es - 1] == " " else es
+                    delta = -(ee - remove_start)
+                    work = work[:remove_start] + work[ee:]
+                elif eop in ("word_drop", "parenthetical_delete", "sentence_delete", "punct_delete"):
+                    if es != ee:
+                        ok = False
+                        break
+                    ins = choice_map[idx]
+                    delta = len(ins)
+                    work = work[:es] + ins + work[es:]
+                else:
                     span = e.get("span_text")
                     orig_rep = e.get("original_span_text")
-                    if rev[left:right] == span and isinstance(orig_rep, str):
-                        rev = rev[:left] + orig_rep + rev[right:]
-        return rev
+                    if not isinstance(orig_rep, str) or not isinstance(span, str) or work[es:ee] != span:
+                        ok = False
+                        break
+                    delta = len(orig_rep) - (ee - es)
+                    work = work[:es] + orig_rep + work[ee:]
+                if ee < pos:
+                    pos += delta
+            if not ok:
+                continue
+            start = pos - len(expected)
+            if start < 0 or work[start:pos] != expected:
+                failure_got = work[max(0, pos - len(expected)):pos]
+                continue
+            if start > 0 and not work[start - 1].isspace():
+                failure_got = work[start:pos]
+                continue
+            if pos < len(work) and not work[pos].isspace():
+                failure_got = work[start:pos]
+                continue
+            return True, ""
+        return False, failure_got
 
     op_positions = {str(op): i for i, op in enumerate(ops_field or [])}
     for err in errs:
@@ -615,60 +659,77 @@ def _check_text_policy_strict(
                 problems.append(f"{rid}: strict {op} leaves unbalanced quotes in candidate")
         elif op == "sentence_truncate":
             orig = err.get("original_span_text")
-            if not isinstance(orig, str) or not is_strict_prose_sentence(orig, min_words=14):
+            orig_ok = isinstance(orig, str) and is_strict_prose_sentence(orig, min_words=14)
+            if not orig_ok:
                 problems.append(
                     f"{rid}: strict sentence_truncate original_span_text is not a strict complete prose sentence: "
                     f"{str(orig)[:100]!r}"
                 )
             removed = err.get("removed_text")
-            ground = _ground_removed(removed)
-            if ground:
-                problems.append(f"{rid}: strict sentence_truncate removed_text {str(removed)[:100]!r} {ground}")
             if not note.startswith("final clause removed at a punctuation boundary"):
                 problems.append(f"{rid}: strict sentence_truncate note mismatch: {note!r}")
-            s = err.get("span_start")
-            unit = _candidate_unit_ending_at(s) if isinstance(s, int) and not isinstance(s, bool) else None
-            if unit is not None:
-                unit_text = unit.text
-                candidate_ok = is_strict_prose_sentence(unit_text, min_words=4)
-                if not candidate_ok and unit_text and unit_text[0].islower():
-                    # Same-row case_error may have lowercased the initial capital of the truncated
-                    # sentence after sentence_truncate ran (canonical ops order: truncate -> case).
-                    has_case = any(
-                        isinstance(e, dict)
-                        and e.get("perturbation") == "case_error"
-                        and e.get("span_start") == unit.start
-                        and e.get("span_end") == unit.start + 1
-                        and e.get("span_text") == unit_text[0]
-                        and e.get("original_span_text") == unit_text[0].upper()
-                        for e in errs
-                    )
-                    if has_case:
-                        candidate_ok = is_strict_prose_sentence(
-                            unit_text[0].upper() + unit_text[1:], min_words=4
-                        )
-                if not candidate_ok:
+            if not isinstance(removed, str) or not removed:
+                problems.append(f"{rid}: strict sentence_truncate removed_text missing/non-string")
+            elif orig_ok and isinstance(orig, str):
+                if not orig.endswith(removed):
                     problems.append(
-                        f"{rid}: strict sentence_truncate candidate sentence is a fragment/junk/quote "
-                        f"fragment: {unit_text[:100]!r}"
+                        f"{rid}: strict sentence_truncate removed_text {removed[:100]!r} is not the final "
+                        "clause/suffix of original_span_text"
                     )
-                elif isinstance(orig, str) and isinstance(removed, str) and removed and removed in orig:
-                    idx = orig.rfind(removed)
-                    kept = re.sub(r"[ \t,;:—–-]+$", "", orig[:idx])
+                else:
+                    kept = re.sub(r"[ \t,;:—–-]+$", "", orig[: len(orig) - len(removed)])
                     expected = kept + "."
-                    reconstructed = _reconstruct_truncated_unit(unit, int(s), errs)
+                    # Ground the original sentence: either an exact base sentence, or (when an
+                    # earlier composed op edited its kept prefix) a base sentence ending in the
+                    # same removed suffix with a matching kept prefix.
+                    def _norm_words(v: str) -> str:
+                        return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", v.casefold())).strip()
 
-                    def _norm_ws(v: str) -> str:
-                        return re.sub(r"[ \t]+", " ", v).strip()
-
-                    if _norm_ws(reconstructed) != _norm_ws(expected):
+                    base_grounded = orig in base_s
+                    if not base_grounded:
+                        # Punctuation deletions before truncate can merge base sentences (e.g. the
+                        # escaped period between two sentences), so normalized kept prefix may be a
+                        # substring of normalized base_text.
+                        kept_norm = _norm_words(kept)
+                        base_norm = _norm_words(base_s)
+                        if kept_norm and kept_norm in base_norm:
+                            base_grounded = True
+                    if not base_grounded:
+                        # Earlier composed ops may edit the kept prefix; require a base sentence
+                        # ending in the same removed suffix with a related kept prefix.
+                        for bs in split_sentences(base_s):
+                            bt = bs.text
+                            if not bt.endswith(removed):
+                                continue
+                            bt_kept = re.sub(r"[ \t,;:—–-]+$", "", bt[: len(bt) - len(removed)])
+                            if _sim(bt_kept, kept) >= 0.5:
+                                base_grounded = True
+                                break
+                    if not base_grounded:
                         problems.append(
                             f"{rid}: strict sentence_truncate original_span_text/removed_text not grounded in "
-                            f"the truncated candidate sentence (expected {expected[:100]!r}, got "
-                            f"{reconstructed[:100]!r})"
+                            f"base_text change: {orig[:100]!r}"
                         )
-            elif isinstance(s, int) and not isinstance(s, bool) and 0 <= s <= len(cand_s):
-                problems.append(f"{rid}: strict sentence_truncate span does not end a candidate sentence")
+                    if not is_strict_prose_sentence(expected, min_words=4):
+                        problems.append(
+                            f"{rid}: strict sentence_truncate candidate sentence is a fragment/junk/quote "
+                            f"fragment: {expected[:100]!r}"
+                        )
+                    s = err.get("span_start")
+                    if not (
+                        isinstance(s, int) and not isinstance(s, bool) and 0 <= s <= len(cand_s)
+                    ):
+                        problems.append(
+                            f"{rid}: strict sentence_truncate span does not end a candidate sentence"
+                        )
+                    else:
+                        matched, got = _reconstruct_truncated_state(int(s), expected, errs)
+                        if not matched:
+                            problems.append(
+                                f"{rid}: strict sentence_truncate original_span_text/removed_text not grounded "
+                                f"in the truncated candidate sentence (expected {expected[:100]!r}, got "
+                                f"{got[:100]!r})"
+                            )
     return problems
 
 
