@@ -2094,9 +2094,18 @@ def _augment_strength_single_row(
     return out
 
 
+def _empty_by_lang_counts(base_rows: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    """Zero-count by_lang shape for all existing (lang, base_tier) pairs in ``base_rows``."""
+    out: dict[str, dict[str, int]] = {}
+    for b in base_rows:
+        out.setdefault(str(b["lang"]), {})
+        out[str(b["lang"])][str(b["base_tier"])] = 0
+    return out
+
+
 def _empty_strength_n_stats(
     n: int, target: int, *, tier_name: str, errors_range: list[int], distinct_sentences: bool,
-    base_rows: list[dict[str, Any]], base_ids: list[str], ops_count: int,
+    base_rows: list[dict[str, Any]], base_ids: list[str], langs: list[str], ops_count: int,
     disabled: bool = False, no_bases: bool = False,
 ) -> dict[str, Any]:
     combos_per_base = math.comb(ops_count, n) if ops_count >= n else 0
@@ -2117,7 +2126,8 @@ def _empty_strength_n_stats(
         "per_base_counts": {bid: 0 for bid in base_ids},
         "per_base_attempts": {bid: 0 for bid in base_ids},
         "per_base_combinations_attempted": {bid: 0 for bid in base_ids},
-        "pool_sizes": {}, "by_lang": {}, "skipped_examples": [],
+        "pool_sizes": _pool_summary_from_counts(Counter(), base_rows, langs),
+        "by_lang": _empty_by_lang_counts(base_rows), "skipped_examples": [],
         "note": (
             f"n={n} ({tier_name}): not generated: disabled/no base rows."
             if disabled or no_bases else f"n={n} ({tier_name}): requested 0."
@@ -2170,7 +2180,8 @@ def build_strength_tier_negative_rows(
             str(n): _empty_strength_n_stats(
                 n, targets[tname][n], tier_name=tname, errors_range=t["errors"],
                 distinct_sentences=t["distinct_sentences"], base_rows=base_rows,
-                base_ids=base_ids, ops_count=len(ops_pool), disabled=disabled, no_bases=no_bases,
+                base_ids=base_ids, langs=langs, ops_count=len(ops_pool),
+                disabled=disabled, no_bases=no_bases,
             )
             for n in sorted(targets[tname])
         }
@@ -2191,7 +2202,8 @@ def build_strength_tier_negative_rows(
             "base_rows_total": len(base_rows), "bases_covered": 0,
             "per_base_counts": {bid: 0 for bid in base_ids},
             "per_base_attempts": {bid: 0 for bid in base_ids},
-            "pool_sizes": {}, "by_lang": {}, "by_n": by_n,
+            "pool_sizes": _pool_summary_from_counts(Counter(), base_rows, langs),
+            "by_lang": _empty_by_lang_counts(base_rows), "by_n": by_n,
             "note": f"strength tier {tname!r}: disabled/no base rows.",
         }
 
@@ -2203,10 +2215,13 @@ def build_strength_tier_negative_rows(
             "mode": "strength_tiers", "ops_config": list(ops_pool),
             "strength_tiers_config": copy.deepcopy(st_cfg), "per_tier": per_tier,
             "per_n": per_n_flat,
+            "multi_pool_sizes": _pool_summary_from_counts(Counter(), base_rows, langs),
             "multi_perturbation": {
                 "enabled": False, "mode": "strength_tiers", "config": config_info,
+                "strength_tiers_config": copy.deepcopy(st_cfg),
                 "strength_tiers": copy.deepcopy(st_cfg), "per_tier": per_tier, "per_n": per_n_flat,
-                "total_requested": 0, "total_generated": 0,
+                "total_requested": sum(int(t["count"]) for t in st_cfg.values()),
+                "total_generated": 0,
                 "total_generated_single": 0, "total_generated_multi": 0,
                 "total_shortfall": 0, "base_rows_total": len(base_rows), "attempts_total": 0,
                 "skip_counts": {},
@@ -2223,8 +2238,10 @@ def build_strength_tier_negative_rows(
             "mode": "strength_tiers", "ops_config": list(ops_pool),
             "strength_tiers_config": copy.deepcopy(st_cfg), "per_tier": per_tier,
             "per_n": per_n_flat,
+            "multi_pool_sizes": _pool_summary_from_counts(Counter(), base_rows, langs),
             "multi_perturbation": {
                 "enabled": True, "mode": "strength_tiers", "config": config_info,
+                "strength_tiers_config": copy.deepcopy(st_cfg),
                 "strength_tiers": copy.deepcopy(st_cfg), "per_tier": per_tier, "per_n": per_n_flat,
                 "total_requested": sum(int(t["count"]) for t in st_cfg.values()),
                 "total_generated": 0,
@@ -2310,7 +2327,7 @@ def build_strength_tier_negative_rows(
                 st0 = _empty_strength_n_stats(
                     n, 0, tier_name=tname, errors_range=errors_range,
                     distinct_sentences=distinct_sentences, base_rows=base_rows, base_ids=base_ids,
-                    ops_count=len(ops_pool),
+                    langs=langs, ops_count=len(ops_pool),
                 )
                 st0["note"] = f"n={n} ({tname}): requested 0 rows; no attempts."
                 by_n[n_key] = st0
@@ -3561,7 +3578,8 @@ def build_llm_strength_tier_rows(
             "per_base_counts": {bid: 0 for bid in base_ids},
             "per_base_attempts": {bid: 0 for bid in base_ids},
             "per_base_combinations_attempted": {bid: 0 for bid in base_ids},
-            "pool_sizes": {}, "by_lang": {},
+            "pool_sizes": _pool_summary_from_counts(Counter(), eligible_bases, langs),
+            "by_lang": _empty_by_lang_counts(eligible_bases),
             "llm_calls": {"requests": 0, "accepted": 0, "skipped": 0, "rejected": 0},
             "verify_calls": {"requests": 0, "accepted": 0, "skipped": 0, "rejected": 0},
             "verify_attempts_total": 0,
@@ -3580,6 +3598,7 @@ def build_llm_strength_tier_rows(
             for n in sorted(targets[tname])
         }
         requested = int(t["count"])
+        zeros_calls = {"requests": 0, "accepted": 0, "skipped": 0, "rejected": 0}
         return {
             "tier": tname, "edits_range": list(t["edits"]), "count": int(t["count"]),
             "requested": requested, "generated": 0,
@@ -3592,14 +3611,36 @@ def build_llm_strength_tier_rows(
                 for n, v in sorted(targets[tname].items())
             },
             "attempts_total": 0, "verify_attempts_total": 0, "skip_counts": {},
+            "sentence_attempt_outcomes": {},
             "k_distribution": {}, "ops_distribution": {}, "ops_combo_counts": {},
             "base_rows_total": len(eligible_bases), "bases_covered": 0,
             "per_base_counts": {bid: 0 for bid in base_ids},
             "per_base_attempts": {bid: 0 for bid in base_ids},
-            "pool_sizes": {}, "by_lang": {},
-            "llm_calls": {"requests": 0, "accepted": 0, "skipped": 0, "rejected": 0},
-            "verify_calls": {"requests": 0, "accepted": 0, "skipped": 0, "rejected": 0},
-            "orphaned_accepted_calls": 0, "verify_orphaned_accepted_calls": 0,
+            "pool_sizes": _pool_summary_from_counts(Counter(), eligible_bases, langs),
+            "by_lang": _empty_by_lang_counts(eligible_bases),
+            "llm_calls": dict(zeros_calls),
+            "verify_calls": dict(zeros_calls),
+            "orphaned_accepted_calls": 0, "orphaned_request_ids": [],
+            "verify_orphaned_accepted_calls": 0, "verify_orphaned_request_ids": [],
+            "call_summary": {
+                **zeros_calls,
+                "accepted_row_edits": 0,
+                "orphaned_accepted_calls": 0,
+                "orphaned_request_ids": [],
+                "generation": {
+                    **zeros_calls,
+                    "accepted_row_edits": 0,
+                    "orphaned_accepted_calls": 0,
+                    "orphaned_request_ids": [],
+                },
+                "verification": {
+                    **zeros_calls,
+                    "accepted_row_verifications": 0,
+                    "orphaned_accepted_calls": 0,
+                    "orphaned_request_ids": [],
+                },
+            },
+            "failure_records": 0,
             "by_n": by_n,
         }
 

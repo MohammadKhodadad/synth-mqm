@@ -56,6 +56,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -3904,6 +3905,10 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append("manifest negatives.multi_perturbation.enabled != config.multi_perturbation.enabled")
             if mneg.get("strength_tiers") != mcfg.get("strength_tiers"):
                 errors.append("manifest negatives.multi_perturbation.strength_tiers != config.multi_perturbation.strength_tiers")
+            if mneg.get("strength_tiers_config") != mcfg.get("strength_tiers"):
+                errors.append(
+                    "manifest negatives.multi_perturbation.strength_tiers_config != config.multi_perturbation.strength_tiers"
+                )
             if mneg.get("base_rows_total") != len(base_rows_all):
                 errors.append("manifest negatives.multi_perturbation.base_rows_total != base rows count")
             if mneg.get("total_generated") != len(pert_rows):
@@ -4087,6 +4092,29 @@ def validate(dataset_dir: Path) -> list[str]:
                         exp_by_lang_n[str(r.get("lang"))][str(r.get("base_tier"))] += 1
                     if st.get("by_lang") != exp_by_lang_n:
                         errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].by_lang != actual rows")
+                    if not isinstance(st.get("exhausted"), bool):
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].exhausted must be boolean")
+                    else:
+                        if not exp_enabled or int(target) == 0:
+                            exp_ex_n = False
+                        elif not base_rows_all:
+                            exp_ex_n = True
+                        elif n == 1:
+                            vpool_i = vpool if isinstance(vpool, int) and not isinstance(vpool, bool) else gen + discarded
+                            exp_ex_n = bool(exp_short_n1 > 0 or gen >= vpool_i)
+                        else:
+                            exp_ex_n = bool(exp_short_n1 > 0 or catt >= total_possible)
+                        if bool(st.get("exhausted")) != exp_ex_n:
+                            errors.append(
+                                f"per_tier[{tname!r}].by_n[{nk!r}].exhausted {st.get('exhausted')} != expected {exp_ex_n}"
+                            )
+                exp_tier_ex = any(
+                    bool((by_n.get(nk) or {}).get("exhausted")) for nk in exp_req_n
+                )
+                if bool(tst.get("exhausted")) != exp_tier_ex:
+                    errors.append(
+                        f"per_tier[{tname!r}].exhausted {tst.get('exhausted')} != any(by_n.exhausted) {exp_tier_ex}"
+                    )
                 if tst.get("attempts_total") != t_attempts:
                     errors.append(f"per_tier[{tname!r}].attempts_total != sum(by_n.attempts_total)")
                 tot_attempts += t_attempts
@@ -4130,6 +4158,12 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append(f"per_tier[{tname!r}].exhausted must be false when disabled")
             if per_n_flat != expected_flat:
                 errors.append("manifest negatives.multi_perturbation.per_n != flattened per_tier.by_n")
+            exp_mpool = _counts_pool_sizes(
+                base_rows_all, languages,
+                Counter(str(r.get("base_record_id")) for r in pert_rows if r.get("complexity") == "multi"),
+            )
+            if negs.get("multi_pool_sizes") != exp_mpool:
+                errors.append("manifest negatives.multi_pool_sizes != actual multi rows")
             if mneg.get("total_shortfall") != tot_shortfall:
                 errors.append("manifest negatives.multi_perturbation.total_shortfall != sum(per_tier.shortfall)")
             if mneg.get("total_requested") != sum(int(t.get("count", 0)) for t in st_cfg_v.values()):
@@ -4282,6 +4316,25 @@ def validate(dataset_dir: Path) -> list[str]:
             lper_n_flat = {}
         ltargets = _strength_targets(st_lcfg, key="edits") if st_lcfg else {}
         expected_lflat: dict[str, dict[str, Any]] = {}
+        usage_calls_v = usage.get("calls") or []
+        usage_failures_v = failures_file if failures_file is not None else (usage.get("failures") or [])
+
+        def _call_n_v(rid_v: Any) -> int | None:
+            m_n = re.search(r":n(\d+):", str(rid_v or ""))
+            return int(m_n.group(1)) if m_n else None
+
+        def _call_counts_v(items_v: list[dict[str, Any]]) -> dict[str, int]:
+            return {
+                "requests": len(items_v),
+                "accepted": sum(1 for c in items_v if c.get("status") == "accepted"),
+                "skipped": sum(1 for c in items_v if c.get("status") == "skipped"),
+                "rejected": sum(1 for c in items_v if c.get("status") == "rejected"),
+            }
+
+        tot_l_req = 0
+        tot_l_short = 0
+        tot_l_att = 0
+        tot_l_vatt = 0
         for tname, tcfg_v in st_lcfg.items():
             tst = lper_tier.get(tname)
             if not isinstance(tst, dict):
@@ -4472,6 +4525,121 @@ def validate(dataset_dir: Path) -> list[str]:
                     exp_byl_n[str(r.get("lang"))][str(r.get("base_tier"))] += 1
                 if st.get("by_lang") != exp_byl_n:
                     errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].by_lang != actual rows")
+                if not isinstance(st.get("exhausted"), bool):
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].exhausted must be boolean")
+                else:
+                    if not llm_active or int(target) == 0:
+                        exp_ex_l = False
+                    elif not eligible_bases_llm:
+                        exp_ex_l = True
+                    else:
+                        exp_ex_l = bool(exp_short_n1 > 0 or catt >= total_possible)
+                    if bool(st.get("exhausted")) != exp_ex_l:
+                        errors.append(
+                            f"llm per_tier[{tname!r}].by_n[{nk!r}].exhausted {st.get('exhausted')} != expected {exp_ex_l}"
+                        )
+            exp_tier_ex_l = any(bool((by_n.get(nk) or {}).get("exhausted")) for nk in exp_req_n)
+            if bool(tst.get("exhausted")) != exp_tier_ex_l:
+                errors.append(
+                    f"llm per_tier[{tname!r}].exhausted {tst.get('exhausted')} != any(by_n.exhausted) {exp_tier_ex_l}"
+                )
+            tot_l_req += int(tcfg_v["count"])
+            tot_l_short += sum(exp_short_n.values())
+            tot_l_att += t_att
+            tot_l_vatt += t_vatt
+            agg_sout_t: Counter = Counter()
+            for st_n in by_n.values():
+                if isinstance(st_n, dict) and isinstance(st_n.get("sentence_attempt_outcomes"), dict):
+                    agg_sout_t.update({
+                        str(ok): int(ov) for ok, ov in st_n["sentence_attempt_outcomes"].items()
+                    })
+            if tst.get("sentence_attempt_outcomes") != dict(sorted(agg_sout_t.items())):
+                errors.append(
+                    f"llm per_tier[{tname!r}].sentence_attempt_outcomes != sum(by_n.sentence_attempt_outcomes)"
+                )
+            range_ns = set(range(tlo, thi + 1))
+            tier_calls_u = [
+                c for c in usage_calls_v
+                if c.get("kind") in ("llm_perturb", "llm_perturb_verify")
+                and _call_n_v(c.get("request_id")) in range_ns
+            ]
+            tier_gen_u = [c for c in tier_calls_u if c.get("kind") == "llm_perturb"]
+            tier_ver_u = [c for c in tier_calls_u if c.get("kind") == "llm_perturb_verify"]
+            exp_gen_calls_v = _call_counts_v(tier_gen_u)
+            exp_ver_calls_v = _call_counts_v(tier_ver_u)
+            if tst.get("llm_calls") != exp_gen_calls_v:
+                errors.append(f"llm per_tier[{tname!r}].llm_calls != actual usage calls")
+            if tst.get("verify_calls") != exp_ver_calls_v:
+                errors.append(f"llm per_tier[{tname!r}].verify_calls != actual usage calls")
+            tier_edit_rids_v = {
+                str((ed.get("provenance") or {}).get("request_id"))
+                for r in tier_rows
+                for ed in (((r.get("annotations") or {}).get("llm") or {}).get("edits") or [])
+                if isinstance(ed, dict)
+            }
+            tier_ver_rids_v = {
+                str((ed.get("verifier") or {}).get("request_id"))
+                for r in tier_rows
+                for ed in (((r.get("annotations") or {}).get("llm") or {}).get("edits") or [])
+                if isinstance(ed, dict) and isinstance(ed.get("verifier"), dict)
+            }
+            accepted_gen_ids_v = [
+                str(c.get("request_id")) for c in tier_gen_u if c.get("status") == "accepted"
+            ]
+            accepted_ver_ids_v = [
+                str(c.get("request_id")) for c in tier_ver_u if c.get("status") == "accepted"
+            ]
+            exp_orphan_ids_v = [rid for rid in accepted_gen_ids_v if rid not in tier_edit_rids_v]
+            exp_ver_orphan_ids_v = [rid for rid in accepted_ver_ids_v if rid not in tier_ver_rids_v]
+            if tst.get("orphaned_request_ids") != exp_orphan_ids_v:
+                errors.append(
+                    f"llm per_tier[{tname!r}].orphaned_request_ids != actual accepted orphan calls"
+                )
+            if tst.get("verify_orphaned_request_ids") != exp_ver_orphan_ids_v:
+                errors.append(
+                    f"llm per_tier[{tname!r}].verify_orphaned_request_ids != actual accepted orphan verify calls"
+                )
+            if tst.get("orphaned_accepted_calls") != len(exp_orphan_ids_v):
+                errors.append(
+                    f"llm per_tier[{tname!r}].orphaned_accepted_calls {tst.get('orphaned_accepted_calls')!r} "
+                    f"!= actual {len(exp_orphan_ids_v)}"
+                )
+            if tst.get("verify_orphaned_accepted_calls") != len(exp_ver_orphan_ids_v):
+                errors.append(
+                    f"llm per_tier[{tname!r}].verify_orphaned_accepted_calls "
+                    f"{tst.get('verify_orphaned_accepted_calls')!r} != actual {len(exp_ver_orphan_ids_v)}"
+                )
+            exp_tier_cs_v = {
+                **exp_gen_calls_v,
+                "accepted_row_edits": len(tier_edit_rids_v),
+                "orphaned_accepted_calls": len(exp_orphan_ids_v),
+                "orphaned_request_ids": exp_orphan_ids_v,
+                "generation": {
+                    **exp_gen_calls_v,
+                    "accepted_row_edits": len(tier_edit_rids_v),
+                    "orphaned_accepted_calls": len(exp_orphan_ids_v),
+                    "orphaned_request_ids": exp_orphan_ids_v,
+                },
+                "verification": {
+                    **exp_ver_calls_v,
+                    "accepted_row_verifications": len(tier_ver_rids_v),
+                    "orphaned_accepted_calls": len(exp_ver_orphan_ids_v),
+                    "orphaned_request_ids": exp_ver_orphan_ids_v,
+                },
+            }
+            if tst.get("call_summary") != exp_tier_cs_v:
+                errors.append(
+                    f"llm per_tier[{tname!r}].call_summary != recomputed actual calls/edits"
+                )
+            exp_fail_v = sum(
+                1 for f in usage_failures_v
+                if f.get("kind") in ("llm_perturb", "llm_perturb_verify")
+                and f.get("n_errors") in range_ns
+            )
+            if tst.get("failure_records") != exp_fail_v:
+                errors.append(
+                    f"llm per_tier[{tname!r}].failure_records {tst.get('failure_records')!r} != actual {exp_fail_v}"
+                )
             if tst.get("attempts_total") != t_att:
                 errors.append(f"llm per_tier[{tname!r}].attempts_total != sum(by_n.attempts_total)")
             if tst.get("verify_attempts_total") != t_vatt:
@@ -4531,6 +4699,14 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.append(f"llm per_tier[{tname!r}].ops_combo_counts != actual rows")
         if lper_n_flat != expected_lflat:
             errors.append("manifest negatives.llm_perturbation.per_n != flattened per_tier.by_n")
+        for field_l, exp_l in (
+            ("total_requested", tot_l_req), ("total_shortfall", tot_l_short),
+            ("attempts_total", tot_l_att), ("verify_attempts_total", tot_l_vatt),
+        ):
+            if lneg.get(field_l) != exp_l:
+                errors.append(
+                    f"manifest negatives.llm_perturbation.{field_l} {lneg.get(field_l)!r} != {exp_l}"
+                )
         if not isinstance(lneg.get("call_summary"), dict):
             errors.append("manifest negatives.llm_perturbation.call_summary missing")
         else:

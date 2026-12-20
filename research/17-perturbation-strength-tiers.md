@@ -173,9 +173,22 @@ checks triplet row and `gold_negative`/`llm_negative` tier matches, and recomput
 `per_tier`/`per_n`/totals/attempts/skips/distributions/calls/orphans/counts/sampling counts
 against actual rows and usage calls. v1/v2 datasets (counts/legacy modes) validate unchanged.
 
+**Empty/zero-target stats contract:** every per-n/per-tier stats object — including zero-allocation
+`n`, enabled all-zero tiers, `enabled=false`, `--no-llm`, and no-eligible-base paths — emits
+populated zero-count `pool_sizes` (all existing base language/tier pairs with `total: 0`) and
+`by_lang` (all existing `(lang, base_tier)` pairs with 0) rather than `{}` whenever eligible base
+rows exist. The validator enforces this exact shape (and rejects tampered non-zero/incorrect
+values), along with exact `exhausted` (false for disabled/zero-target; deterministic `n=1`
+exhaustion uses selected-vs-valid-pool, `n>=2` uses combinations attempted vs possible; LLM uses
+shortfall/combinations attempted vs possible). It also recomputes LLM tier `call_summary`,
+`orphaned_request_ids`/verify orphan IDs, `failure_records`, tier `sentence_attempt_outcomes`,
+actual usage call counts and top-level strength `total_requested`/`total_shortfall`/
+`attempts_total`/`verify_attempts_total`, plus deterministic nested/top `strength_tiers_config`
+and `multi_pool_sizes`.
+
 ## 6. Tests + toy evidence
 
-`tests/test_perturbation_strength_tiers.py` (9 tests) plus existing suite: **156 passed**
+`tests/test_perturbation_strength_tiers.py` (11 tests) plus existing suite: **158 passed**
 (`uv run pytest -q`). Covered: all config edge cases both modes (valid/invalid keys, bool/float/
 negative/reversed/out-of-ops ranges, empty tiers, overlapping ranges, whitespace/duplicate tier
 names, mutual exclusion, negative_ops equality, all-zero tiers, legacy/counts unchanged), v3
@@ -185,9 +198,14 @@ rejection + acceptance, global uniqueness, shortfall/exhausted, per-tier/per-n s
 LLM offline fake-backend strength generation (allocation, tier metadata, pending labels, per-tier
 calls/verify/orphans, disabled/no-llm/all-zero/shortfall), triplet payload copy for gold+LLM
 (conditional), e2e toy build with deterministic + LLM strength tiers, REPORT/reader tokens,
-evaluator breakdown/stratum, and hash-resynced validator tamper cases (overlap config, invalid
-tier, n outside range, distinct-sentences violation, triplet/payload tier mismatch, manifest
-stats/counts/sampling, provenance).
+evaluator breakdown/stratum, validator-accepted offline toy datasets for enabled all-zero
+tiers (deterministic + LLM), non-divisible allocation with a zero-target `n`, LLM
+`enabled=false`, `--no-llm=True`, and deterministic `enabled=false`; hash-resynced validator
+tamper cases (overlap config, invalid tier, n outside range, distinct-sentences violation,
+triplet/payload tier mismatch, manifest stats/counts/sampling, provenance), plus manifest-only
+tamper coverage for deterministic `strength_tiers_config`, `multi_pool_sizes`, exact
+`exhausted` (tier and per-n) and LLM tier `call_summary`, orphan IDs, `failure_records`,
+tier `exhausted`/`sentence_attempt_outcomes`, tier calls and top-level strength totals.
 
 Toy e2e evidence (1 anchor x 8 languages, replay LLM fixture, deterministic ops
 `punct_delete/sentence_delete/sentence_duplicate/num_swap`, LLM ops 4 test ops, tiers
@@ -226,3 +244,8 @@ Toy e2e evidence (1 anchor x 8 languages, replay LLM fixture, deterministic ops
   legacy rows remain byte/semantically unchanged, and validator keeps both schemas.
 - **Existing artifacts:** v1/v2 configs, datasets, exports, staging and evaluations were not
   modified; validation of them is part of the regression checks reported by the developer.
+- **Validator sentence-index helper:** the final-candidate sentence-index mapping used by the
+  deterministic `distinct_sentences` check is implemented as the same logic in the generator and
+  in `scripts/validate_triplets.py` (duplicated rather than an independent oracle); regression
+  tests cover both acceptance and same-sentence rejection but not an independent sentence
+  tokenizer implementation.

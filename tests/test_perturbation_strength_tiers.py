@@ -625,6 +625,211 @@ def _strength_e2e_patch():
     }
 
 
+def _zero_mode_patch(det_tiers, *, det_enabled=True, llm_tiers=None, llm_enabled=True):
+    return {
+        "multi_perturbation": {
+            "enabled": det_enabled, "strength_tiers": det_tiers,
+            "ops": list(DTEST_OPS), "seed": 13,
+        },
+        "llm_perturbation": {
+            "enabled": llm_enabled,
+            "strength_tiers": llm_tiers if llm_tiers is not None else {
+                "sparse": {"edits": [1, 2], "count": 0},
+                "medium": {"edits": [3, 3], "count": 0},
+            },
+            "ops": list(LLM_TEST_OPS_4), "seed": 13, "verify": True, "base_tier": "better",
+        },
+        "triplets": {
+            "source_roles": ["human", "better"], "positive_tiers": ["human", "better"],
+            "pairs_per_anchor": 4, "negatives_per_positive": 3,
+            "multi_negatives_per_positive": 0, "negative_ops": list(DTEST_OPS),
+        },
+    }
+
+
+def test_strength_zero_allocation_disabled_and_no_llm_datasets_validate(tmp_path, monkeypatch):
+    validator = _load_validator()
+    llm_fixture = _write_llm_replay_fixture(
+        tmp_path, anchors_n=1, ops=LLM_TEST_OPS_4, counts={"1": "all", "2": "all"}, verify=True,
+    )
+    zero_tiers = {"sparse": {"errors": [1, 2], "count": 0},
+                  "medium": {"errors": [3, 3], "count": 0, "distinct_sentences": True}}
+
+    # (a) enabled all-zero deterministic + LLM tiers: valid empty info/manifest and zero rows.
+    out_zero = _build_toy(
+        tmp_path, monkeypatch, anchors_n=1, fixture=llm_fixture, build_dir="out_zero",
+        patch=_zero_mode_patch(zero_tiers),
+    )
+    errs = validator.validate(out_zero)
+    assert errs == [], errs[:20]
+    m_zero = json.loads((out_zero / "manifest.json").read_text(encoding="utf-8"))
+    rows_zero = _jsonl(out_zero / "candidates.jsonl")
+    assert not [r for r in rows_zero if r["candidate_kind"] == "perturbed"]
+    assert not [r for r in rows_zero if r["candidate_kind"] == "llm_perturbed"]
+    assert m_zero["negatives"]["multi_perturbation"]["total_generated"] == 0
+    assert m_zero["negatives"]["llm_perturbation"]["total_generated"] == 0
+    for tname in ("sparse", "medium"):
+        for st in m_zero["negatives"]["multi_perturbation"]["per_tier"][tname]["by_n"].values():
+            assert st["generated"] == 0 and st["pool_sizes"] and st["by_lang"]
+        for st in m_zero["negatives"]["llm_perturbation"]["per_tier"][tname]["by_n"].values():
+            assert st["generated"] == 0 and st["pool_sizes"] and st["by_lang"]
+
+    # (b) non-divisible tier count => zero allocation for n=2 (deterministic + LLM).
+    one_tiers = {"sparse": {"errors": [1, 2], "count": 1}}
+    llm_one = {"sparse": {"edits": [1, 2], "count": 1}}
+    out_one = _build_toy(
+        tmp_path, monkeypatch, anchors_n=1, fixture=llm_fixture, build_dir="out_one",
+        patch=_zero_mode_patch(one_tiers, llm_tiers=llm_one),
+    )
+    errs = validator.validate(out_one)
+    assert errs == [], errs[:20]
+    m_one = json.loads((out_one / "manifest.json").read_text(encoding="utf-8"))
+    d_one = m_one["negatives"]["multi_perturbation"]["per_tier"]["sparse"]
+    l_one = m_one["negatives"]["llm_perturbation"]["per_tier"]["sparse"]
+    assert d_one["requested_by_n"] == {"1": 1, "2": 0}
+    assert l_one["requested_by_n"] == {"1": 1, "2": 0}
+    assert d_one["generated_by_n"].get("1", 0) == 1 and d_one["generated_by_n"].get("2", 0) == 0
+    assert l_one["generated_by_n"].get("1", 0) == 1 and l_one["generated_by_n"].get("2", 0) == 0
+    for st in (d_one["by_n"]["2"], l_one["by_n"]["2"]):
+        assert st["generated"] == 0 and st["attempts_total"] == 0
+        assert st["pool_sizes"] and st["by_lang"]
+
+    # (c) enabled deterministic + llm_perturbation.enabled=false (strength tiers configured).
+    out_off = _build_toy(
+        tmp_path, monkeypatch, anchors_n=1, fixture=llm_fixture, build_dir="out_llm_off",
+        patch=_zero_mode_patch(
+            {"sparse": {"errors": [1, 2], "count": 2}}, llm_enabled=False,
+            llm_tiers={"sparse": {"edits": [1, 2], "count": 2}},
+        ),
+    )
+    errs = validator.validate(out_off)
+    assert errs == [], errs[:20]
+    m_off = json.loads((out_off / "manifest.json").read_text(encoding="utf-8"))
+    l_off = m_off["negatives"]["llm_perturbation"]
+    assert l_off["mode"] == "strength_tiers" and l_off["total_generated"] == 0
+    assert all(st["disabled"] is True for st in l_off["per_n"].values())
+    rows_off = _jsonl(out_off / "candidates.jsonl")
+    assert not [r for r in rows_off if r["candidate_kind"] == "llm_perturbed"]
+
+    # (d) --no-llm=True with enabled strength tiers: no LLM rows/calls, valid manifest/stats.
+    out_nollm = _build_toy(
+        tmp_path, monkeypatch, anchors_n=1, fixture=None, no_llm=True, build_dir="out_strength_nollm",
+        patch=_zero_mode_patch(
+            {"sparse": {"errors": [1, 2], "count": 2}},
+            llm_tiers={"sparse": {"edits": [1, 2], "count": 1}},
+        ),
+    )
+    errs = validator.validate(out_nollm)
+    assert errs == [], errs[:20]
+    m_nl = json.loads((out_nollm / "manifest.json").read_text(encoding="utf-8"))
+    usage_nl = json.loads((out_nollm / "usage.json").read_text(encoding="utf-8"))
+    assert not [c for c in (usage_nl.get("calls") or []) if c.get("kind") in ("llm_perturb", "llm_perturb_verify")]
+    rows_nl = _jsonl(out_nollm / "candidates.jsonl")
+    assert not [r for r in rows_nl if r["candidate_kind"] == "llm_perturbed"]
+    l_nl = m_nl["negatives"]["llm_perturbation"]
+    assert l_nl["no_llm"] is True and l_nl["total_generated"] == 0
+    assert all(st["disabled"] is True for st in l_nl["per_n"].values())
+    assert any(r["candidate_kind"] == "perturbed" for r in rows_nl)
+
+    # (e) deterministic strength disabled (enabled=false): valid empty stats, no rows.
+    out_det_off = _build_toy(
+        tmp_path, monkeypatch, anchors_n=1, fixture=llm_fixture, build_dir="out_det_off",
+        patch=_zero_mode_patch(
+            {"sparse": {"errors": [1, 2], "count": 2}}, det_enabled=False,
+            llm_tiers={"sparse": {"edits": [1, 2], "count": 0}}, llm_enabled=False,
+        ),
+    )
+    errs = validator.validate(out_det_off)
+    assert errs == [], errs[:20]
+    m_doff = json.loads((out_det_off / "manifest.json").read_text(encoding="utf-8"))
+    assert m_doff["negatives"]["multi_perturbation"]["enabled"] is False
+    assert m_doff["negatives"]["multi_perturbation"]["total_generated"] == 0
+    assert all(st["generated"] == 0 and st["attempts_total"] == 0
+               for st in m_doff["negatives"]["multi_perturbation"]["per_n"].values())
+
+
+def test_strength_manifest_only_tamper_fields_rejected(tmp_path, monkeypatch):
+    validator = _load_validator()
+    fixture = _write_llm_replay_fixture(
+        tmp_path, anchors_n=1, ops=LLM_TEST_OPS_4, counts={"1": "all", "2": "all", "3": "all"}, verify=True,
+    )
+    out = _build_toy(
+        tmp_path, monkeypatch, anchors_n=1, fixture=fixture, build_dir="out_manifest_tamper",
+        patch=_strength_e2e_patch(),
+    )
+    assert validator.validate(out) == []
+
+    def _mut_manifest(name, mutate, match):
+        d = tmp_path / name
+        shutil.copytree(out, d)
+        m = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+        mutate(m)
+        (d / "manifest.json").write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+        errs = validator.validate(d)
+        assert any(match in e for e in errs), (name, match, errs[:12])
+
+    def _mneg(m):
+        return m["negatives"]["multi_perturbation"]
+
+    def _lneg(m):
+        return m["negatives"]["llm_perturbation"]
+
+    # Deterministic strength manifest-only fields.
+    _mut_manifest("tamper_det_top_cfg", lambda m: m["negatives"]["strength_tiers_config"]["sparse"].update({"count": 999}),
+                  "negatives.strength_tiers_config")
+    _mut_manifest("tamper_det_nested_cfg",
+                  lambda m: _mneg(m)["strength_tiers_config"]["sparse"].update({"count": 999}),
+                  "strength_tiers_config")
+    _mut_manifest("tamper_det_mpool", lambda m: m["negatives"]["multi_pool_sizes"]["fr"]["human"].update({"total": 999}),
+                  "multi_pool_sizes")
+    _mut_manifest("tamper_det_tier_exhausted",
+                  lambda m: _mneg(m)["per_tier"]["sparse"].update({"exhausted": True}),
+                  "exhausted")
+    _mut_manifest("tamper_det_n_exhausted",
+                  lambda m: _mneg(m)["per_tier"]["sparse"]["by_n"]["1"].update({"exhausted": True}),
+                  "exhausted")
+
+    # LLM strength manifest-only fields (previously accepted by validator).
+    _mut_manifest("tamper_llm_cs_edits",
+                  lambda m: _lneg(m)["per_tier"]["sparse"]["call_summary"].update(
+                      {"accepted_row_edits": _lneg(m)["per_tier"]["sparse"]["call_summary"]["accepted_row_edits"] + 1}),
+                  "call_summary")
+    _mut_manifest("tamper_llm_cs_orphan",
+                  lambda m: _lneg(m)["per_tier"]["sparse"]["call_summary"].update(
+                      {"orphaned_accepted_calls": _lneg(m)["per_tier"]["sparse"]["call_summary"]["orphaned_accepted_calls"] + 1}),
+                  "call_summary")
+    _mut_manifest("tamper_llm_tier_orphan_ids",
+                  lambda m: _lneg(m)["per_tier"]["sparse"]["orphaned_request_ids"].append("fake:orphan"),
+                  "orphaned_request_ids")
+    _mut_manifest("tamper_llm_failure_records",
+                  lambda m: _lneg(m)["per_tier"]["sparse"].update(
+                      {"failure_records": _lneg(m)["per_tier"]["sparse"]["failure_records"] + 1}),
+                  "failure_records")
+    _mut_manifest("tamper_llm_tier_exhausted",
+                  lambda m: _lneg(m)["per_tier"]["sparse"].update(
+                      {"exhausted": not _lneg(m)["per_tier"]["sparse"]["exhausted"]}),
+                  "exhausted")
+    _mut_manifest("tamper_llm_sentence_outcomes",
+                  lambda m: _lneg(m)["per_tier"]["sparse"]["sentence_attempt_outcomes"].update({"bogus": 1}),
+                  "sentence_attempt_outcomes")
+    _mut_manifest("tamper_llm_total_requested",
+                  lambda m: _lneg(m).update({"total_requested": _lneg(m)["total_requested"] + 1}),
+                  "total_requested")
+    _mut_manifest("tamper_llm_total_shortfall",
+                  lambda m: _lneg(m).update({"total_shortfall": _lneg(m)["total_shortfall"] + 1}),
+                  "total_shortfall")
+    _mut_manifest("tamper_llm_attempts",
+                  lambda m: _lneg(m).update({"attempts_total": _lneg(m)["attempts_total"] + 1}),
+                  "attempts_total")
+    _mut_manifest("tamper_llm_verify_attempts",
+                  lambda m: _lneg(m).update({"verify_attempts_total": _lneg(m)["verify_attempts_total"] + 1}),
+                  "verify_attempts_total")
+    _mut_manifest("tamper_llm_tier_calls",
+                  lambda m: _lneg(m)["per_tier"]["sparse"]["llm_calls"].update(
+                      {"requests": _lneg(m)["per_tier"]["sparse"]["llm_calls"]["requests"] + 1}),
+                  "llm_calls")
+
+
 def test_strength_tiers_e2e_triplets_manifest_report_reader_validator_and_tamper(tmp_path, monkeypatch):
     fixture = _write_llm_replay_fixture(
         tmp_path, anchors_n=1, ops=LLM_TEST_OPS_4, counts={"1": "all", "2": "all", "3": "all"}, verify=True,
