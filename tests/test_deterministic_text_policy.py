@@ -563,8 +563,11 @@ def test_text_policy_truncate_composition_multiseed_and_whitespace_regressions(
     #    would merge with the previous sentence (seed 0, en:third-article:...truncate+case_error).
     # 2) sentence_duplicate before sentence_truncate leaves the removed clause alive in the
     #    duplicate copy (seed 1, en:third-article:...duplicate+truncate).
-    # Validate all-default-ops toys for multiple seeds (not just seed 13).
-    for seed in (0, 1, 7, 13, 42):
+    # 3) sentence_duplicate before parenthetical_delete leaves the parenthetical alive in the
+    #    duplicate copy (seed 6, en:third-article:fr:...duplicate+parenthetical_delete).
+    # Validate all-default-ops toys across a broader seed range (0..10 plus 13, 42).
+    out_seed6 = None
+    for seed in sorted(set(range(0, 11)) | {13, 42}):
         out = _build_toy(
             tmp_path, monkeypatch, anchors_n=3, no_llm=True,
             build_dir=f"out_multi_seed_{seed}", patch=_multi_patch(all_ops, seed, 120),
@@ -591,6 +594,39 @@ def test_text_policy_truncate_composition_multiseed_and_whitespace_regressions(
             trunc = next(e for e in row["annotations"]["errors"] if e["perturbation"] == "sentence_truncate")
             assert dup["span_text"] in row["candidate_text"]
             assert trunc["removed_text"] in dup["span_text"]
+        if seed == 6:
+            row = next(
+                r for r in multi
+                if r["record_id"]
+                == "en:third-article:fr:human:multi_3_sentence_duplicate+parenthetical_delete"
+            )
+            dup = next(e for e in row["annotations"]["errors"] if e["perturbation"] == "sentence_duplicate")
+            paren = next(
+                e for e in row["annotations"]["errors"] if e["perturbation"] == "parenthetical_delete"
+            )
+            assert paren["removed_text"] in dup["span_text"]
+            assert dup["span_text"] in row["candidate_text"]
+            # The deleted parenthetical survives exactly once in the duplicated copy.
+            assert row["candidate_text"].count(paren["removed_text"]) == 1
+            out_seed6 = out
+    assert out_seed6 is not None
+
+    # Hash-resynced metadata tamper on the duplicate+parenthetical row must still reject an
+    # unrelated parenthetical deletion declaration.
+    d_tamper = _copy(out_seed6, tmp_path / "tamper_seed6_duplicate_parenthetical")
+    rs = _jsonl(d_tamper / "candidates.jsonl")
+    for r in rs:
+        if r["record_id"] == "en:third-article:fr:human:multi_3_sentence_duplicate+parenthetical_delete":
+            err = next(
+                e for e in r["annotations"]["errors"] if e["perturbation"] == "parenthetical_delete"
+            )
+            err["removed_text"] = "(which uses several large machines in the factory)"
+            break
+    _write_jsonl(d_tamper / "candidates.jsonl", rs)
+    _resync(d_tamper)
+    tamper_errs = validator.validate(d_tamper)
+    assert any("strict parenthetical_delete removed_text" in e for e in tamper_errs), tamper_errs[:10]
+    assert not any("sha256" in e.lower() or "hash mismatch" in e.lower() for e in tamper_errs)
 
     # 3) Whitespace-inclusive restoration: truncate + word_drop and truncate +
     #    parenthetical_delete applied after truncate inside the kept prefix must reconstruct the
@@ -873,6 +909,24 @@ def test_text_policy_multirow_grounding_and_char_typo_boundary_tamper(tmp_path, 
     _expect_multi_row(
         "tamper_multi_sentence_truncate_original", trunc_row,
         lambda r: _err_for(r, "sentence_truncate").update({"original_span_text": fab_orig}),
+        "strict sentence_truncate original_span_text/removed_text not grounded",
+    )
+
+    # Appending an arbitrary benign strict suffix to the real kept prefix must not be accepted
+    # via normalized kept-prefix containment.
+    trunc_err = _err_for(trunc_row, "sentence_truncate")
+    real_orig = str(trunc_err.get("original_span_text") or "")
+    real_removed = str(trunc_err.get("removed_text") or "")
+    assert real_orig.endswith(real_removed)
+    prefix = real_orig[: len(real_orig) - len(real_removed)]
+    fake_suffix = "and the committee later published several detailed reports about production costs."
+    fake_orig = prefix + fake_suffix
+    assert is_strict_prose_sentence(fake_orig, min_words=14), fake_orig
+    _expect_multi_row(
+        "tamper_multi_sentence_truncate_suffix_fabrication", trunc_row,
+        lambda r: _err_for(r, "sentence_truncate").update(
+            {"original_span_text": fake_orig, "removed_text": fake_suffix}
+        ),
         "strict sentence_truncate original_span_text/removed_text not grounded",
     )
 

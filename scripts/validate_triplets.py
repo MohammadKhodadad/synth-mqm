@@ -363,23 +363,57 @@ def _check_text_policy_strict(
     problems: list[str] = []
     base_s = base if isinstance(base, str) else ""
     cand_s = cand if isinstance(cand, str) else ""
-    base_changed: list[str] = []
-    cand_changed: list[str] = []
-    if base_s != cand_s:
-        sm = difflib.SequenceMatcher(None, base_s, cand_s, autojunk=False)
+
+    def _diff_changed(a: str, b: str) -> tuple[list[str], list[str]]:
+        a_changed: list[str] = []
+        b_changed: list[str] = []
+        if a == b:
+            return a_changed, b_changed
+        sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
         for tag, i1, i2, j1, j2 in sm.get_opcodes():
             if tag != "equal":
-                base_changed.append(base_s[i1:i2])
-                cand_changed.append(cand_s[j1:j2])
+                a_changed.append(a[i1:i2])
+                b_changed.append(b[j1:j2])
         # Token-level diff catches repeated-substring cases where char-level alignment hides a
         # deletion behind a later insertion (e.g. word_drop + sentence_duplicate).
-        bt, ct = base_s.split(), cand_s.split()
-        if bt != ct:
-            tsm = difflib.SequenceMatcher(None, bt, ct, autojunk=False)
+        at, bt = a.split(), b.split()
+        if at != bt:
+            tsm = difflib.SequenceMatcher(None, at, bt, autojunk=False)
             for tag, i1, i2, j1, j2 in tsm.get_opcodes():
                 if tag != "equal":
-                    base_changed.append(" ".join(bt[i1:i2]))
-                    cand_changed.append(" ".join(ct[j1:j2]))
+                    a_changed.append(" ".join(at[i1:i2]))
+                    b_changed.append(" ".join(bt[j1:j2]))
+        return a_changed, b_changed
+
+    base_changed, cand_changed = _diff_changed(base_s, cand_s)
+    # Deletion ops may run after sentence_duplicate; deleting a phrase from the original copy
+    # leaves the phrase in the duplicated copy, hiding the change from base->candidate counts and
+    # diffs. Reverse the duplicate insertion using its same-row gold span to get a normalization
+    # candidate for grounding deletions (and char_typo originals).
+    norm_cand_s: str | None = None
+    norm_base_changed: list[str] = []
+    norm_cand_changed: list[str] = []
+    dup_err = next(
+        (
+            e for e in errs
+            if isinstance(e, dict) and e.get("perturbation") == "sentence_duplicate"
+        ),
+        None,
+    )
+    if dup_err is not None:
+        ds, de = dup_err.get("span_start"), dup_err.get("span_end")
+        dspan = dup_err.get("span_text")
+        if (
+            isinstance(ds, int) and not isinstance(ds, bool)
+            and isinstance(de, int) and not isinstance(de, bool)
+            and isinstance(dspan, str) and dspan
+            and 0 <= ds < de <= len(cand_s) and cand_s[ds:de] == dspan
+        ):
+            remove_start = ds - 1 if ds > 0 and cand_s[ds - 1] == " " else ds
+            normalized = cand_s[:remove_start] + cand_s[de:]
+            if normalized != cand_s:
+                norm_cand_s = normalized
+                norm_base_changed, norm_cand_changed = _diff_changed(base_s, norm_cand_s)
 
     def _in_segments(txt: str, segs: list[str]) -> bool:
         if not txt:
@@ -393,7 +427,13 @@ def _check_text_policy_strict(
         stripped = text.strip() or text
         if text not in base_s and stripped not in base_s:
             return "not found in base_text"
-        changed = _in_segments(text, base_changed) or base_s.count(stripped) > cand_s.count(stripped)
+        targets = [(cand_s, base_changed, cand_changed)]
+        if norm_cand_s is not None:
+            targets.append((norm_cand_s, norm_base_changed, norm_cand_changed))
+        changed = any(
+            _in_segments(text, bc) or base_s.count(stripped) > tc.count(stripped)
+            for tc, bc, _ in targets
+        )
         if not changed:
             return "not consistent with base_text -> candidate_text change"
         return None
@@ -403,7 +443,14 @@ def _check_text_policy_strict(
             return "missing/non-string"
         if text not in base_s:
             return "not found in base_text"
-        if not (_in_segments(text, base_changed) or base_s.count(text) > cand_s.count(text)):
+        targets = [(cand_s, base_changed, cand_changed)]
+        if norm_cand_s is not None:
+            targets.append((norm_cand_s, norm_base_changed, norm_cand_changed))
+        changed = any(
+            _in_segments(text, bc) or base_s.count(text) > tc.count(text)
+            for tc, bc, _ in targets
+        )
+        if not changed:
             return "not consistent with base_text -> candidate_text change"
         return None
 
@@ -688,11 +735,13 @@ def _check_text_policy_strict(
                     base_grounded = orig in base_s
                     if not base_grounded:
                         # Punctuation deletions before truncate can merge base sentences (e.g. the
-                        # escaped period between two sentences), so normalized kept prefix may be a
-                        # substring of normalized base_text.
-                        kept_norm = _norm_words(kept)
+                        # escaped period between two sentences), so the normalized full original
+                        # sentence (kept prefix + removed suffix) may be a substring of normalized
+                        # base_text. Requiring the full original (not only the kept prefix) blocks
+                        # appending an arbitrary fabricated suffix to a real kept prefix.
+                        orig_norm = _norm_words(orig)
                         base_norm = _norm_words(base_s)
-                        if kept_norm and kept_norm in base_norm:
+                        if orig_norm and orig_norm in base_norm:
                             base_grounded = True
                     if not base_grounded:
                         # Earlier composed ops may edit the kept prefix; require a base sentence
