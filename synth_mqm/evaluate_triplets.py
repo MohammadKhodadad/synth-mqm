@@ -66,6 +66,7 @@ DEFAULT_EVALUATION_CONFIG: dict[str, Any] = {
 ALLOWED_EVALUATION_STRATA = (
     "source_role", "positive_tier", "negative_complexity", "source_lang", "target_lang", "negative_op",
     "anchor_id", "direction", "rtt_type", "rtt_hops", "rtt_density_tier", "rtt_segment_count",
+    "perturbation_tier",
 )
 
 
@@ -1092,6 +1093,7 @@ def evaluate_triplet_dataset(
             "rtt_pivot_chain": rtt_chain_meta, "rtt_pivot": rtt_pivot_meta,
             "rtt_density_tier": rtt_density_meta, "rtt_segment_count": rtt_segment_count_meta,
             "rtt_selection_plan_id": rtt_plan_id_meta,
+            "perturbation_tier": t.get("perturbation_tier"),
             "source_lang": t.get("source_lang"), "target_lang": t.get("target_lang"),
             "source_role": t.get("source_role"), "positive_tier": t.get("positive_tier"),
             "negative_op": t.get("negative_op"), "negative_record_id": t.get("negative_record_id"),
@@ -1248,6 +1250,9 @@ def evaluate_triplet_dataset(
     by_rtt_segment_count = group_triplet_table(
         [r for r in trip_rows if r.get("rtt_segment_count") is not None], ["rtt_segment_count"]
     )
+    by_perturbation_tier = group_triplet_table(
+        [r for r in trip_rows if r.get("perturbation_tier") is not None], ["perturbation_tier"]
+    )
     by_neg_error_count = group_triplet_table(
         [r for r in trip_rows if r.get("negative_injected_error_count") is not None],
         ["negative_injected_error_count"],
@@ -1328,6 +1333,7 @@ def evaluate_triplet_dataset(
             "by_rtt_pivot": by_rtt_pivot,
             "by_rtt_density_tier": by_rtt_density_tier,
             "by_rtt_segment_count": by_rtt_segment_count,
+            "by_perturbation_tier": by_perturbation_tier,
             "by_negative_injected_error_count": by_neg_error_count,
             "by_source_lang": by_src,
             "by_target_lang": by_tgt,
@@ -1934,6 +1940,12 @@ def triplet_summary_to_markdown(summary: dict[str, Any]) -> str:
         if tr.get("by_rtt_segment_count"):
             lines.append(_triplet_table(tr["by_rtt_segment_count"], ["rtt_segment_count"], ["rtt_segment_count"]))
             lines.append("")
+    if tr.get("by_perturbation_tier"):
+        lines.append("")
+        lines.append("### Perturbation strength tiers (pending audit / gold negatives by tier)")
+        lines.append("")
+        lines.append(_triplet_table(tr["by_perturbation_tier"], ["perturbation_tier"], ["perturbation_tier"]))
+        lines.append("")
     lines.append("")
     lines.append("### By negative error count (injected errors)")
     lines.append("")

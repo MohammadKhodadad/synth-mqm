@@ -48,12 +48,6 @@
   },
   "multi_perturbation": {
     "enabled": true,
-    "counts": {
-      "1": "all",
-      "2": 1000,
-      "3": 500,
-      "4": 250
-    },
     "ops": [
       "char_typo",
       "word_drop",
@@ -70,14 +64,35 @@
       "parenthetical_delete",
       "unrelated_insert"
     ],
-    "seed": 13
+    "seed": 13,
+    "strength_tiers": {
+      "sparse": {
+        "errors": [
+          1,
+          2
+        ],
+        "count": 1000
+      },
+      "medium": {
+        "errors": [
+          3,
+          5
+        ],
+        "count": 600,
+        "distinct_sentences": true
+      },
+      "heavy": {
+        "errors": [
+          6,
+          8
+        ],
+        "count": 300,
+        "distinct_sentences": true
+      }
+    }
   },
   "llm_perturbation": {
     "enabled": true,
-    "counts": {
-      "1": 140,
-      "2": 70
-    },
     "base_tier": "better",
     "ops": [
       "negation",
@@ -103,7 +118,30 @@
       "conjunction_substitution"
     ],
     "seed": 13,
-    "verify": true
+    "verify": true,
+    "strength_tiers": {
+      "sparse": {
+        "edits": [
+          1,
+          2
+        ],
+        "count": 80
+      },
+      "medium": {
+        "edits": [
+          3,
+          5
+        ],
+        "count": 40
+      },
+      "heavy": {
+        "edits": [
+          6,
+          8
+        ],
+        "count": 20
+      }
+    }
   },
   "rtt_perturbation": {
     "enabled": true,

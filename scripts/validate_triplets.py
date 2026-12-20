@@ -75,7 +75,7 @@ from synth_mqm.llm_perturb import (  # noqa: E402
     validate_llm_perturb_payload,
 )
 from synth_mqm.llm_perturb import levenshtein_ratio as llm_levenshtein_ratio  # noqa: E402
-from synth_mqm.perturb import PERTURBATIONS, word_count  # noqa: E402
+from synth_mqm.perturb import PERTURBATIONS, split_sentences, word_count  # noqa: E402
 from synth_mqm.pipeline import PERTURB_PROMPT_VERSION  # noqa: E402
 from synth_mqm.rtt_perturb import (  # noqa: E402
     RTT_ALLOWED_HOPS,
@@ -110,6 +110,7 @@ TRUNCATE_OPS = {"sentence_truncate"}
 ALLOWED_EVAL_STRATA = (
     "source_role", "positive_tier", "negative_complexity", "source_lang", "target_lang", "negative_op",
     "anchor_id", "direction", "rtt_type", "rtt_hops", "rtt_density_tier", "rtt_segment_count",
+    "perturbation_tier",
 )
 CANDIDATE_GROUPS = (
     "positive",
@@ -404,6 +405,72 @@ def _counts_pool_sizes(
                 "base_rows": len(ss), "min": ss[0], "median": ss[len(ss) // 2], "max": ss[-1], "total": sum(ss),
             }
     return out
+
+
+def _allocate_strength_count(count: int, lo: int, hi: int) -> dict[int, int]:
+    k = int(hi) - int(lo) + 1
+    base, rem = divmod(int(count), k)
+    return {n: int(base + (1 if idx < rem else 0)) for idx, n in enumerate(range(int(lo), int(hi) + 1))}
+
+
+def _strength_targets(tiers: dict[str, dict[str, Any]], *, key: str) -> dict[str, dict[int, int]]:
+    out: dict[str, dict[int, int]] = {}
+    for name, tier in tiers.items():
+        lo, hi = int(tier[key][0]), int(tier[key][1])
+        out[str(name)] = _allocate_strength_count(int(tier["count"]), lo, hi)
+    return out
+
+
+def _validate_strength_tier_name_v(name: Any, *, prefix: str, errors: list[str]) -> str | None:
+    if not isinstance(name, str) or not name or name != name.strip() or any(ch.isspace() for ch in name):
+        errors.append(f"manifest {prefix} strength_tiers tier name invalid: {name!r}")
+        return None
+    return name
+
+
+def _validate_strength_ranges_v(
+    ranges: list[tuple[str, int, int]], *, prefix: str, errors: list[str],
+) -> None:
+    ordered = sorted(ranges, key=lambda r: (r[1], r[2], r[0]))
+    for prev, cur in zip(ordered, ordered[1:], strict=False):
+        if cur[1] <= prev[2]:
+            errors.append(
+                f"manifest {prefix} strength_tiers ranges must be pairwise disjoint; tier {cur[0]!r} "
+                f"[{cur[1]}, {cur[2]}] overlaps tier {prev[0]!r} [{prev[1]}, {prev[2]}]"
+            )
+
+
+def _error_sentence_indexes_v(final_text: str, errors: list[dict[str, Any]]) -> list[int | None]:
+    sentences = split_sentences(final_text)
+    out: list[int | None] = []
+    for err in errors:
+        s, e = int(err.get("span_start", 0)), int(err.get("span_end", 0))
+        idx: int | None = None
+        if e > s:
+            hits = [i for i, sent in enumerate(sentences) if int(sent.start) < e and s < int(sent.end)]
+            if len(hits) == 1:
+                idx = hits[0]
+        else:
+            for i, sent in enumerate(sentences):
+                if int(sent.start) <= s < int(sent.end):
+                    idx = i
+                    break
+            if idx is None:
+                for i, sent in enumerate(sentences):
+                    if int(sent.start) <= s <= int(sent.end):
+                        idx = i
+                        break
+        out.append(idx)
+    return out
+
+
+def _errors_distinct_sentences_v(final_text: str, errors: list[dict[str, Any]]) -> bool:
+    if not errors:
+        return False
+    idxs = _error_sentence_indexes_v(final_text, errors)
+    if any(i is None for i in idxs):
+        return False
+    return len(set(idxs)) == len(idxs)
 
 
 def _check_llm_error_semantics(rid: str, raw_op: str, cand: str, err: dict[str, Any]) -> list[str]:
@@ -1287,11 +1354,79 @@ def validate(dataset_dir: Path) -> list[str]:
             errors.append("manifest config.multi_perturbation.ops must not contain untranslated_insert")
     if mcfg.get("seed") is not None and (not isinstance(mcfg.get("seed"), int) or isinstance(mcfg.get("seed"), bool)):
         errors.append("manifest config.multi_perturbation.seed must be an integer")
-    counts_mode = isinstance(mcfg.get("counts"), dict)
+    m_strength_mode = "strength_tiers" in mcfg
+    m_strength_cfg: dict[str, dict[str, Any]] | None = None
+    counts_mode = isinstance(mcfg.get("counts"), dict) and not m_strength_mode
     counts_valid: dict[str, Any] | None = None
     mcount = 0
     mmin, mmax = 2, 3
-    if counts_mode:
+    if m_strength_mode:
+        bad_mskeys = sorted(set(mcfg) - {"enabled", "strength_tiers", "ops", "seed"})
+        if bad_mskeys:
+            errors.append(f"manifest config.multi_perturbation strength_tiers mode has unexpected key(s): {bad_mskeys}")
+        if list(neg_ops_cfg) != list(mops_cfg):
+            errors.append(
+                "manifest config.triplets.negative_ops must equal multi_perturbation.ops in strength-tier mode"
+            )
+        st_raw = mcfg.get("strength_tiers")
+        if not isinstance(st_raw, dict) or not st_raw:
+            errors.append("manifest config.multi_perturbation.strength_tiers must be a non-empty object")
+        else:
+            m_strength_cfg = {}
+            st_ranges: list[tuple[str, int, int]] = []
+            for tname_raw, tval in st_raw.items():
+                tname = _validate_strength_tier_name_v(tname_raw, prefix="config.multi_perturbation", errors=errors)
+                if tname is None:
+                    continue
+                if not isinstance(tval, dict):
+                    errors.append(f"manifest config.multi_perturbation.strength_tiers[{tname!r}] must be an object")
+                    continue
+                bad_tk = sorted(set(tval) - {"errors", "count", "distinct_sentences"})
+                if bad_tk:
+                    errors.append(
+                        f"manifest config.multi_perturbation.strength_tiers[{tname!r}] has unknown key(s): {bad_tk}"
+                    )
+                if "errors" not in tval or "count" not in tval:
+                    errors.append(
+                        f"manifest config.multi_perturbation.strength_tiers[{tname!r}] requires errors and count"
+                    )
+                    continue
+                er = tval.get("errors")
+                if not isinstance(er, list) or len(er) != 2 or any(
+                    not isinstance(x, int) or isinstance(x, bool) for x in er
+                ):
+                    errors.append(
+                        f"manifest config.multi_perturbation.strength_tiers[{tname!r}].errors must be two integers"
+                    )
+                    continue
+                elo, ehi = int(er[0]), int(er[1])
+                if not (1 <= elo <= ehi <= len(mops_cfg)):
+                    errors.append(
+                        f"manifest config.multi_perturbation.strength_tiers[{tname!r}].errors must satisfy "
+                        f"1 <= lo <= hi <= len(ops)={len(mops_cfg)}, got {er!r}"
+                    )
+                    continue
+                cnt = tval.get("count")
+                if not isinstance(cnt, int) or isinstance(cnt, bool) or cnt < 0:
+                    errors.append(
+                        f"manifest config.multi_perturbation.strength_tiers[{tname!r}].count must be an integer >= 0"
+                    )
+                    continue
+                ds = tval.get("distinct_sentences", False)
+                if not isinstance(ds, bool):
+                    errors.append(
+                        f"manifest config.multi_perturbation.strength_tiers[{tname!r}].distinct_sentences must be boolean"
+                    )
+                    continue
+                m_strength_cfg[tname] = {
+                    "errors": [elo, ehi], "count": int(cnt), "distinct_sentences": bool(ds),
+                }
+                st_ranges.append((tname, elo, ehi))
+            _validate_strength_ranges_v(st_ranges, prefix="config.multi_perturbation", errors=errors)
+            if m_strength_cfg != st_raw:
+                if isinstance(st_raw, dict) and not bad_mskeys and st_ranges:
+                    errors.append("manifest config.multi_perturbation.strength_tiers is not canonical normalized form")
+    elif counts_mode:
         bad_ckey = sorted(set(mcfg) - {"enabled", "counts", "ops", "seed"})
         if bad_ckey:
             errors.append(f"manifest config.multi_perturbation counts mode has unexpected key(s): {bad_ckey}")
@@ -1343,6 +1478,8 @@ def validate(dataset_dir: Path) -> list[str]:
     llm_verify_explicit = False
     llm_ops_cfg: list[str] = list(LLM_OPS.keys())
     llm_counts_valid: dict[str, Any] | None = None
+    llm_strength_mode = False
+    llm_strength_cfg: dict[str, dict[str, Any]] | None = None
     llm_base_tier = "better"
     llm_base_tier_explicit = False
     if lcfg is not None:
@@ -1350,7 +1487,7 @@ def validate(dataset_dir: Path) -> list[str]:
             errors.append("manifest config.llm_perturbation must be an object")
             lcfg = {}
         else:
-            bad_lkeys = sorted(set(lcfg) - {"enabled", "counts", "ops", "seed", "verify", "base_tier"})
+            bad_lkeys = sorted(set(lcfg) - {"enabled", "counts", "strength_tiers", "ops", "seed", "verify", "base_tier"})
             if bad_lkeys:
                 errors.append(f"manifest config.llm_perturbation has unknown key(s): {bad_lkeys}")
             llm_base_tier_explicit = "base_tier" in lcfg
@@ -1396,31 +1533,85 @@ def validate(dataset_dir: Path) -> list[str]:
                 not isinstance(lcfg.get("seed"), int) or isinstance(lcfg.get("seed"), bool)
             ):
                 errors.append("manifest config.llm_perturbation.seed must be an integer or null")
-            lcraw = lcfg.get("counts")
-            if lcraw is None:
-                if llm_enabled:
-                    errors.append("manifest config.llm_perturbation.enabled=true requires non-empty counts")
-            elif not isinstance(lcraw, dict):
-                errors.append("manifest config.llm_perturbation.counts must be an object")
+            llm_strength_mode = "strength_tiers" in lcfg
+            if llm_strength_mode:
+                if "counts" in lcfg:
+                    errors.append("manifest config.llm_perturbation strength_tiers cannot be combined with counts")
+                lst_raw = lcfg.get("strength_tiers")
+                if not isinstance(lst_raw, dict) or not lst_raw:
+                    errors.append("manifest config.llm_perturbation.strength_tiers must be a non-empty object")
+                else:
+                    llm_strength_cfg = {}
+                    lst_ranges: list[tuple[str, int, int]] = []
+                    for tname_raw, tval in lst_raw.items():
+                        tname = _validate_strength_tier_name_v(tname_raw, prefix="config.llm_perturbation", errors=errors)
+                        if tname is None:
+                            continue
+                        if not isinstance(tval, dict):
+                            errors.append(f"manifest config.llm_perturbation.strength_tiers[{tname!r}] must be an object")
+                            continue
+                        bad_tk = sorted(set(tval) - {"edits", "count"})
+                        if bad_tk:
+                            errors.append(
+                                f"manifest config.llm_perturbation.strength_tiers[{tname!r}] has unknown key(s): {bad_tk}"
+                            )
+                        if "edits" not in tval or "count" not in tval:
+                            errors.append(
+                                f"manifest config.llm_perturbation.strength_tiers[{tname!r}] requires edits and count"
+                            )
+                            continue
+                        er = tval.get("edits")
+                        if not isinstance(er, list) or len(er) != 2 or any(
+                            not isinstance(x, int) or isinstance(x, bool) for x in er
+                        ):
+                            errors.append(
+                                f"manifest config.llm_perturbation.strength_tiers[{tname!r}].edits must be two integers"
+                            )
+                            continue
+                        elo, ehi = int(er[0]), int(er[1])
+                        if not (1 <= elo <= ehi <= len(llm_ops_cfg)):
+                            errors.append(
+                                f"manifest config.llm_perturbation.strength_tiers[{tname!r}].edits must satisfy "
+                                f"1 <= lo <= hi <= len(ops)={len(llm_ops_cfg)}, got {er!r}"
+                            )
+                            continue
+                        cnt = tval.get("count")
+                        if not isinstance(cnt, int) or isinstance(cnt, bool) or cnt < 0:
+                            errors.append(
+                                f"manifest config.llm_perturbation.strength_tiers[{tname!r}].count must be an integer >= 0"
+                            )
+                            continue
+                        llm_strength_cfg[tname] = {"edits": [elo, ehi], "count": int(cnt)}
+                        lst_ranges.append((tname, elo, ehi))
+                    _validate_strength_ranges_v(lst_ranges, prefix="config.llm_perturbation", errors=errors)
+                    if llm_strength_cfg != lst_raw and lst_ranges:
+                        errors.append("manifest config.llm_perturbation.strength_tiers is not canonical normalized form")
             else:
-                if llm_enabled and not lcraw:
-                    errors.append("manifest config.llm_perturbation.enabled=true requires non-empty counts")
-                llm_counts_valid = {}
-                for lck, lcv in lcraw.items():
-                    if not isinstance(lck, str) or not lck.isdigit() or int(lck) < 1 or str(int(lck)) != lck:
-                        errors.append(f"manifest config.llm_perturbation.counts key {lck!r} invalid")
-                        continue
-                    if int(lck) > len(llm_ops_cfg):
-                        errors.append(
-                            f"manifest config.llm_perturbation.counts key {lck!r} exceeds len(ops)={len(llm_ops_cfg)}"
-                        )
-                        continue
-                    if lcv == "all":
-                        llm_counts_valid[str(int(lck))] = "all"
-                    elif isinstance(lcv, int) and not isinstance(lcv, bool) and lcv >= 0:
-                        llm_counts_valid[str(int(lck))] = int(lcv)
-                    else:
-                        errors.append(f"manifest config.llm_perturbation.counts[{lck!r}] value invalid: {lcv!r}")
+                lcraw = lcfg.get("counts")
+                if lcraw is None:
+                    if llm_enabled:
+                        errors.append("manifest config.llm_perturbation.enabled=true requires non-empty counts or strength_tiers")
+                elif not isinstance(lcraw, dict):
+                    errors.append("manifest config.llm_perturbation.counts must be an object")
+                else:
+                    if llm_enabled and not lcraw:
+                        errors.append("manifest config.llm_perturbation.enabled=true requires non-empty counts or strength_tiers")
+                    llm_counts_valid = {}
+                    for lck, lcv in lcraw.items():
+                        if not isinstance(lck, str) or not lck.isdigit() or int(lck) < 1 or str(int(lck)) != lck:
+                            errors.append(f"manifest config.llm_perturbation.counts key {lck!r} invalid")
+                            continue
+                        if int(lck) > len(llm_ops_cfg):
+                            errors.append(
+                                f"manifest config.llm_perturbation.counts key {lck!r} exceeds len(ops)={len(llm_ops_cfg)}"
+                            )
+                            continue
+                        if lcv == "all":
+                            llm_counts_valid[str(int(lck))] = "all"
+                        elif isinstance(lcv, int) and not isinstance(lcv, bool) and lcv >= 0:
+                            llm_counts_valid[str(int(lck))] = int(lcv)
+                        else:
+                            errors.append(f"manifest config.llm_perturbation.counts[{lck!r}] value invalid: {lcv!r}")
     elif new_llm_schema:
         errors.append("manifest config.llm_perturbation must be an object")
     # Pre-group legacy datasets built before `base_tier` existed used all non-English human+better rows.
@@ -1925,9 +2116,24 @@ def validate(dataset_dir: Path) -> list[str]:
             ops_field = r.get("perturbation_ops")
             n_inj = r.get("n_injected_errors")
             complexity = r.get("complexity")
+            row_strength_tier = r.get("perturbation_tier")
+            row_tier_def: dict[str, Any] | None = None
             if complexity not in ("single", "multi"):
                 errors.append(f"{rid}: perturbed complexity must be 'single' or 'multi', got {complexity!r}")
                 continue
+            if m_strength_mode:
+                if not isinstance(row_strength_tier, str) or row_strength_tier not in (m_strength_cfg or {}):
+                    errors.append(
+                        f"{rid}: perturbed row missing/invalid perturbation_tier {row_strength_tier!r} "
+                        f"(allowed: {sorted((m_strength_cfg or {}).keys())})"
+                    )
+                else:
+                    row_tier_def = (m_strength_cfg or {}).get(row_strength_tier)
+            elif row_strength_tier is not None:
+                errors.append(
+                    f"{rid}: perturbed row carries perturbation_tier {row_strength_tier!r} but "
+                    "multi_perturbation.strength_tiers is not configured"
+                )
             if not isinstance(ops_field, list) or not ops_field or any(not isinstance(o, str) or o not in PERTURBATIONS for o in ops_field):
                 errors.append(f"{rid}: perturbed perturbation_ops invalid: {ops_field!r}")
                 continue
@@ -1939,6 +2145,19 @@ def validate(dataset_dir: Path) -> list[str]:
             k = len(ops_field)
             if not isinstance(n_inj, int) or isinstance(n_inj, bool) or n_inj != k:
                 errors.append(f"{rid}: n_injected_errors {n_inj!r} != len(perturbation_ops) {k}")
+            if row_tier_def is not None and isinstance(row_strength_tier, str):
+                tlo, thi = int(row_tier_def["errors"][0]), int(row_tier_def["errors"][1])
+                if not (tlo <= k <= thi):
+                    errors.append(
+                        f"{rid}: perturbed row n={k} outside strength tier {row_strength_tier!r} "
+                        f"errors range [{tlo}, {thi}]"
+                    )
+                ttargets = _allocate_strength_count(int(row_tier_def["count"]), tlo, thi)
+                if ttargets.get(k, 0) == 0:
+                    errors.append(
+                        f"{rid}: perturbed row n={k} for strength tier {row_strength_tier!r} has requested 0 "
+                        "rows in the deterministic allocation"
+                    )
             if complexity == "single":
                 if k != 1 or ops_field[0] != op:
                     errors.append(f"{rid}: single row requires perturbation_ops == [perturbation]")
@@ -1961,10 +2180,10 @@ def validate(dataset_dir: Path) -> list[str]:
             else:
                 if op != "+".join(ops_field):
                     errors.append(f"{rid}: multi perturbation {op!r} must equal '+'.join(perturbation_ops) {('+'.join(ops_field))!r}")
-                if counts_mode:
+                if counts_mode or m_strength_mode:
                     if k < 2:
                         errors.append(f"{rid}: multi row must have at least 2 injected errors, got {k}")
-                    if counts_valid is not None:
+                    if counts_mode and counts_valid is not None:
                         ckey = str(k)
                         if ckey not in counts_valid:
                             errors.append(f"{rid}: multi row error count {k} is not configured in multi_perturbation.counts")
@@ -2033,6 +2252,39 @@ def validate(dataset_dir: Path) -> list[str]:
                         errors.append(f"{rid}: {prob}")
             if complexity == "multi":
                 errors.extend(_check_no_overlap(rid, [e for e in errs if isinstance(e, dict)]))
+            if m_strength_mode:
+                prov_det = r.get("provenance") or {}
+                if not isinstance(prov_det, dict):
+                    errors.append(f"{rid}: perturbed provenance must be an object")
+                    prov_det = {}
+                if prov_det.get("selection") != "strength_tiers":
+                    errors.append(
+                        f"{rid}: strength-tier row provenance.selection {prov_det.get('selection')!r} "
+                        "must be 'strength_tiers'"
+                    )
+                if prov_det.get("perturbation_tier") != row_strength_tier:
+                    errors.append(
+                        f"{rid}: provenance.perturbation_tier {prov_det.get('perturbation_tier')!r} "
+                        f"!= row perturbation_tier {row_strength_tier!r}"
+                    )
+                if row_tier_def is not None:
+                    if prov_det.get("tier_errors_range") != list(row_tier_def["errors"]):
+                        errors.append(
+                            f"{rid}: provenance.tier_errors_range {prov_det.get('tier_errors_range')!r} "
+                            f"!= tier errors {row_tier_def['errors']!r}"
+                        )
+                    if prov_det.get("distinct_sentences") != bool(row_tier_def["distinct_sentences"]):
+                        errors.append(
+                            f"{rid}: provenance.distinct_sentences {prov_det.get('distinct_sentences')!r} "
+                            f"!= tier {row_tier_def['distinct_sentences']!r}"
+                        )
+                    if row_tier_def["distinct_sentences"] and not _errors_distinct_sentences_v(
+                        text, [e for e in errs if isinstance(e, dict)]
+                    ):
+                        errors.append(
+                            f"{rid}: strength tier {row_strength_tier!r} distinct_sentences=true violation: "
+                            "gold errors do not map to distinct final-candidate sentences"
+                        )
             # ---- score consistency -----------------------------------------------------------
             try:
                 wt_sum = float(sum(float(e.get("weight", 0)) for e in errs if isinstance(e, dict)))
@@ -2085,6 +2337,21 @@ def validate(dataset_dir: Path) -> list[str]:
             ops_field = r.get("perturbation_ops")
             n_inj = r.get("n_injected_errors")
             complexity = r.get("complexity")
+            row_llm_tier = r.get("perturbation_tier")
+            llm_tier_def: dict[str, Any] | None = None
+            if llm_strength_mode:
+                if not isinstance(row_llm_tier, str) or row_llm_tier not in (llm_strength_cfg or {}):
+                    errors.append(
+                        f"{rid}: llm_perturbed row missing/invalid perturbation_tier {row_llm_tier!r} "
+                        f"(allowed: {sorted((llm_strength_cfg or {}).keys())})"
+                    )
+                else:
+                    llm_tier_def = (llm_strength_cfg or {}).get(row_llm_tier)
+            elif row_llm_tier is not None:
+                errors.append(
+                    f"{rid}: llm_perturbed row carries perturbation_tier {row_llm_tier!r} but "
+                    "llm_perturbation.strength_tiers is not configured"
+                )
             raw_ops: list[str] = []
             if not isinstance(ops_field, list) or not ops_field:
                 errors.append(f"{rid}: llm_perturbed perturbation_ops invalid: {ops_field!r}")
@@ -2121,6 +2388,19 @@ def validate(dataset_dir: Path) -> list[str]:
                     errors.append(f"{rid}: llm_perturbed error count {k} is not configured in llm_perturbation.counts")
                 elif llm_counts_valid[ckey] != "all" and int(llm_counts_valid[ckey]) == 0:
                     errors.append(f"{rid}: llm_perturbed error count {k} present but llm_perturbation.counts[{ckey!r}] == 0")
+            if llm_tier_def is not None and isinstance(row_llm_tier, str):
+                tlo, thi = int(llm_tier_def["edits"][0]), int(llm_tier_def["edits"][1])
+                if not (tlo <= k <= thi):
+                    errors.append(
+                        f"{rid}: llm_perturbed row n={k} outside strength tier {row_llm_tier!r} "
+                        f"edits range [{tlo}, {thi}]"
+                    )
+                ttargets = _allocate_strength_count(int(llm_tier_def["count"]), tlo, thi)
+                if ttargets.get(k, 0) == 0:
+                    errors.append(
+                        f"{rid}: llm_perturbed row n={k} for strength tier {row_llm_tier!r} has requested 0 "
+                        "rows in the deterministic allocation"
+                    )
             if k == 1:
                 if op_label != ops_field[0]:
                     errors.append(f"{rid}: single llm_perturbed perturbation must equal perturbation_ops[0]")
@@ -2186,6 +2466,21 @@ def validate(dataset_dir: Path) -> list[str]:
                 pv_perturb_verify=pv_perturb_verify,
             ):
                 errors.append(prob if prob.startswith(rid) else f"{rid}: {prob}")
+            if llm_strength_mode:
+                prov_llm = r.get("provenance") or {}
+                if not isinstance(prov_llm, dict):
+                    errors.append(f"{rid}: llm_perturbed provenance must be an object")
+                    prov_llm = {}
+                if prov_llm.get("selection") != "strength_tiers":
+                    errors.append(
+                        f"{rid}: strength-tier llm_perturbed provenance.selection "
+                        f"{prov_llm.get('selection')!r} must be 'strength_tiers'"
+                    )
+                if prov_llm.get("perturbation_tier") != row_llm_tier:
+                    errors.append(
+                        f"{rid}: llm_perturbed provenance.perturbation_tier "
+                        f"{prov_llm.get('perturbation_tier')!r} != row perturbation_tier {row_llm_tier!r}"
+                    )
         elif kind == "rtt_perturbed":
             if not rtt_cfg_present:
                 errors.append(f"{rid}: rtt_perturbed row present but manifest config has no rtt_perturbation block")
@@ -2842,6 +3137,17 @@ def validate(dataset_dir: Path) -> list[str]:
             if str(tid) != f"{aid}:{s}>{g}:{role}>{tier}:{neg_suffix}":
                 errors.append(f"{tid}: triplet_id must equal <anchor>:<s>>{g}:<role>><tier>:<negative_suffix> ({neg_suffix!r})")
             nann = neg_row.get("annotations") or {}
+            neg_strength_tier = neg_row.get("perturbation_tier")
+            if neg_strength_tier is not None:
+                if t.get("perturbation_tier") != neg_strength_tier:
+                    errors.append(
+                        f"{tid}: triplet perturbation_tier {t.get('perturbation_tier')!r} != negative row "
+                        f"perturbation_tier {neg_strength_tier!r}"
+                    )
+            elif "perturbation_tier" in t:
+                errors.append(
+                    f"{tid}: triplet carries perturbation_tier but negative row has no perturbation_tier"
+                )
             if "gold_positive" in t:
                 errors.append(f"{tid}: triplet must not contain gold_positive (positives have no gold MQM score)")
             if neg_kind == "llm_perturbed":
@@ -2853,6 +3159,16 @@ def validate(dataset_dir: Path) -> list[str]:
                     llm_neg = {}
                 if llm_neg.get("label_status") != "llm_generated_pending_audit":
                     errors.append(f"{tid}: llm_negative.label_status must be 'llm_generated_pending_audit'")
+                if neg_strength_tier is not None:
+                    if llm_neg.get("perturbation_tier") != neg_strength_tier:
+                        errors.append(
+                            f"{tid}: llm_negative.perturbation_tier {llm_neg.get('perturbation_tier')!r} "
+                            f"!= negative row perturbation_tier {neg_strength_tier!r}"
+                        )
+                elif "perturbation_tier" in llm_neg:
+                    errors.append(
+                        f"{tid}: llm_negative carries perturbation_tier but negative row has no perturbation_tier"
+                    )
                 if llm_neg.get("errors") != nann.get("errors"):
                     errors.append(f"{tid}: llm_negative.errors != negative row annotations.errors")
                 if llm_neg.get("scores") != nann.get("scores"):
@@ -2940,6 +3256,16 @@ def validate(dataset_dir: Path) -> list[str]:
                 if not isinstance(gold, dict) or not gold:
                     errors.append(f"{tid}: triplet missing gold_negative (gold MQM annotations/scores live on negatives only)")
                     gold = {}
+                if neg_strength_tier is not None:
+                    if gold.get("perturbation_tier") != neg_strength_tier:
+                        errors.append(
+                            f"{tid}: gold_negative.perturbation_tier {gold.get('perturbation_tier')!r} "
+                            f"!= negative row perturbation_tier {neg_strength_tier!r}"
+                        )
+                elif "perturbation_tier" in gold:
+                    errors.append(
+                        f"{tid}: gold_negative carries perturbation_tier but negative row has no perturbation_tier"
+                    )
                 if gold.get("errors") != nann.get("errors"):
                     errors.append(f"{tid}: gold_negative.errors != negative row annotations.errors")
                 if gold.get("scores") != nann.get("scores"):
@@ -3214,6 +3540,9 @@ def validate(dataset_dir: Path) -> list[str]:
                 str(t.get("segment_count")) for t in triplets if t.get("segment_count") is not None
             ).items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0)
         },
+        "by_perturbation_tier": dict(sorted(Counter(
+            str(t.get("perturbation_tier")) for t in triplets if t.get("perturbation_tier") is not None
+        ).items())),
         "by_negative_error_count": {
             str(k): v for k, v in sorted(Counter(
                 int(t["negative_injected_error_count"]) for t in triplets
@@ -3227,6 +3556,7 @@ def validate(dataset_dir: Path) -> list[str]:
         if not k.startswith((
             "by_negative_kind", "llm_negative_triplets", "rtt_negative_triplets",
             "by_rtt_type", "by_rtt_hops", "by_rtt_density_tier", "by_rtt_segment_count",
+            "by_perturbation_tier",
         ))
     ]
     for key in required_count_keys:
@@ -3247,6 +3577,9 @@ def validate(dataset_dir: Path) -> list[str]:
         for key in ("by_rtt_density_tier", "by_rtt_segment_count"):
             if scounts.get(key) != actual_counts[key]:
                 errors.append(f"manifest sampling.counts.{key} != actual triplets")
+    if m_strength_mode or llm_strength_mode or "by_perturbation_tier" in scounts:
+        if scounts.get("by_perturbation_tier") != actual_counts["by_perturbation_tier"]:
+            errors.append("manifest sampling.counts.by_perturbation_tier != actual triplets")
     if samp.get("multi_negatives_per_positive") != mnegpp:
         errors.append("manifest sampling.multi_negatives_per_positive != config.multi_negatives_per_positive")
     if "rtt_negatives_per_positive" in samp or rtt_cfg_present:
@@ -3319,6 +3652,15 @@ def validate(dataset_dir: Path) -> list[str]:
             rtt_density_counts[str(rblk_c.get("density_tier"))] += 1
         if "segment_count" in rblk_c:
             rtt_segment_counts[str(rblk_c.get("segment_count"))] += 1
+    rule_strength_counts = Counter(
+        str(r.get("perturbation_tier")) for r in pert_rows_c if r.get("perturbation_tier") is not None
+    )
+    llm_strength_counts = Counter(
+        str(r.get("perturbation_tier")) for r in llm_rows_c if r.get("perturbation_tier") is not None
+    )
+    all_strength_counts = Counter(
+        str(r.get("perturbation_tier")) for r in neg_rows_c if r.get("perturbation_tier") is not None
+    )
     new_c = {
         "llm_perturbed_total": len(llm_rows_c),
         "negatives_total": len(neg_rows_c),
@@ -3336,6 +3678,9 @@ def validate(dataset_dir: Path) -> list[str]:
             k: rtt_segment_counts[k]
             for k in sorted(rtt_segment_counts, key=lambda x: int(x) if str(x).isdigit() else 0)
         },
+        "by_rule_strength_tier": dict(sorted(rule_strength_counts.items())),
+        "by_llm_strength_tier": dict(sorted(llm_strength_counts.items())),
+        "by_perturbation_tier": dict(sorted(all_strength_counts.items())),
         "by_group": dict(actual_group_counts),
         "by_triplet_negative_group": dict(Counter(t.get("negative_group") for t in triplets)),
         "by_negative_family": dict(Counter(r.get("negative_family") for r in rows if r.get("negative_family"))),
@@ -3347,10 +3692,13 @@ def validate(dataset_dir: Path) -> list[str]:
     rtt_count_keys = {"rtt_perturbed_total", "by_base_tier_rtt_perturbed", "rtt_negative_triplets"}
     rtt_typed_count_keys = {"by_rtt_type", "by_rtt_hops"}
     rtt_selection_count_keys = {"by_density_tier", "by_segment_count"}
+    strength_count_keys = {"by_rule_strength_tier", "by_llm_strength_tier", "by_perturbation_tier"}
     for key, val in new_c.items():
         if key in group_count_keys:
             # Group count keys exist only in grouped datasets; pre-group LLM datasets must still validate.
             required = grouped_schema or key in counts
+        elif key in strength_count_keys:
+            required = key in counts or m_strength_mode or llm_strength_mode
         elif key in rtt_selection_count_keys:
             required = key in counts or rtt_selection_cfg is not None
         elif key in rtt_typed_count_keys:
@@ -3535,6 +3883,267 @@ def validate(dataset_dir: Path) -> list[str]:
                         exp_by_lang[str(r.get("lang"))][str(r.get("base_tier"))] += 1
                     if st.get("by_lang") != exp_by_lang:
                         errors.append(f"per_n[{n_key}].by_lang != actual rows")
+    elif m_strength_mode:
+        mneg = negs.get("multi_perturbation")
+        base_rows_all = [r for r in rows if r.get("candidate_kind") in ("human", "better")]
+        pert_rows = [r for r in rows if r.get("candidate_kind") == "perturbed"]
+        exp_enabled = bool(mcfg.get("enabled", False))
+        if not isinstance(mneg, dict):
+            errors.append("manifest negatives.multi_perturbation missing")
+        else:
+            st_cfg_v = m_strength_cfg or {}
+            if mneg.get("config") != mcfg:
+                errors.append("manifest negatives.multi_perturbation.config != manifest config.multi_perturbation")
+            if mneg.get("mode") != "strength_tiers":
+                errors.append("manifest negatives.multi_perturbation.mode must be 'strength_tiers'")
+            if negs.get("mode") != "strength_tiers":
+                errors.append("manifest negatives.mode must be 'strength_tiers' in strength-tier mode")
+            if negs.get("strength_tiers_config") != mcfg.get("strength_tiers"):
+                errors.append("manifest negatives.strength_tiers_config != config.multi_perturbation.strength_tiers")
+            if mneg.get("enabled") != exp_enabled:
+                errors.append("manifest negatives.multi_perturbation.enabled != config.multi_perturbation.enabled")
+            if mneg.get("strength_tiers") != mcfg.get("strength_tiers"):
+                errors.append("manifest negatives.multi_perturbation.strength_tiers != config.multi_perturbation.strength_tiers")
+            if mneg.get("base_rows_total") != len(base_rows_all):
+                errors.append("manifest negatives.multi_perturbation.base_rows_total != base rows count")
+            if mneg.get("total_generated") != len(pert_rows):
+                errors.append("manifest negatives.multi_perturbation.total_generated != actual perturbed rows")
+            exp_single = sum(1 for r in pert_rows if r.get("complexity") == "single")
+            exp_multi = sum(1 for r in pert_rows if r.get("complexity") == "multi")
+            if mneg.get("total_generated_single") != exp_single:
+                errors.append("manifest negatives.multi_perturbation.total_generated_single != actual single rows")
+            if mneg.get("total_generated_multi") != exp_multi:
+                errors.append("manifest negatives.multi_perturbation.total_generated_multi != actual multi rows")
+            per_tier = mneg.get("per_tier")
+            if not isinstance(per_tier, dict):
+                errors.append("manifest negatives.multi_perturbation.per_tier missing")
+                per_tier = {}
+            elif st_cfg_v and set(per_tier) != set(st_cfg_v):
+                errors.append(
+                    f"manifest negatives.multi_perturbation.per_tier keys {sorted(per_tier)} != {sorted(st_cfg_v)}"
+                )
+            if negs.get("per_tier") != per_tier:
+                errors.append("manifest negatives.per_tier != multi_perturbation.per_tier")
+            per_n_flat = mneg.get("per_n")
+            if not isinstance(per_n_flat, dict):
+                errors.append("manifest negatives.multi_perturbation.per_n missing")
+                per_n_flat = {}
+            if negs.get("per_n") != per_n_flat:
+                errors.append("manifest negatives.per_n != multi_perturbation.per_n")
+            targets = _strength_targets(st_cfg_v, key="errors") if st_cfg_v else {}
+            expected_flat: dict[str, dict[str, Any]] = {}
+            tot_attempts = 0
+            tot_shortfall = 0
+            for tname, tcfg_v in st_cfg_v.items():
+                tst = per_tier.get(tname)
+                if not isinstance(tst, dict):
+                    errors.append(f"multi_perturbation.per_tier[{tname!r}] missing/invalid")
+                    continue
+                tlo, thi = int(tcfg_v["errors"][0]), int(tcfg_v["errors"][1])
+                t_targets = targets[tname]
+                if tst.get("tier") != tname:
+                    errors.append(f"per_tier[{tname!r}].tier mismatch")
+                if tst.get("errors_range") != [tlo, thi]:
+                    errors.append(f"per_tier[{tname!r}].errors_range != config errors [{tlo}, {thi}]")
+                if tst.get("count") != tcfg_v["count"]:
+                    errors.append(f"per_tier[{tname!r}].count != config count")
+                if tst.get("distinct_sentences") != bool(tcfg_v["distinct_sentences"]):
+                    errors.append(f"per_tier[{tname!r}].distinct_sentences != config")
+                if tst.get("requested") != int(tcfg_v["count"]):
+                    errors.append(f"per_tier[{tname!r}].requested != config count")
+                exp_req_n = {str(n): int(v) for n, v in sorted(t_targets.items())}
+                if tst.get("requested_by_n") != exp_req_n:
+                    errors.append(f"per_tier[{tname!r}].requested_by_n != even allocation of count")
+                tier_rows = [r for r in pert_rows if r.get("perturbation_tier") == tname]
+                gen_by_n = Counter(str(r.get("n_injected_errors")) for r in tier_rows)
+                exp_gen_n = {str(n): int(gen_by_n.get(str(n), 0)) for n in sorted(t_targets)}
+                if tst.get("generated_by_n") != exp_gen_n:
+                    errors.append(f"per_tier[{tname!r}].generated_by_n != actual rows")
+                if tst.get("generated") != len(tier_rows):
+                    errors.append(f"per_tier[{tname!r}].generated {tst.get('generated')} != actual {len(tier_rows)}")
+                exp_short_n = {
+                    str(n): (0 if not exp_enabled else max(0, int(v) - int(gen_by_n.get(str(n), 0))))
+                    for n, v in sorted(t_targets.items())
+                }
+                if tst.get("shortfall_by_n") != exp_short_n:
+                    errors.append(f"per_tier[{tname!r}].shortfall_by_n != requested_by_n - generated_by_n")
+                exp_tshort = sum(exp_short_n.values())
+                if tst.get("shortfall") != exp_tshort:
+                    errors.append(f"per_tier[{tname!r}].shortfall {tst.get('shortfall')} != {exp_tshort}")
+                tot_shortfall += exp_tshort
+                by_n = tst.get("by_n")
+                if not isinstance(by_n, dict):
+                    errors.append(f"per_tier[{tname!r}].by_n missing")
+                    by_n = {}
+                elif set(by_n) != set(exp_req_n):
+                    errors.append(f"per_tier[{tname!r}].by_n keys != tier n range")
+                t_skip_agg: Counter = Counter()
+                t_attempts = 0
+                for n, target in sorted(t_targets.items()):
+                    nk = str(n)
+                    st = by_n.get(nk)
+                    if not isinstance(st, dict):
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}] missing")
+                        continue
+                    expected_flat[nk] = st
+                    if st.get("tier") != tname or st.get("n") != n:
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}] tier/n mismatch")
+                    if st.get("errors_range") != [tlo, thi]:
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].errors_range mismatch")
+                    if st.get("distinct_sentences") != bool(tcfg_v["distinct_sentences"]):
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].distinct_sentences mismatch")
+                    if st.get("requested") != int(target) or st.get("value") != int(target):
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}] requested/value != target {target}")
+                    n_rows = [r for r in tier_rows if r.get("n_injected_errors") == n]
+                    gen = len(n_rows)
+                    if st.get("generated") != gen:
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].generated {st.get('generated')} != {gen}")
+                    exp_short_n1 = 0 if (not exp_enabled or n_rows == [] and target == 0) else max(0, int(target) - gen)
+                    if not exp_enabled:
+                        exp_short_n1 = 0
+                    elif target == 0:
+                        exp_short_n1 = 0
+                    else:
+                        # enabled with base rows: shortfall = target - generated (including no-base exhausted)
+                        exp_short_n1 = max(0, int(target) - gen)
+                    if st.get("shortfall") != exp_short_n1:
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].shortfall {st.get('shortfall')} != {exp_short_n1}")
+                    if int(target) == 0:
+                        if gen != 0 or st.get("attempts_total") != 0 or st.get("combinations_attempted") != 0:
+                            errors.append(f"per_tier[{tname!r}].by_n[{nk!r}] requested 0 must have no rows/attempts")
+                    total_possible = len(base_rows_all) * (math.comb(len(mops_cfg), n) if len(mops_cfg) >= n else 0)
+                    if st.get("total_possible_combinations") != total_possible:
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].total_possible_combinations != {total_possible}")
+                    if st.get("combinations_per_base") != (math.comb(len(mops_cfg), n) if len(mops_cfg) >= n else 0):
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].combinations_per_base mismatch")
+                    catt = st.get("combinations_attempted")
+                    if not isinstance(catt, int) or isinstance(catt, bool) or catt < 0 or catt > total_possible:
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].combinations_attempted invalid")
+                        catt = 0
+                    if st.get("unattempted_combinations") != total_possible - catt:
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].unattempted_combinations mismatch")
+                    att = st.get("attempts_total")
+                    if not isinstance(att, int) or isinstance(att, bool) or att < 0:
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].attempts_total invalid")
+                        att = 0
+                    t_attempts += att
+                    skips = st.get("skip_counts")
+                    if not isinstance(skips, dict) or any(
+                        not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in skips.values()
+                    ):
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].skip_counts invalid")
+                        skips = {}
+                    t_skip_agg.update({str(k): int(v) for k, v in skips.items()})
+                    discarded = st.get("discarded_unselected", 0)
+                    if not isinstance(discarded, int) or isinstance(discarded, bool) or discarded < 0:
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].discarded_unselected invalid")
+                        discarded = 0
+                    vpool = st.get("valid_pool_size")
+                    if vpool != gen + discarded:
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].valid_pool_size != generated + discarded")
+                    if att != gen + discarded + sum(int(v) for v in skips.values()):
+                        errors.append(
+                            f"per_tier[{tname!r}].by_n[{nk!r}]: attempts_total != generated + discarded + skips"
+                        )
+                    if exp_short_n1 > 0 and st.get("exhausted") is not True:
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].exhausted must be true when shortfall > 0")
+                    if not exp_enabled and st.get("exhausted") is True and gen == 0 and target > 0:
+                        if not base_rows_all:
+                            pass
+                        else:
+                            errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].exhausted must be false when disabled")
+                    k_dist = Counter(str(r.get("n_injected_errors")) for r in n_rows)
+                    if st.get("k_distribution") != dict(sorted(k_dist.items())):
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].k_distribution != actual rows")
+                    ops_dist = Counter(o for r in n_rows for o in (r.get("perturbation_ops") or []))
+                    if st.get("ops_distribution") != dict(sorted(ops_dist.items())):
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].ops_distribution != actual rows")
+                    combos_cnt = Counter("+".join(r.get("perturbation_ops") or []) for r in n_rows)
+                    if st.get("ops_combo_counts") != dict(sorted(combos_cnt.items(), key=lambda kv: (-kv[1], kv[0]))):
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].ops_combo_counts != actual rows")
+                    pbc = st.get("per_base_counts") or {}
+                    pba = st.get("per_base_attempts") or {}
+                    pbca = st.get("per_base_combinations_attempted") or {}
+                    bc_actual = Counter(str(r.get("base_record_id")) for r in n_rows)
+                    base_ids_all = [str(b.get("record_id")) for b in base_rows_all]
+                    if any(int(pbc.get(bid, 0)) != int(bc_actual.get(bid, 0)) for bid in base_ids_all):
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].per_base_counts != actual rows")
+                    if sum(int(v) for v in pbc.values()) != gen:
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].per_base_counts sum != generated")
+                    if st.get("bases_covered") != sum(1 for v in bc_actual.values() if v > 0):
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].bases_covered != bases with rows")
+                    if sum(int(v) for v in pba.values()) != att:
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].per_base_attempts sum != attempts_total")
+                    if sum(int(v) for v in pbca.values()) != catt:
+                        errors.append(
+                            f"per_tier[{tname!r}].by_n[{nk!r}].per_base_combinations_attempted sum != combinations_attempted"
+                        )
+                    if st.get("pool_sizes") != _counts_pool_sizes(base_rows_all, languages, Counter(bc_actual)):
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].pool_sizes != actual rows")
+                    exp_by_lang_n: dict[str, dict[str, int]] = {}
+                    for r in base_rows_all:
+                        exp_by_lang_n.setdefault(str(r.get("lang")), {}).setdefault(str(r.get("base_tier")), 0)
+                    for r in n_rows:
+                        exp_by_lang_n[str(r.get("lang"))][str(r.get("base_tier"))] += 1
+                    if st.get("by_lang") != exp_by_lang_n:
+                        errors.append(f"per_tier[{tname!r}].by_n[{nk!r}].by_lang != actual rows")
+                if tst.get("attempts_total") != t_attempts:
+                    errors.append(f"per_tier[{tname!r}].attempts_total != sum(by_n.attempts_total)")
+                tot_attempts += t_attempts
+                if tst.get("skip_counts") != dict(sorted(t_skip_agg.items())):
+                    errors.append(f"per_tier[{tname!r}].skip_counts != sum(by_n.skip_counts)")
+                k_dist_t = Counter(str(r.get("n_injected_errors")) for r in tier_rows)
+                if tst.get("k_distribution") != dict(sorted(k_dist_t.items())):
+                    errors.append(f"per_tier[{tname!r}].k_distribution != actual rows")
+                ops_dist_t = Counter(o for r in tier_rows for o in (r.get("perturbation_ops") or []))
+                if tst.get("ops_distribution") != dict(sorted(ops_dist_t.items())):
+                    errors.append(f"per_tier[{tname!r}].ops_distribution != actual rows")
+                combos_t = Counter("+".join(r.get("perturbation_ops") or []) for r in tier_rows)
+                if tst.get("ops_combo_counts") != dict(sorted(combos_t.items(), key=lambda kv: (-kv[1], kv[0]))):
+                    errors.append(f"per_tier[{tname!r}].ops_combo_counts != actual rows")
+                tbc = Counter(str(r.get("base_record_id")) for r in tier_rows)
+                base_ids_all = [str(b.get("record_id")) for b in base_rows_all]
+                if any(int((tst.get("per_base_counts") or {}).get(bid, 0)) != int(tbc.get(bid, 0)) for bid in base_ids_all):
+                    errors.append(f"per_tier[{tname!r}].per_base_counts != actual rows")
+                if tst.get("bases_covered") != sum(1 for v in tbc.values() if v > 0):
+                    errors.append(f"per_tier[{tname!r}].bases_covered != bases with rows")
+                exp_pba_t = {
+                    bid: int(sum(int((by_n.get(str(n), {}).get("per_base_attempts") or {}).get(bid, 0))
+                                 for n in t_targets))
+                    for bid in base_ids_all
+                }
+                if tst.get("per_base_attempts") != exp_pba_t:
+                    errors.append(f"per_tier[{tname!r}].per_base_attempts != sum(by_n.per_base_attempts)")
+                if tst.get("pool_sizes") != _counts_pool_sizes(base_rows_all, languages, Counter(tbc)):
+                    errors.append(f"per_tier[{tname!r}].pool_sizes != actual rows")
+                exp_byl_t: dict[str, dict[str, int]] = {}
+                for r in base_rows_all:
+                    exp_byl_t.setdefault(str(r.get("lang")), {}).setdefault(str(r.get("base_tier")), 0)
+                for r in tier_rows:
+                    exp_byl_t[str(r.get("lang"))][str(r.get("base_tier"))] += 1
+                if tst.get("by_lang") != exp_byl_t:
+                    errors.append(f"per_tier[{tname!r}].by_lang != actual rows")
+                if exp_enabled and not base_rows_all:
+                    if tst.get("exhausted") is not True:
+                        errors.append(f"per_tier[{tname!r}].exhausted must be true with no base rows")
+                elif not exp_enabled and tst.get("exhausted") is not False:
+                    errors.append(f"per_tier[{tname!r}].exhausted must be false when disabled")
+            if per_n_flat != expected_flat:
+                errors.append("manifest negatives.multi_perturbation.per_n != flattened per_tier.by_n")
+            if mneg.get("total_shortfall") != tot_shortfall:
+                errors.append("manifest negatives.multi_perturbation.total_shortfall != sum(per_tier.shortfall)")
+            if mneg.get("total_requested") != sum(int(t.get("count", 0)) for t in st_cfg_v.values()):
+                errors.append("manifest negatives.multi_perturbation.total_requested != sum(tier counts)")
+            if mneg.get("attempts_total") != tot_attempts:
+                errors.append("manifest negatives.multi_perturbation.attempts_total != sum(per_tier.attempts_total)")
+            agg_skip_all: Counter = Counter()
+            for tst in per_tier.values():
+                if isinstance(tst, dict):
+                    agg_skip_all.update({str(k): int(v) for k, v in (tst.get("skip_counts") or {}).items()})
+            if mneg.get("skip_counts") != dict(sorted(agg_skip_all.items())):
+                errors.append("manifest negatives.multi_perturbation.skip_counts != sum(per_tier.skip_counts)")
+            if not exp_enabled and pert_rows:
+                errors.append("strength-tier mode enabled=false must have no perturbed rows")
     else:
         actual_pert = Counter(
             (r.get("lang"), r.get("base_tier"), r.get("perturbation"))
@@ -3616,7 +4225,322 @@ def validate(dataset_dir: Path) -> list[str]:
     llm_rows_all = [r for r in rows if r.get("candidate_kind") == "llm_perturbed"]
     if new_llm_schema and not isinstance(lneg, dict):
         errors.append("manifest negatives.llm_perturbation missing")
-    if isinstance(lneg, dict):
+    if isinstance(lneg, dict) and llm_strength_mode:
+        lcfg_v = lcfg if isinstance(lcfg, dict) else {}
+        lops_cfg = lcfg_v.get("ops") if isinstance(lcfg_v.get("ops"), list) else llm_ops_cfg
+        st_lcfg = llm_strength_cfg or {}
+        if lneg.get("config") != lcfg_v:
+            errors.append("manifest negatives.llm_perturbation.config != manifest config.llm_perturbation")
+        if lneg.get("mode") != "strength_tiers":
+            errors.append("manifest negatives.llm_perturbation.mode must be 'strength_tiers'")
+        if lneg.get("enabled") != llm_enabled:
+            errors.append("manifest negatives.llm_perturbation.enabled != config.llm_perturbation.enabled")
+        if lneg.get("no_llm") != bool(cfg.get("no_llm")):
+            errors.append("manifest negatives.llm_perturbation.no_llm != config.no_llm")
+        if lneg.get("strength_tiers_config") != lcfg_v.get("strength_tiers"):
+            errors.append("manifest negatives.llm_perturbation.strength_tiers_config != config strength_tiers")
+        if lneg.get("strength_tiers") != lcfg_v.get("strength_tiers"):
+            errors.append("manifest negatives.llm_perturbation.strength_tiers != config strength_tiers")
+        if lneg.get("ops") != lops_cfg:
+            errors.append("manifest negatives.llm_perturbation.ops != config.llm_perturbation.ops")
+        if lneg.get("seed") != lcfg_v.get("seed"):
+            errors.append("manifest negatives.llm_perturbation.seed != config.llm_perturbation.seed")
+        if llm_verify_explicit and lneg.get("verify") != llm_verify:
+            errors.append("manifest negatives.llm_perturbation.verify != config.llm_perturbation.verify")
+        if grouped_schema or llm_base_tier_explicit or "base_tier" in lneg:
+            if lneg.get("base_tier") != llm_base_tier:
+                errors.append(
+                    f"manifest negatives.llm_perturbation.base_tier {lneg.get('base_tier')!r} != "
+                    f"effective config base_tier {llm_base_tier!r}"
+                )
+        eligible_ids_llm = [str(b.get("record_id")) for b in eligible_bases_llm]
+        if lneg.get("base_rows_total") != len(eligible_bases_llm):
+            errors.append(
+                f"manifest negatives.llm_perturbation.base_rows_total != eligible base rows "
+                f"(base_tier={llm_base_tier!r}, expected {len(eligible_bases_llm)})"
+            )
+        llm_active = llm_enabled and not bool(cfg.get("no_llm"))
+        actual_single_llm = sum(1 for r in llm_rows_all if r.get("complexity") == "single")
+        actual_multi_llm = sum(1 for r in llm_rows_all if r.get("complexity") == "multi")
+        if lneg.get("total_generated") != len(llm_rows_all):
+            errors.append("manifest negatives.llm_perturbation.total_generated != actual LLM rows")
+        if lneg.get("total_generated_single") != actual_single_llm:
+            errors.append("manifest negatives.llm_perturbation.total_generated_single != actual single LLM rows")
+        if lneg.get("total_generated_multi") != actual_multi_llm:
+            errors.append("manifest negatives.llm_perturbation.total_generated_multi != actual multi LLM rows")
+        lper_tier = lneg.get("per_tier")
+        if not isinstance(lper_tier, dict):
+            errors.append("manifest negatives.llm_perturbation.per_tier missing")
+            lper_tier = {}
+        elif st_lcfg and set(lper_tier) != set(st_lcfg):
+            errors.append(
+                f"manifest negatives.llm_perturbation.per_tier keys {sorted(lper_tier)} != {sorted(st_lcfg)}"
+            )
+        lper_n_flat = lneg.get("per_n")
+        if not isinstance(lper_n_flat, dict):
+            errors.append("manifest negatives.llm_perturbation.per_n missing")
+            lper_n_flat = {}
+        ltargets = _strength_targets(st_lcfg, key="edits") if st_lcfg else {}
+        expected_lflat: dict[str, dict[str, Any]] = {}
+        for tname, tcfg_v in st_lcfg.items():
+            tst = lper_tier.get(tname)
+            if not isinstance(tst, dict):
+                errors.append(f"llm_perturbation.per_tier[{tname!r}] missing/invalid")
+                continue
+            tlo, thi = int(tcfg_v["edits"][0]), int(tcfg_v["edits"][1])
+            t_targets = ltargets[tname]
+            if tst.get("tier") != tname:
+                errors.append(f"llm per_tier[{tname!r}].tier mismatch")
+            if tst.get("edits_range") != [tlo, thi]:
+                errors.append(f"llm per_tier[{tname!r}].edits_range != config edits [{tlo}, {thi}]")
+            if tst.get("count") != tcfg_v["count"]:
+                errors.append(f"llm per_tier[{tname!r}].count != config count")
+            if tst.get("requested") != int(tcfg_v["count"]):
+                errors.append(f"llm per_tier[{tname!r}].requested != config count")
+            exp_req_n = {str(n): int(v) for n, v in sorted(t_targets.items())}
+            if tst.get("requested_by_n") != exp_req_n:
+                errors.append(f"llm per_tier[{tname!r}].requested_by_n != even allocation of count")
+            tier_rows = [r for r in llm_rows_all if r.get("perturbation_tier") == tname]
+            gen_by_n = Counter(str(r.get("n_injected_errors")) for r in tier_rows)
+            exp_gen_n = {str(n): int(gen_by_n.get(str(n), 0)) for n in sorted(t_targets)}
+            if tst.get("generated_by_n") != exp_gen_n:
+                errors.append(f"llm per_tier[{tname!r}].generated_by_n != actual rows")
+            if tst.get("generated") != len(tier_rows):
+                errors.append(f"llm per_tier[{tname!r}].generated != actual {len(tier_rows)}")
+            exp_short_n = {
+                str(n): (max(0, int(v) - int(gen_by_n.get(str(n), 0))) if llm_active else 0)
+                for n, v in sorted(t_targets.items())
+            }
+            if tst.get("shortfall_by_n") != exp_short_n:
+                errors.append(f"llm per_tier[{tname!r}].shortfall_by_n != requested_by_n - generated_by_n")
+            if tst.get("shortfall") != sum(exp_short_n.values()):
+                errors.append(f"llm per_tier[{tname!r}].shortfall mismatch")
+            by_n = tst.get("by_n")
+            if not isinstance(by_n, dict):
+                errors.append(f"llm per_tier[{tname!r}].by_n missing")
+                by_n = {}
+            elif set(by_n) != set(exp_req_n):
+                errors.append(f"llm per_tier[{tname!r}].by_n keys != tier edit range")
+            t_att = 0
+            t_vatt = 0
+            t_skip: Counter = Counter()
+            t_gen_calls = Counter()
+            t_ver_calls = Counter()
+            for n, target in sorted(t_targets.items()):
+                nk = str(n)
+                st = by_n.get(nk)
+                if not isinstance(st, dict):
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}] missing")
+                    continue
+                expected_lflat[nk] = st
+                if st.get("tier") != tname or st.get("n") != n:
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}] tier/n mismatch")
+                if st.get("edits_range") != [tlo, thi]:
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].edits_range mismatch")
+                if st.get("requested") != int(target) or st.get("value") != int(target):
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}] requested/value != target {target}")
+                n_rows = [r for r in tier_rows if r.get("n_injected_errors") == n]
+                gen = len(n_rows)
+                if st.get("generated") != gen:
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].generated != actual {gen}")
+                exp_short_n1 = (max(0, int(target) - gen) if (llm_active and int(target) > 0) else 0)
+                if st.get("shortfall") != exp_short_n1:
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].shortfall != {exp_short_n1}")
+                if not llm_active:
+                    if gen != 0 or st.get("attempts_total") != 0 or st.get("combinations_attempted") != 0:
+                        errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}] must have no rows/attempts when disabled")
+                    if st.get("disabled") is not True:
+                        errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].disabled must be true when disabled")
+                total_possible = len(eligible_bases_llm) * (math.comb(len(lops_cfg), n) if len(lops_cfg) >= n else 0)
+                if st.get("total_possible_combinations") != total_possible:
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].total_possible_combinations mismatch")
+                if st.get("combinations_per_base") != (math.comb(len(lops_cfg), n) if len(lops_cfg) >= n else 0):
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].combinations_per_base mismatch")
+                catt = st.get("combinations_attempted")
+                if not isinstance(catt, int) or isinstance(catt, bool) or catt < gen or catt > total_possible:
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].combinations_attempted invalid")
+                    catt = gen
+                if st.get("unattempted_combinations") != total_possible - catt:
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].unattempted_combinations mismatch")
+                if llm_active and int(target) == 0 and (
+                    gen != 0 or catt != 0 or st.get("attempts_total") != 0
+                ):
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}] requested 0 must generate/attempt nothing")
+                att = st.get("attempts_total")
+                if not isinstance(att, int) or isinstance(att, bool) or att < 0:
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].attempts_total invalid")
+                    att = 0
+                t_att += att
+                skips = st.get("skip_counts")
+                if not isinstance(skips, dict) or any(
+                    not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in skips.values()
+                ):
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].skip_counts invalid")
+                    skips = {}
+                t_skip.update({str(k): int(v) for k, v in skips.items()})
+                if sum(int(v) for v in skips.values()) != catt - gen:
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}] skip_counts sum != combinations_attempted - generated")
+                lcalls = st.get("llm_calls")
+                if not isinstance(lcalls, dict):
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].llm_calls missing")
+                    lcalls = {}
+                else:
+                    for ck in ("requests", "accepted", "skipped", "rejected"):
+                        if not isinstance(lcalls.get(ck), int) or isinstance(lcalls.get(ck), bool) or lcalls.get(ck, -1) < 0:
+                            errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].llm_calls.{ck} invalid")
+                    if lcalls.get("requests") != att:
+                        errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].llm_calls.requests != attempts_total")
+                    if sum(int(lcalls.get(ck, 0) or 0) for ck in ("accepted", "skipped", "rejected")) != lcalls.get("requests"):
+                        errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].llm_calls statuses sum != requests")
+                    t_gen_calls.update({ck: int(lcalls.get(ck, 0) or 0) for ck in ("requests", "accepted", "skipped", "rejected")})
+                if isinstance(lcalls, dict) and isinstance(lcalls.get("accepted"), int):
+                    if st.get("orphaned_accepted_calls") != max(0, int(lcalls["accepted"]) - n * gen):
+                        errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].orphaned_accepted_calls mismatch")
+                vcalls = st.get("verify_calls")
+                if not isinstance(vcalls, dict):
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].verify_calls missing")
+                    vcalls = {}
+                else:
+                    for ck in ("requests", "accepted", "skipped", "rejected"):
+                        if not isinstance(vcalls.get(ck), int) or isinstance(vcalls.get(ck), bool) or vcalls.get(ck, -1) < 0:
+                            errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].verify_calls.{ck} invalid")
+                    if sum(int(vcalls.get(ck, 0) or 0) for ck in ("accepted", "skipped", "rejected")) != vcalls.get("requests"):
+                        errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].verify_calls statuses sum != requests")
+                    t_ver_calls.update({ck: int(vcalls.get(ck, 0) or 0) for ck in ("requests", "accepted", "skipped", "rejected")})
+                vatt = st.get("verify_attempts_total")
+                if not isinstance(vatt, int) or isinstance(vatt, bool) or vatt < 0:
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].verify_attempts_total invalid")
+                    vatt = 0
+                elif isinstance(vcalls, dict) and vatt != vcalls.get("requests"):
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].verify_attempts_total != verify_calls.requests")
+                t_vatt += vatt
+                if not llm_verify and isinstance(vcalls, dict) and vcalls.get("requests") != 0:
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].verify_calls must be zero when verify=false")
+                if isinstance(vcalls, dict) and isinstance(vcalls.get("accepted"), int):
+                    exp_v_orph = max(0, int(vcalls["accepted"]) - n * gen) if llm_verify else 0
+                    if st.get("verify_orphaned_accepted_calls") != exp_v_orph:
+                        errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].verify_orphaned_accepted_calls mismatch")
+                souts = st.get("sentence_attempt_outcomes")
+                if isinstance(souts, dict):
+                    if sum(int(v) for v in souts.values()) != att:
+                        errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].sentence_attempt_outcomes sum != attempts_total")
+                else:
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].sentence_attempt_outcomes missing")
+                if st.get("base_rows_total") != len(eligible_bases_llm):
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].base_rows_total mismatch")
+                pbc = st.get("per_base_counts") or {}
+                pba = st.get("per_base_attempts") or {}
+                pbca = st.get("per_base_combinations_attempted") or {}
+                bc_actual = Counter(str(r.get("base_record_id")) for r in n_rows)
+                ineligible_llm_bases = sorted(
+                    str(bid) for bid in set(pbc) | set(pba) | set(pbca) if str(bid) not in set(eligible_ids_llm)
+                )
+                if ineligible_llm_bases:
+                    errors.append(
+                        f"llm per_tier[{tname!r}].by_n[{nk!r}] has entries for ineligible base(s): {ineligible_llm_bases[:5]}"
+                    )
+                if any(int(pbc.get(bid, 0)) != int(bc_actual.get(bid, 0)) for bid in eligible_ids_llm):
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].per_base_counts != actual rows")
+                if sum(int(v) for v in pbc.values()) != gen:
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].per_base_counts sum != generated")
+                if st.get("bases_covered") != sum(1 for v in bc_actual.values() if v > 0):
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].bases_covered != bases with rows")
+                if sum(int(v) for v in pba.values()) != att:
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].per_base_attempts sum != attempts_total")
+                if sum(int(v) for v in pbca.values()) != catt:
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].per_base_combinations_attempted sum != combinations_attempted")
+                k_dist = Counter(str(r.get("n_injected_errors")) for r in n_rows)
+                if st.get("k_distribution") != dict(sorted(k_dist.items())):
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].k_distribution != actual rows")
+                ops_dist = Counter(
+                    o[4:] for r in n_rows for o in (r.get("perturbation_ops") or []) if str(o).startswith("llm_")
+                )
+                if st.get("ops_distribution") != dict(sorted(ops_dist.items())):
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].ops_distribution != actual rows")
+                combo_cnt = Counter(
+                    "+".join(str(o)[4:] for o in (r.get("perturbation_ops") or [])) for r in n_rows
+                )
+                if st.get("ops_combo_counts") != dict(sorted(combo_cnt.items(), key=lambda kv: (-kv[1], kv[0]))):
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].ops_combo_counts != actual rows")
+                if st.get("pool_sizes") != _counts_pool_sizes(eligible_bases_llm, languages, Counter(bc_actual)):
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].pool_sizes != actual rows")
+                exp_byl_n: dict[str, dict[str, int]] = {}
+                for r in eligible_bases_llm:
+                    exp_byl_n.setdefault(str(r.get("lang")), {}).setdefault(str(r.get("base_tier")), 0)
+                for r in n_rows:
+                    exp_byl_n.setdefault(str(r.get("lang")), {}).setdefault(str(r.get("base_tier")), 0)
+                    exp_byl_n[str(r.get("lang"))][str(r.get("base_tier"))] += 1
+                if st.get("by_lang") != exp_byl_n:
+                    errors.append(f"llm per_tier[{tname!r}].by_n[{nk!r}].by_lang != actual rows")
+            if tst.get("attempts_total") != t_att:
+                errors.append(f"llm per_tier[{tname!r}].attempts_total != sum(by_n.attempts_total)")
+            if tst.get("verify_attempts_total") != t_vatt:
+                errors.append(f"llm per_tier[{tname!r}].verify_attempts_total != sum(by_n.verify_attempts_total)")
+            if tst.get("skip_counts") != dict(sorted(t_skip.items())):
+                errors.append(f"llm per_tier[{tname!r}].skip_counts != sum(by_n.skip_counts)")
+            if tst.get("llm_calls") != {
+                ck: int(t_gen_calls.get(ck, 0)) for ck in ("requests", "accepted", "skipped", "rejected")
+            }:
+                errors.append(f"llm per_tier[{tname!r}].llm_calls != sum(by_n.llm_calls)")
+            if tst.get("verify_calls") != {
+                ck: int(t_ver_calls.get(ck, 0)) for ck in ("requests", "accepted", "skipped", "rejected")
+            }:
+                errors.append(f"llm per_tier[{tname!r}].verify_calls != sum(by_n.verify_calls)")
+            if tst.get("orphaned_accepted_calls") != sum(
+                int((by_n.get(nk) or {}).get("orphaned_accepted_calls", 0)) for nk in by_n
+            ):
+                errors.append(f"llm per_tier[{tname!r}].orphaned_accepted_calls != sum(by_n)")
+            if tst.get("verify_orphaned_accepted_calls") != sum(
+                int((by_n.get(nk) or {}).get("verify_orphaned_accepted_calls", 0)) for nk in by_n
+            ):
+                errors.append(f"llm per_tier[{tname!r}].verify_orphaned_accepted_calls != sum(by_n)")
+            tbc = Counter(str(r.get("base_record_id")) for r in tier_rows)
+            if any(int((tst.get("per_base_counts") or {}).get(bid, 0)) != int(tbc.get(bid, 0))
+                   for bid in eligible_ids_llm):
+                errors.append(f"llm per_tier[{tname!r}].per_base_counts != actual rows")
+            if tst.get("bases_covered") != sum(1 for v in tbc.values() if v > 0):
+                errors.append(f"llm per_tier[{tname!r}].bases_covered != bases with rows")
+            exp_pba_t = {
+                bid: int(sum(int((by_n.get(str(n), {}).get("per_base_attempts") or {}).get(bid, 0))
+                             for n in t_targets))
+                for bid in eligible_ids_llm
+            }
+            if tst.get("per_base_attempts") != exp_pba_t:
+                errors.append(f"llm per_tier[{tname!r}].per_base_attempts != sum(by_n)")
+            if tst.get("pool_sizes") != _counts_pool_sizes(eligible_bases_llm, languages, Counter(tbc)):
+                errors.append(f"llm per_tier[{tname!r}].pool_sizes != actual rows")
+            exp_byl_t: dict[str, dict[str, int]] = {}
+            for r in eligible_bases_llm:
+                exp_byl_t.setdefault(str(r.get("lang")), {}).setdefault(str(r.get("base_tier")), 0)
+            for r in tier_rows:
+                exp_byl_t[str(r.get("lang"))][str(r.get("base_tier"))] += 1
+            if tst.get("by_lang") != exp_byl_t:
+                errors.append(f"llm per_tier[{tname!r}].by_lang != actual rows")
+            k_dist_t = Counter(str(r.get("n_injected_errors")) for r in tier_rows)
+            if tst.get("k_distribution") != dict(sorted(k_dist_t.items())):
+                errors.append(f"llm per_tier[{tname!r}].k_distribution != actual rows")
+            ops_dist_t = Counter(
+                o[4:] for r in tier_rows for o in (r.get("perturbation_ops") or []) if str(o).startswith("llm_")
+            )
+            if tst.get("ops_distribution") != dict(sorted(ops_dist_t.items())):
+                errors.append(f"llm per_tier[{tname!r}].ops_distribution != actual rows")
+            combos_t = Counter(
+                "+".join(str(o)[4:] for o in (r.get("perturbation_ops") or [])) for r in tier_rows
+            )
+            if tst.get("ops_combo_counts") != dict(sorted(combos_t.items(), key=lambda kv: (-kv[1], kv[0]))):
+                errors.append(f"llm per_tier[{tname!r}].ops_combo_counts != actual rows")
+        if lper_n_flat != expected_lflat:
+            errors.append("manifest negatives.llm_perturbation.per_n != flattened per_tier.by_n")
+        if not isinstance(lneg.get("call_summary"), dict):
+            errors.append("manifest negatives.llm_perturbation.call_summary missing")
+        else:
+            cs_v = lneg["call_summary"]
+            for ck in ("requests", "accepted", "skipped", "rejected", "accepted_row_edits",
+                       "orphaned_accepted_calls", "orphaned_request_ids"):
+                if ck not in cs_v:
+                    errors.append(f"manifest negatives.llm_perturbation.call_summary.{ck} missing")
+        # call_summary structure checks shared with counts branch below
+    if isinstance(lneg, dict) and not llm_strength_mode:
         lcfg_v = lcfg if isinstance(lcfg, dict) else {}
         lcounts_cfg = lcfg_v.get("counts") if isinstance(lcfg_v.get("counts"), dict) else {}
         lops_cfg = lcfg_v.get("ops") if isinstance(lcfg_v.get("ops"), list) else llm_ops_cfg

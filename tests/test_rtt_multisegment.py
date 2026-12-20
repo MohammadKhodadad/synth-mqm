@@ -918,8 +918,13 @@ def test_v3_config_and_v1_v2_snapshots_unchanged():
     v3_raw = json.loads((repo / "configs" / "triplets-8lang-5docs-v3.json").read_text(encoding="utf-8"))
     assert v2["name"] == "triplets-8lang-5docs-v2"
     assert "selection" not in v2["rtt_perturbation"]
-    for key in ("languages", "seed", "acquisition", "multi_perturbation", "llm_perturbation", "triplets", "evaluation", "llm", "output"):
+    for key in ("languages", "seed", "acquisition", "triplets", "evaluation", "llm", "output"):
         assert v3_raw[key] == v2[key], key
+    # v3 strength-tier blocks replace v2 counts (perturbation-strength-tiers task).
+    assert "strength_tiers" in v3_raw["multi_perturbation"] and "counts" not in v3_raw["multi_perturbation"]
+    assert "strength_tiers" in v3_raw["llm_perturbation"] and "counts" not in v3_raw["llm_perturbation"]
+    assert v3_raw["multi_perturbation"]["ops"] == v2["multi_perturbation"]["ops"]
+    assert v3_raw["llm_perturbation"]["ops"] == v2["llm_perturbation"]["ops"]
     v1 = json.loads((repo / "configs" / "triplets-8lang-5docs-v1.json").read_text(encoding="utf-8"))
     assert v1["name"] == "triplets-8lang-5docs-v1"
     assert "types" not in v1["rtt_perturbation"] and "selection" not in v1["rtt_perturbation"]
