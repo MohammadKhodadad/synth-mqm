@@ -37,8 +37,7 @@ _SENT_TERMINALS = ".!?…。！？"
 _CLOSERS = "\"'»”’)]」』】）》〉"
 _SENT_STARTS = "\"'«“„¿¡（「『【"
 
-# Sentence end: terminal punctuation, optional inline citation markers like ".[1][2]", optional closers.
-_SENT_END_RE = re.compile(r'[.!?…。！？]+(?:\s*\[\d+\])*["»”’\')\]」』】）》〉]*')
+# Sentence end regex is defined after the ordinal/quote helpers below.
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
 _WORD_RE = re.compile(r"\S+")
 _ALPHA_RE = re.compile(r"^[^\W\d_]+$", re.UNICODE)
@@ -77,21 +76,102 @@ class Sent:
         return [(m.start(), m.end(), m.group()) for m in _WORD_RE.finditer(self.text)]
 
 
+# Uppercase German month/century/date-unit words that follow ordinal dots (26. Mai,
+# 18. Jahrhunderts). Other languages use lowercase months and are handled by the lowercase guard.
+_ORDINAL_FOLLOW_WORDS = {
+    "Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September",
+    "Oktober", "November", "Dezember", "Jahrhundert", "Jahrhunderts", "Jahrhunderte",
+    "Jahrhunderten", "Jahrzehnt", "Jahrzehnts", "Jahr", "Jahre", "Jahren", "Jahres",
+    "Jahrgang", "Band", "Bandes", "Kapitel", "Abschnitt", "Teil", "Auflage", "Ausgabe",
+    "Jh", "Jhd", "Jahrhundertwende", "Jahrtausend", "Jahrtausends",
+}
+
+_QUOTE_OPEN_CLOSE = {
+    "«": "»", "‹": "›", "「": "」", "『": "』", "《": "》", "〈": "〉", "【": "】",
+}
+_QUOTE_CLOSERS = set(_QUOTE_OPEN_CLOSE.values()) | {"”"}
+
+
+def _feed_quotes(stack: list[str], chunk: str) -> bool:
+    """Update a quote stack with ``chunk`` (ASCII/fullwidth double, curly, German, French, CJK)."""
+    ok = True
+    for ch in chunk:
+        if ch in ('"', '＂'):
+            if stack and stack[-1] == ch:
+                stack.pop()
+            else:
+                stack.append(ch)
+        elif ch == "„":
+            stack.append("de")
+        elif ch == "“":
+            if stack and stack[-1] in ("de", "“"):
+                stack.pop()
+            else:
+                stack.append("“")
+        elif ch == "”":
+            if stack and stack[-1] in ("“", "de"):
+                stack.pop()
+            else:
+                ok = False
+        elif ch in _QUOTE_OPEN_CLOSE:
+            stack.append(_QUOTE_OPEN_CLOSE[ch])
+        elif ch in _QUOTE_CLOSERS:
+            if stack and stack[-1] == ch:
+                stack.pop()
+            else:
+                ok = False
+        elif ch == "‘":
+            stack.append("’")
+        elif ch == "’":
+            if stack and stack[-1] == "’":
+                stack.pop()
+    return ok
+
+
+def has_balanced_quotes(text: str) -> bool:
+    """True when quote pairs in ``text`` are balanced (no orphan quote fragments)."""
+    stack: list[str] = []
+    ok = _feed_quotes(stack, text or "")
+    return ok and not stack
+
+
+def _quote_fragment(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return True
+    if t[0] in "»›」』》〉】”’＂":
+        return True
+    if t[-1] in "«‹「『《〈【„＂":
+        return True
+    return not has_balanced_quotes(t)
+
+
 def _false_sentence_boundary(text: str, m: re.Match[str]) -> bool:
     """True if a punctuation match is an abbreviation/initial/ordinal rather than a sentence end.
 
-    Examples that must NOT split: "s.s. vélum", "D.Phil. prófi", "Þann 25. september", "Thomas W. Simons".
+    Examples that must NOT split: "s.s. vélum", "D.Phil. prófi", "Þann 25. september",
+    "Thomas W. Simons", "Mitte des 18. Jahrhunderts", "am 26. Mai".
     """
     seg = m.group()
     if "." not in seg:
         return False
+    dot = m.start() + seg.rfind(".")
     nxt = text[m.end():].lstrip()[:1]
-    # period followed by a lowercase word => abbreviation / ordinal inside the sentence
+    # period followed by a lowercase word => abbreviation / ordinal / date inside the sentence
     # (unless citation markers follow the period, which normally mark a real sentence end)
     if "[" not in seg and nxt and nxt.islower():
         return True
+    # Ordinal/date dot after 1-4 digits followed by a German month/century/date unit (uppercase).
+    if dot > 0 and text[dot - 1].isdigit():
+        k = dot - 1
+        while k >= 0 and text[k].isdigit():
+            k -= 1
+        ndigits = dot - k - 1
+        if 1 <= ndigits <= 4:
+            m_next = re.match(r"\s+([^\W\d_][\w-]*)", text[dot + 1:], re.UNICODE)
+            if m_next and m_next.group(1) in _ORDINAL_FOLLOW_WORDS:
+                return True
     # single capital letter followed by a period => personal initial ("Thomas W. Simons")
-    dot = m.start() + seg.rfind(".")
     k = dot - 1
     while k >= 0 and text[k].isalpha():
         k -= 1
@@ -101,8 +181,14 @@ def _false_sentence_boundary(text: str, m: re.Match[str]) -> bool:
     return False
 
 
+_SENT_END_RE = re.compile(
+    r'[.!?…。！？]+(?:\s*\[\d+\])*["»”’\'“＂)\]」』】）》〉]*'
+    r'(?:[ \t]*[»›”’」』】）》〉])?'
+)
+
+
 def split_sentences(text: str) -> list[Sent]:
-    """Regex sentence splitter that keeps exact char offsets, with abbreviation/initial guards."""
+    """Regex sentence splitter with exact offsets, abbreviation/ordinal/quote guards."""
     out: list[Sent] = []
     n = len(text)
     start = 0
@@ -115,12 +201,26 @@ def split_sentences(text: str) -> list[Sent]:
         if e > s:
             out.append(Sent(s, e, text[s:e]))
 
+    quote_stack: list[str] = []
+    cursor = 0
     for m in _SENT_END_RE.finditer(text):
         end = m.end()
         seg = m.group()
+        _feed_quotes(quote_stack, text[cursor:end])
+        cursor = end
         cjk_term = any(ch in seg for ch in _CJK_TERMINALS)
-        # CJK sentences are not followed by whitespace: always allow a split after 。！？
-        if end < n and not text[end].isspace() and not cjk_term:
+        # CJK sentences are not followed by whitespace: allow a split after 。！？, except when a
+        # closing CJK quote is embedded in a larger sentence ("「…。」と言った。").
+        if end < n and not text[end].isspace():
+            if not cjk_term:
+                continue
+            if seg.rstrip()[-1:] in "」』】）》〉" and not has_cjk(text[end]) and text[end] not in ".!?。！？":
+                continue
+            if seg.rstrip()[-1:] in "」』】）》〉" and has_cjk(text[end]) and text[end] not in _CJK_TERMINALS:
+                continue
+        # A sentence-ending punctuation inside an open quote does not split until the quote closes;
+        # this prevents orphan quote fragments from partial quoted sentences.
+        if quote_stack:
             continue
         if _false_sentence_boundary(text, m):
             continue
@@ -131,22 +231,152 @@ def split_sentences(text: str) -> list[Sent]:
 
 
 _JUNK_MARKERS = (
-    "http", "www.", "archived from", "from the original on", "retrieved ", "↑", "isbn", "doi:",
-    "pmid", "bibcode", "arxiv", "citace", "externí odkazy", "external links", "references",
-    "reference list", "související články", "afrit af", "geymt þann", "sótt ",
-    "参考文献", "參考文獻", "参考资料", "外部リンク", "関連項目", "脚注", "примечания",
-    "литература", "внешние ссылки", "см. также",
+    "http://", "https://", "www.", "archived from", "from the original on", "retrieved ",
+    "retrieved:", "accessed ", "wayback", "archive.org", "web.archive", "↑", "isbn", "doi:",
+    "doi.org", "pmid", "pmc", "oclc", "bibcode", "arxiv", "jstor", "citace",
+    "externí odkazy", "související články", "afrit af", "geymt þann",
+    "sótt ", "参考文献", "參考文獻", "参考资料", "參考資料", "外部リンク", "外部連結",
+    "外部链接", "関連項目", "脚注", "注釈", "出典", "参见", "參見", "примечания",
+    "литература", "внешние ссылки", "ссылки", "источники", "библиография", "см. также",
+    "原始内容存档", "原始內容存檔", "存档于", "存檔於", "（中文", "(中文", "（原始内容",
+    "translated by", "übersetzung aus", "herausgegeben von", "edited by",
+)
+_JUNK_HEADING_WORDS = {
+    "references", "reference", "reference list", "further reading", "bibliography",
+    "citations", "sources", "external links", "notes", "see also",
+    "参考", "參考", "参考文献", "參考文獻", "参考资料", "參考資料", "外部連結", "外部链接",
+    "関連項目", "脚注", "注釈", "出典", "参见", "參見", "примечания", "литература",
+    "внешние ссылки", "ссылки", "источники", "библиография",
+}
+_JUNK_RE = re.compile(
+    r"(?i)(?:\bdoi\s*:\s*10\.|\b10\.\d{4,9}/|\bisbn(?:-1[03])?\b|\b97[89][-\d]{10,}\b|"
+    r"\b(?:pp?|vol|no|eds?)\.\s*\d+\b|\[\d+\]|https?://|www\.)"
+)
+# Citation-like trailing parenthetical: "(Rowman and Littlefield, 2000)", "(2012)", "(c. 1500)".
+_CITATION_TAIL_RE = re.compile(
+    r"(?i)\(\s*(?:[^()]{0,90}[,;]\s*)?(?:c\.\s*|ca\.\s*)?(?:1[5-9]|20)\d{2}"
+    r"(?:\s*[-–—]\s*(?:1[5-9]|20)?\d{2,4})?\s*\)\s*[.!?]?\s*$"
+)
+_CITATION_LINE_RE = re.compile(
+    r"(?i)(?:\bisbn\b|\bdoi\b|\bpp?\.\s*\d|\bvol\.\s*\d|"
+    r"\(\s*[^()]{0,90}\b(?:1[5-9]|20)\d{2}\b[^()]*\)\s*[.!?]?\s*$|"
+    r"\b(?:press|verlag|books?|publishing|editions?|universit(?:y|ät)|übersetzung|"
+    r"translated by|herausgegeben|edited by)\b[^.\n]{0,100}\b(?:1[5-9]|20)\d{2}\b)"
+)
+_ARCHIVE_FOOTER_RE = re.compile(
+    r"(?i)(?:原始内容存档|原始內容存檔|存档于|存檔於|archived from|from the original on|"
+    r"wayback machine|retrieved from|at the wayback|（中文|\(中文|afrit af|geymt þann|sótt )"
+)
+
+
+def _looks_like_citation_or_title_line(line: str) -> bool:
+    t = (line or "").strip()
+    if not t:
+        return True
+    if _CITATION_LINE_RE.search(t) or _ARCHIVE_FOOTER_RE.search(t):
+        return True
+    return False
+
+
+def _sentence_context_is_junk(text: str, sent: Sent) -> bool:
+    """True if a sentence sits on a citation/bibliography/book-title line or citation block."""
+    line_start = text.rfind("\n", 0, sent.start) + 1
+    line_end = text.find("\n", sent.end)
+    if line_end == -1:
+        line_end = len(text)
+    line = text[line_start:line_end].strip()
+    # A line that itself is citation/title-like (e.g. "Wall Around the West ... (Rowman and
+    # Littlefield, 2000)." or "Black Earth. Der Holocaust ... ISBN ...") is not prose.
+    if _looks_like_citation_or_title_line(line) or _CITATION_TAIL_RE.search(line):
+        return True
+    if any(m in line.lower() for m in _JUNK_MARKERS) and len(line) <= 500:
+        return True
+    lines = text.splitlines()
+    acc = 0
+    idx = None
+    for i, ln in enumerate(lines):
+        if acc <= sent.start <= acc + len(ln):
+            idx = i
+            break
+        acc += len(ln) + 1
+    if idx is None:
+        return False
+    neighbors = [
+        lines[j].strip() for j in range(max(0, idx - 2), min(len(lines), idx + 3))
+        if j != idx and lines[j].strip()
+    ]
+    has_citation_neighbor = any(
+        _looks_like_citation_or_title_line(nb) or _CITATION_TAIL_RE.search(nb)
+        or _ARCHIVE_FOOTER_RE.search(nb) for nb in neighbors
+    )
+    # Short standalone title/subtitle/author lines inside a bibliography/citation block.
+    if has_citation_neighbor and len(line.split()) <= 10 and len(line) <= 180:
+        return True
+    return False
+
+
+_SUBTITLE_LIKE_RE = re.compile(
+    r"(?i)^(?:der|die|das|the|le|la|les|el|los|las)\b[^.!?]{2,80}"
+    r"\b(?:und warum|and why|et pourquoi|y por qué|e por que|und wie|and how)\b[^.!?]*[.!?]$"
 )
 
 
 def is_junk_sentence(text: str) -> bool:
-    """Citation / reference / archive-footer lines that are not prose translation targets."""
-    low = text.lower()
+    """Citation / reference / archive-footer / URL / DOI / ISBN / quote-fragment lines."""
+    t = (text or "").strip()
+    if not t:
+        return True
+    low = t.lower()
+    if low.strip(" .:：") in _JUNK_HEADING_WORDS:
+        return True
     if any(m in low for m in _JUNK_MARKERS):
         return True
-    if text[:1] in "\"„“„'«":
+    if _JUNK_RE.search(t) or _ARCHIVE_FOOTER_RE.search(t):
+        return True
+    if _CITATION_LINE_RE.search(t) or _CITATION_TAIL_RE.search(t):
+        return True
+    if _SUBTITLE_LIKE_RE.match(t):
+        return True
+    if _quote_fragment(t):
         return True
     return False
+
+
+def is_strict_prose_sentence(text: str, min_words: int = 6) -> bool:
+    """Strict heuristic prose-sentence eligibility shared by generator, pools and validator.
+
+    Requires a complete, capitalised/terminal sentence unit with balanced quotes, no citation /
+    reference / archive footer / URL / DOI / ISBN / title-like parenthetical tail, and at least
+    ``min_words`` word units (CJK characters counted individually via word_count).
+    """
+    t = (text or "").strip()
+    if not t or "\n" in t or "\r" in t or "\t" in t:
+        return False
+    if not sentence_start_ok(t[0]):
+        return False
+    if word_count(t) < min_words:
+        return False
+    # Last non-space character must be a terminal or a valid closing quote/closer after one.
+    if t[-1] not in _SENT_TERMINALS and t[-1] not in _CLOSERS:
+        return False
+    if t[-1] in _CLOSERS:
+        core = t.rstrip(_CLOSERS + " \t")
+        if not core or core[-1] not in _SENT_TERMINALS:
+            return False
+    if is_junk_sentence(t):
+        return False
+    if _quote_fragment(t):
+        return False
+    if _SUBTITLE_LIKE_RE.match(t):
+        return False
+    if t.count("(") != t.count(")") or t.count("[") != t.count("]"):
+        return False
+    # Reject obvious mis-split ordinal/date fragments and dangling colon fragments.
+    if re.fullmatch(r"(?:[A-Z][\w-]*\s+)?\d{1,4}\.", t):
+        return False
+    if t.endswith(":") or t.endswith(";"):
+        return False
+    return True
 
 
 def _eligible_sents(text: str, min_words: int = 8) -> list[Sent]:
@@ -164,13 +394,55 @@ def _eligible_sents(text: str, min_words: int = 8) -> list[Sent]:
             continue
         if is_junk_sentence(s.text):
             continue
+        if _sentence_context_is_junk(text, s):
+            continue
+        if not is_strict_prose_sentence(s.text, min_words=min_words):
+            continue
         out.append(s)
     return out
 
 
 def prose_sentences(text: str, min_words: int = 8) -> list[Sent]:
-    """Public helper: prose, non-citation, capitalised sentences with exact offsets."""
+    """Public helper: strict prose, non-citation sentences with exact offsets."""
     return _eligible_sents(text, min_words=min_words)
+
+
+# Classic replay compatibility selector (pre-P1-4 junk/quote-start behavior). New deterministic
+# ops and strict pools use the strict helpers above; the archived classic LLM replay fixtures
+# were recorded against this historical sentence selection.
+_LEGACY_JUNK_MARKERS = (
+    "http", "www.", "archived from", "from the original on", "retrieved ", "↑", "isbn", "doi:",
+    "pmid", "bibcode", "arxiv", "citace", "externí odkazy", "external links", "references",
+    "reference list", "související články", "afrit af", "geymt þann", "sótt ",
+    "参考文献", "參考文獻", "参考资料", "外部リンク", "関連項目", "脚注", "примечания",
+    "литература", "внешние ссылки", "см. также",
+)
+
+
+def legacy_is_junk_sentence(text: str) -> bool:
+    """Pre-P1-4 citation/quote-start junk predicate (legacy RTT/anchored compatibility)."""
+    low = text.lower()
+    if any(m in low for m in _LEGACY_JUNK_MARKERS):
+        return True
+    return text[:1] in "\"„“„'«"
+
+
+def legacy_prose_sentences(text: str, min_words: int = 8) -> list[Sent]:
+    """Historical prose-sentence selection used only for classic replay-fixture compatibility."""
+    out: list[Sent] = []
+    for s in split_sentences(text):
+        if word_count(s.text) < min_words:
+            continue
+        if "\n" in s.text:
+            continue
+        if s.text[-1] not in _SENT_TERMINALS and s.text[-1] not in _CLOSERS:
+            continue
+        if not sentence_start_ok(s.text[0]):
+            continue
+        if legacy_is_junk_sentence(s.text):
+            continue
+        out.append(s)
+    return out
 
 
 def prose_ratio(text: str) -> float:
@@ -185,7 +457,7 @@ def prose_ratio(text: str) -> float:
         if s.text[-1] not in _SENT_TERMINALS and s.text[-1] not in _CLOSERS:
             continue
         total += 1
-        if not is_junk_sentence(s.text):
+        if not is_junk_sentence(s.text) and not _sentence_context_is_junk(text, s):
             prose += 1
     return (prose / total) if total else 0.0
 
@@ -195,6 +467,7 @@ def prose_ratio(text: str) -> float:
 # lexicons + script/length bounds. Public helpers are reused by the generator and validator.
 NE_SWAP_STRICT_POLICY = "strict_v1"
 NE_SWAP_STRICT_NOTE = "proper-name entity replaced by a different entity"
+TEXT_STRICT_POLICY = "strict_v1"
 ENTITY_MAX_TOKENS = 4
 ENTITY_MAX_CHARS = 45
 
@@ -962,6 +1235,8 @@ def op_sentence_duplicate(text: str, rng: random.Random, ctx: dict[str, Any]) ->
     sent = rng.choice(sents)
     ins = " " + sent.text
     new_text = text[: sent.end] + ins + text[sent.end :]
+    if has_balanced_quotes(text) and not has_balanced_quotes(new_text):
+        return None
     ns = sent.end + 1
     err = make_error(
         "accuracy", "addition", "major", ns, ns + len(sent.text), sent.text,
@@ -981,6 +1256,8 @@ def op_sentence_delete(text: str, rng: random.Random, ctx: dict[str, Any]) -> tu
     right = text[sent.end :]
     # Keep a single separator when both sides of the cut were separated by whitespace.
     new_text = left + right
+    if has_balanced_quotes(text) and not has_balanced_quotes(new_text):
+        return None
     err = make_error(
         "accuracy", "omission", "major", len(left), len(left), "",
         perturbation="sentence_delete",
@@ -1031,7 +1308,17 @@ def op_unrelated_insert(text: str, rng: random.Random, ctx: dict[str, Any]) -> t
     pool = ctx.get("sentence_pool") or []
     if not pool:
         return None
-    candidates = [p for p in pool if p not in text]
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for p in pool:
+        if not isinstance(p, str) or p in seen or p in text:
+            continue
+        # Strict pristine pool: complete prose sentences only (no citation/book-title/subtitle/
+        # archive-footer/URL/template/quote-fragment boilerplate).
+        if not is_strict_prose_sentence(p, min_words=4):
+            continue
+        seen.add(p)
+        candidates.append(p)
     if not candidates:
         return None
     tgt_sents = _eligible_sents(text, min_words=6)
@@ -1058,7 +1345,10 @@ def op_char_typo(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[st
     sents = _eligible_sents(text, min_words=8)
     rng.shuffle(sents)
     for sent in sents:
-        cands = [w for w in sent.words if len(w[2]) >= 6 and _ALPHA_RE.match(w[2])]
+        cands = [
+            w for w in sent.words
+            if len(w[2]) >= 6 and _ALPHA_RE.match(w[2]) and not has_cjk(w[2])
+        ]
         if not cands:
             continue
         rng.shuffle(cands)
@@ -1135,32 +1425,113 @@ def op_case_error(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[s
     return new_text, err
 
 
-_PAREN_RE = re.compile(r"\s?\(([^()]{12,180})\)")
+_PAREN_SCAN_RE = re.compile(r"\(([^()]{12,180})\)")
+
+
+def _parenthetical_content_units(text: str) -> int:
+    """Count substantive explanatory word/CJK-character units in a parenthetical inner text."""
+    if has_cjk(text):
+        cjk_chars = len(_CJK_RE.findall(text))
+        latin = [w.casefold() for w in re.findall(r"[^\W\d_]+", _CJK_RE.sub(" ", text), re.UNICODE)]
+        content = [w for w in latin if len(w) >= 3 and w not in _ENTITY_STOPWORDS_LOWER]
+        return cjk_chars + len(content)
+    words = [w.casefold() for w in re.findall(r"[^\W\d_]+", text, re.UNICODE)]
+    return sum(
+        1 for w in words
+        if len(w) >= 3 and w not in _ENTITY_STOPWORDS_LOWER and w not in _COMMON_NON_ENTITY_WORDS
+    )
+
+
+def is_strict_parenthetical(inner: str, *, doc_has_cjk: bool = False) -> bool:
+    """True when a parenthetical deletion is substantive and free of dates/citations/residue risk."""
+    t = (inner or "").strip()
+    if not t or len(t) > 180:
+        return False
+    if doc_has_cjk and not has_cjk(t):
+        # Latin-script glosses/names inside CJK prose are low-value deletions.
+        return False
+    if re.search(r"\d", t):
+        # Years/dates/ranges/number-only parentheticals (1563-1620, c. 1500, 1998, 18 de agosto...).
+        return False
+    if re.search(
+        r"(?i)\b(?:dynasty|dynastie|dinast[ií]a|dinastia|династия|王朝|isbn|doi|issn|oclc|pmid|"
+        r"jstor|arxiv|pp?\.|vol\.|no\.|eds?\.|et al\.?|press|verlag|books?|publishing|"
+        r"editions?|translated by|übersetzung|herausgegeben|journal|review|citation|cited)\b",
+        t,
+    ):
+        return False
+    if re.search(
+        r"(?i)\b(?:english|englisch|french|français|german|deutsch|spanish|español|"
+        r"portuguese|português|italian|italiano|russian|русск\w*|latin|lit\.|literally|"
+        r"aka|a\.k\.a\.|also known as)\b",
+        t,
+    ):
+        return False
+    if not has_balanced_quotes(t) or "[" in t or "]" in t:
+        return False
+    if _quote_fragment(t):
+        return False
+    toks = t.split()
+    if not (3 <= len(toks) <= 18):
+        return False
+    if _parenthetical_content_units(t) < 3:
+        return False
+    return True
+
+
+def _parenthetical_deletion_candidate(text: str, ms: int, me: int) -> tuple[int, str] | None:
+    """Compute clean deletion point/text for parentheses [ms,me); None if residue would remain."""
+    after = text[me:]
+    ds = ms
+    # Include adjacent whitespace only when it does not join words or leave a space before punct.
+    ws_start = ms
+    while ws_start > 0 and text[ws_start - 1] in " \t":
+        ws_start -= 1
+    if ws_start < ms:
+        if not after or after[0].isspace() or after[0] in ".,;:!?)]}>”’»":
+            ds = ws_start
+        else:
+            ds = ms
+    prev = text[ds - 1] if ds > 0 else ""
+    nxt = text[me] if me < len(text) else ""
+    if prev and nxt and prev.isalnum() and nxt.isalnum():
+        return None
+    new_text = text[:ds] + text[me:]
+    # Check local punctuation/spacing residue created at the join; skip rather than produce
+    # ",.", double commas, orphan brackets, "word  next" or "word ." artifacts.
+    win_start = max(0, ds - 2)
+    win_end = min(len(new_text), ds + len(after) + 3)
+    around = new_text[win_start:win_end]
+    if re.search(r",\s*[.!?;:,]|[,;:]\s*[,.]|[ \t]{2,}|\(\s*\)|\[\s*\]|[ \t][.,;:!?]|,\s*,", around):
+        return None
+    if has_balanced_quotes(text) and not has_balanced_quotes(new_text):
+        return None
+    return ds, new_text
 
 
 def op_parenthetical_delete(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
-    """Delete a parenthetical phrase (3-18 words) from a prose sentence."""
-    cands: list[tuple[int, int, str]] = []
+    """Delete a substantive explanatory parenthetical (3-18 words) with clean punctuation."""
+    cands: list[tuple[int, str, str]] = []
     for sent in _eligible_sents(text, min_words=8):
-        for m in _PAREN_RE.finditer(sent.text):
+        sent_cjk = has_cjk(sent.text)
+        for m in _PAREN_SCAN_RE.finditer(sent.text):
             inner = m.group(1)
-            wc = len(inner.split())
-            if not (3 <= wc <= 18):
+            if not is_strict_parenthetical(inner, doc_has_cjk=sent_cjk):
                 continue
-            if not any(ch.isalpha() for ch in inner):
+            ms = sent.start + m.start()
+            me = sent.start + m.end()
+            cand = _parenthetical_deletion_candidate(text, ms, me)
+            if cand is None:
                 continue
-            # skip year/range-only parentheticals e.g. "(1563-1620)" or "(c. 1500)"
-            if all(not any(ch.isalpha() for ch in tok) for tok in inner.split()):
-                continue
-            cands.append((sent.start + m.start(), sent.start + m.end(), m.group(0)))
+            ds, new_text = cand
+            cands.append((ds, text[ms:me], new_text))
     if not cands:
         return None
-    s, e, removed = rng.choice(cands)
-    new_text = text[:s] + text[e:]
+    s, removed, new_text = rng.choice(cands)
     err = make_error(
         "accuracy", "omission", "major", s, s, "",
         perturbation="parenthetical_delete",
-        removed_text=removed.strip(),
+        removed_text=removed,
         note="parenthetical phrase omitted",
         source_inspiration="DEMETR #5 omitted prepositional phrase / #20 omitted adj/adv; coverage deletion",
     )
@@ -1168,14 +1539,15 @@ def op_parenthetical_delete(text: str, rng: random.Random, ctx: dict[str, Any]) 
 
 
 def op_word_drop(text: str, rng: random.Random, ctx: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
-    """Delete one content-like word (alphabetic, length >= 6, not sentence-initial) from a sentence."""
+    """Delete one content-like non-CJK word (alphabetic, length >= 6, non-sentence-initial)."""
     sents = _eligible_sents(text, min_words=8)
     rng.shuffle(sents)
     for sent in sents:
         ws = sent.words
         cands = [
             (i, w) for i, w in enumerate(ws)
-            if 1 <= i < len(ws) - 1 and len(w[2]) >= 6 and _ALPHA_RE.match(w[2]) and not w[2][0].isupper()
+            if 1 <= i < len(ws) - 1 and len(w[2]) >= 6 and _ALPHA_RE.match(w[2])
+            and not has_cjk(w[2]) and not w[2][0].isupper()
         ]
         if not cands:
             continue
@@ -1261,8 +1633,12 @@ def op_sentence_truncate(text: str, rng: random.Random, ctx: dict[str, Any]) -> 
         # Use the LAST boundary so the removed part is the final clause (most natural undertranslation).
         i, before, k = cands[-1]
         new_sent = before.rstrip(",;:—–- ") + "."
+        if not has_balanced_quotes(new_sent) or _quote_fragment(new_sent):
+            continue
         removed = st[i:].strip(" ,;:—–-")
         new_text = text[: sent.start] + new_sent + text[sent.end :]
+        if has_balanced_quotes(text) and not has_balanced_quotes(new_text):
+            continue
         pos = sent.start + len(new_sent)
         err = make_error(
             "accuracy", "omission", "major", pos, pos, "",

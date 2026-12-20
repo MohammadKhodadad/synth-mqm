@@ -87,9 +87,9 @@ from .llm_perturb import (
 from .perturb import (
     NE_SWAP_STRICT_POLICY,
     PERTURBATIONS,
+    TEXT_STRICT_POLICY,
     apply_perturbation,
     extract_entities,
-    is_junk_sentence,
     prose_sentences,
     sentence_start_ok,
     split_sentences,
@@ -529,7 +529,7 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
     mcfg = cfg["multi_perturbation"]
     if not isinstance(mcfg, dict):
         raise ValueError("config.multi_perturbation must be a JSON object")
-    allowed_mkeys = {"enabled", "counts", "strength_tiers", "ops", "seed", "count", "min_errors", "max_errors", "ne_swap_policy"}
+    allowed_mkeys = {"enabled", "counts", "strength_tiers", "ops", "seed", "count", "min_errors", "max_errors", "ne_swap_policy", "text_policy"}
     bad_mkeys = sorted(set(mcfg) - allowed_mkeys)
     if bad_mkeys:
         raise ValueError(f"unknown multi_perturbation config key(s): {bad_mkeys}")
@@ -540,6 +540,13 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
                 f"multi_perturbation.ne_swap_policy must be {NE_SWAP_STRICT_POLICY!r} (only allowed value), got {nsp!r}"
             )
         mcfg["ne_swap_policy"] = NE_SWAP_STRICT_POLICY
+    if "text_policy" in raw_mcfg:
+        tsp = mcfg.get("text_policy")
+        if tsp != TEXT_STRICT_POLICY:
+            raise ValueError(
+                f"multi_perturbation.text_policy must be {TEXT_STRICT_POLICY!r} (only allowed value), got {tsp!r}"
+            )
+        mcfg["text_policy"] = TEXT_STRICT_POLICY
     menabled = mcfg.get("enabled", False)
     if not isinstance(menabled, bool):
         raise ValueError("multi_perturbation.enabled must be a boolean")
@@ -1155,9 +1162,7 @@ def _triplet_pools(anchors: list[dict[str, Any]], langs: list[str], seed: int) -
         for d in docs_l:
             text = d["target_text"]
             sents: list[str] = []
-            for s in split_sentences(text):
-                if "\n" in s.text or is_junk_sentence(s.text):
-                    continue
+            for s in prose_sentences(text, min_words=8):
                 if 8 <= word_count(s.text) <= 30 and s.text.rstrip()[-1:] in ".!?…。！？" and sentence_start_ok(s.text[0]):
                     sents.append(s.text)
             sents_by_doc[d["doc_id"]] = sents
@@ -1190,6 +1195,7 @@ def _build_single_negative_row(
     provenance: dict[str, Any] = {
         "generator": "deterministic", "op": op, "seed_key": seed_key, "base_tier": tier,
         "base_record_id": base["record_id"], "research": spec["research"], "note": spec["description"],
+        "text_policy": TEXT_STRICT_POLICY,
     }
     if op == "ne_swap":
         provenance["ne_swap_policy"] = NE_SWAP_STRICT_POLICY
@@ -1407,6 +1413,7 @@ def build_multi_negative_rows(
         "enabled": enabled, "count": int(mcfg["count"]), "min_errors": min_e, "max_errors": max_e,
         "ops": ops_pool, "seed": mseed,
         **({"ne_swap_policy": mcfg["ne_swap_policy"]} if "ne_swap_policy" in mcfg else {}),
+        **({"text_policy": mcfg["text_policy"]} if "text_policy" in mcfg else {}),
     }
     base_ids = [str(b["record_id"]) for b in base_rows]
     info: dict[str, Any] = {
@@ -1503,7 +1510,7 @@ def build_multi_negative_rows(
             provenance_multi: dict[str, Any] = {
                 "generator": "deterministic_multi", "ops": list(ops_chosen), "n_injected_errors": k,
                 "seed_key": rng_seed, "visit": pass_no, "attempt": attempt, "base_tier": tier,
-                "base_record_id": base["record_id"],
+                "base_record_id": base["record_id"], "text_policy": TEXT_STRICT_POLICY,
                 "research": [PERTURBATIONS[o]["research"] for o in ops_chosen],
                 "note": "Sequential composition with unchanged-prefix/suffix span mapping; attempts touching a "
                         "previous error span or overlapping were rejected and retried.",
@@ -1679,7 +1686,7 @@ def _attempt_counts_multi_combo(
                 "generator": "deterministic_multi", "ops": list(combo), "n_injected_errors": n,
                 "seed_key": rng_seed, "attempt": attempt, "base_tier": tier,
                 "base_record_id": base["record_id"], "selection": "counts",
-                "mode": "all" if value == "all" else "numeric",
+                "mode": "all" if value == "all" else "numeric", "text_policy": TEXT_STRICT_POLICY,
                 **({"ne_swap_policy": NE_SWAP_STRICT_POLICY} if "ne_swap" in combo else {}),
                 "research": [PERTURBATIONS[o]["research"] for o in combo],
                 "note": "Sequential composition in canonical ops order with unchanged-prefix/suffix span "
@@ -1724,6 +1731,8 @@ def build_counts_negative_rows(
     config_info = {"enabled": enabled, "counts": copy.deepcopy(counts_cfg), "ops": list(ops_pool), "seed": mseed}
     if "ne_swap_policy" in mcfg:
         config_info["ne_swap_policy"] = mcfg["ne_swap_policy"]
+    if "text_policy" in mcfg:
+        config_info["text_policy"] = mcfg["text_policy"]
 
     def _skeleton(n: int, value: Any) -> dict[str, Any]:
         mode = "all" if value == "all" else "numeric"
@@ -2085,7 +2094,7 @@ def _build_strength_multi_row(
             "seed_key": rng_seed, "attempt": int(attempt), "base_tier": tier,
             "base_record_id": base["record_id"], "selection": "strength_tiers",
             "perturbation_tier": tier_name, "tier_errors_range": list(errors_range),
-            "distinct_sentences": bool(distinct_sentences),
+            "distinct_sentences": bool(distinct_sentences), "text_policy": TEXT_STRICT_POLICY,
             **({"ne_swap_policy": NE_SWAP_STRICT_POLICY} if "ne_swap" in combo else {}),
             "research": [PERTURBATIONS[o]["research"] for o in combo],
             "note": "Strength-tier sequential composition in canonical ops order with unchanged-prefix/suffix "
@@ -2188,6 +2197,7 @@ def build_strength_tier_negative_rows(
     config_info = {
         "enabled": enabled, "strength_tiers": copy.deepcopy(st_cfg), "ops": list(ops_pool), "seed": mseed,
         **({"ne_swap_policy": mcfg["ne_swap_policy"]} if "ne_swap_policy" in mcfg else {}),
+        **({"text_policy": mcfg["text_policy"]} if "text_policy" in mcfg else {}),
     }
     rows_out: list[dict[str, Any]] = []
     per_tier: dict[str, dict[str, Any]] = {}
@@ -4748,6 +4758,8 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
 
     if "ne_swap_policy" in cfg["multi_perturbation"]:
         negatives_info["ne_swap_policy"] = cfg["multi_perturbation"]["ne_swap_policy"]
+    if "text_policy" in cfg["multi_perturbation"]:
+        negatives_info["text_policy"] = cfg["multi_perturbation"]["text_policy"]
 
     # -- 3b. LLM perturbations (optional counts mode; single + multi) ---------------------------
     det_neg_rows = list(neg_rows)
@@ -5620,6 +5632,18 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
             "without policy/marker remain accepted as historical legacy."
         )
         lines.append("")
+    _text_policy_rep = (manifest.get("config", {}).get("multi_perturbation") or {}).get("text_policy")
+    if _text_policy_rep:
+        lines.append(
+            f"- **Strict deterministic text policy (`{_text_policy_rep}`):** new deterministic rows carry "
+            f"`provenance.text_policy='{_text_policy_rep}'`; sentence units use ordinal/date-aware splitting, "
+            "quote-balanced prose eligibility, and citation/URL/DOI/ISBN/archive-footer/book-title/quote-fragment "
+            "skip checks; `word_drop`/`char_typo` skip CJK tokens, `parenthetical_delete` accepts only substantive "
+            "3+ content-unit non-date/citation/non-Latin-gloss parentheticals with clean punctuation, and "
+            "`unrelated_insert` only inserts strict complete prose sentences from a filtered pool. Heuristic "
+            "filter, not a linguistic parser; legacy datasets without policy/marker remain accepted."
+        )
+        lines.append("")
     lines.append("Each base row (`human` for all 8 languages; `better` for non-English where present) is perturbed with the configured ops. "
                  "Ops that cannot apply (e.g. `case_error`/`ne_swap`/`word_swap` on zh/ja, `sentence_truncate` without Latin clause starters) "
                  "or land on non-prose/citation sentences are skipped; the remaining ops fill the pool. Gold MQM errors/scores are by "
@@ -6126,6 +6150,17 @@ def render_triplets_reader(out_dir: Path) -> Path:
             "scripts, &lt;=4 tokens / &lt;=45 chars, no shared normalized token, comparable shape/length/script); "
             "rows containing <code>ne_swap</code> carry <code>provenance.ne_swap_policy</code>; candidates without "
             "a valid pair are skipped. Deterministic heuristic proper-name filter, not a full NER; legacy datasets "
+            "without policy/marker remain accepted.</p>"
+        )
+    _text_policy_rd = ((manifest.get("config") or {}).get("multi_perturbation") or {}).get("text_policy")
+    if _text_policy_rd:
+        parts.append(
+            "<p class='note'><b>Strict deterministic text policy "
+            f"<code>{esc(_text_policy_rd)}</code>:</b> new deterministic rows carry "
+            "<code>provenance.text_policy</code>; ordinal/date-aware sentence splitting, quote-balanced prose "
+            "eligibility, citation/reference/URL/DOI/ISBN/archive-footer/book-title skip checks, CJK token skips "
+            "for <code>word_drop</code>/<code>char_typo</code>, substantive-only clean <code>parenthetical_delete</code>, "
+            "and strict-prose <code>unrelated_insert</code> pool. Heuristic, not a full parser; legacy datasets "
             "without policy/marker remain accepted.</p>"
         )
     groups_rd = manifest.get("groups") or {}

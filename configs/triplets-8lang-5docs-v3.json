@@ -49,6 +49,7 @@
   "multi_perturbation": {
     "enabled": true,
     "ne_swap_policy": "strict_v1",
+    "text_policy": "strict_v1",
     "ops": [
       "char_typo",
       "word_drop",

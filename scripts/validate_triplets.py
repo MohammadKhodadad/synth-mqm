@@ -79,8 +79,12 @@ from synth_mqm.llm_perturb import levenshtein_ratio as llm_levenshtein_ratio  # 
 from synth_mqm.perturb import (  # noqa: E402
     NE_SWAP_STRICT_NOTE,
     PERTURBATIONS,
+    TEXT_STRICT_POLICY,
+    has_balanced_quotes,
     has_cjk,
     is_strict_named_entity,
+    is_strict_parenthetical,
+    is_strict_prose_sentence,
     split_sentences,
     strict_ne_swap_problems,
     word_count,
@@ -343,6 +347,121 @@ def _check_ne_swap_strict(rid: str, err: dict[str, Any], cand: str) -> list[str]
         )
     if err.get("type") != "accuracy/mistranslation" or err.get("severity") != "major":
         problems.append(f"{rid}: strict ne_swap type/severity must be accuracy/mistranslation major")
+    return problems
+
+
+def _check_text_policy_strict(
+    rid: str, base: str, cand: str, errs: list[dict[str, Any]], ops_field: list[str],
+) -> list[str]:
+    """Strict_v1 deterministic text-policy checks for affected ops (CJK units, parentheticals, sentences)."""
+    problems: list[str] = []
+    for err in errs:
+        if not isinstance(err, dict):
+            continue
+        op = err.get("perturbation")
+        note = str(err.get("note") or "")
+        if op == "word_drop":
+            rem = err.get("removed_text")
+            if not isinstance(rem, str) or not rem:
+                problems.append(f"{rid}: strict word_drop removed_text missing/non-string")
+            else:
+                if has_cjk(rem):
+                    problems.append(f"{rid}: strict word_drop removed CJK phrase/token {rem!r} (must skip CJK units)")
+                if any(ch.isspace() for ch in rem) or not rem.isalpha():
+                    problems.append(f"{rid}: strict word_drop removed span is not one content word: {rem!r}")
+            if note != "single content word deleted":
+                problems.append(f"{rid}: strict word_drop note {note!r} != 'single content word deleted'")
+        elif op == "char_typo":
+            orig = err.get("original_span_text")
+            span = err.get("span_text")
+            if not isinstance(orig, str) or not isinstance(span, str):
+                problems.append(f"{rid}: strict char_typo original/span missing/non-string")
+            else:
+                if has_cjk(orig) or has_cjk(span):
+                    problems.append(f"{rid}: strict char_typo targets CJK text {orig!r} -> {span!r}")
+                if len(orig) < 6 or not orig.isalpha() or not span.isalpha():
+                    problems.append(f"{rid}: strict char_typo is not a word-internal alphabetic edit")
+                deletion_ok = len(span) == len(orig) - 1 and any(
+                    span == orig[:i] + orig[i + 1:] for i in range(len(orig))
+                )
+                transpose_ok = len(span) == len(orig) and any(
+                    span == orig[:i] + orig[i + 1] + orig[i] + orig[i + 2:]
+                    for i in range(len(orig) - 1)
+                )
+                if not (deletion_ok or transpose_ok):
+                    problems.append(f"{rid}: strict char_typo span is not a single-char deletion/transposition")
+                expected_note = (
+                    "single-character deletion inside a word (misspelling)" if deletion_ok
+                    else "single-character transposition inside a word (misspelling)"
+                )
+                if note != expected_note:
+                    problems.append(f"{rid}: strict char_typo note {note!r} != {expected_note!r}")
+        elif op == "parenthetical_delete":
+            rem = err.get("removed_text")
+            if not isinstance(rem, str) or not (rem.startswith("(") and rem.endswith(")")):
+                problems.append(f"{rid}: strict parenthetical_delete removed_text not a parenthetical: {rem!r}")
+            else:
+                inner = rem[1:-1]
+                s_ctx = err.get("span_start")
+                target_sent = cand
+                if isinstance(s_ctx, int) and not isinstance(s_ctx, bool):
+                    for sent in split_sentences(cand):
+                        if sent.start <= s_ctx <= sent.end:
+                            target_sent = sent.text
+                            break
+                if not is_strict_parenthetical(inner, doc_has_cjk=has_cjk(target_sent)):
+                    problems.append(
+                        f"{rid}: strict parenthetical_delete removed low-impact/non-substantive/gloss parenthetical {rem!r}"
+                    )
+            if note != "parenthetical phrase omitted":
+                problems.append(f"{rid}: strict parenthetical_delete note {note!r} != 'parenthetical phrase omitted'")
+            s = err.get("span_start")
+            if isinstance(s, int) and not isinstance(s, bool) and 0 <= s <= len(cand):
+                around = cand[max(0, s - 3):min(len(cand), s + 3)]
+                if re.search(
+                    r",\s*[.!?;:,]|[,;:]\s*[,.]|[ \t]{2,}|\(\s*\)|\[\s*\]|[ \t][.,;:!?]",
+                    around,
+                ):
+                    problems.append(f"{rid}: strict parenthetical_delete leaves punctuation/spacing residue")
+        elif op == "unrelated_insert":
+            inserted = err.get("span_text")
+            if not isinstance(inserted, str) or not is_strict_prose_sentence(inserted, min_words=4):
+                problems.append(
+                    f"{rid}: strict unrelated_insert inserted span is not a strict complete prose sentence: "
+                    f"{str(inserted)[:80]!r}"
+                )
+            if note != "unrelated sentence from another document inserted (detached hallucination)":
+                problems.append(f"{rid}: strict unrelated_insert note mismatch")
+        elif op in ("sentence_delete", "sentence_duplicate"):
+            txt = err.get("removed_text") if op == "sentence_delete" else err.get("span_text")
+            if not isinstance(txt, str) or not is_strict_prose_sentence(txt, min_words=8):
+                problems.append(
+                    f"{rid}: strict {op} unit is not a strict complete prose sentence: {str(txt)[:100]!r}"
+                )
+            expected_note = "whole sentence omitted" if op == "sentence_delete" else "sentence duplicated"
+            if note != expected_note:
+                problems.append(f"{rid}: strict {op} note {note!r} != {expected_note!r}")
+            if has_balanced_quotes(base) and not has_balanced_quotes(cand):
+                problems.append(f"{rid}: strict {op} leaves unbalanced quotes in candidate")
+        elif op == "sentence_truncate":
+            orig = err.get("original_span_text")
+            if not isinstance(orig, str) or not is_strict_prose_sentence(orig, min_words=14):
+                problems.append(
+                    f"{rid}: strict sentence_truncate original_span_text is not a strict complete prose sentence: "
+                    f"{str(orig)[:100]!r}"
+                )
+            if not note.startswith("final clause removed at a punctuation boundary"):
+                problems.append(f"{rid}: strict sentence_truncate note mismatch: {note!r}")
+            s = err.get("span_start")
+            if isinstance(s, int) and not isinstance(s, bool):
+                for sent in split_sentences(cand):
+                    if sent.start <= s <= sent.end:
+                        if not is_strict_prose_sentence(sent.text, min_words=4):
+                            problems.append(
+                                f"{rid}: strict sentence_truncate candidate sentence is a fragment/junk/quote "
+                                f"fragment: {sent.text[:100]!r}"
+                            )
+                        break
     return problems
 
 
@@ -1394,6 +1513,12 @@ def validate(dataset_dir: Path) -> list[str]:
             f"manifest config.multi_perturbation.ne_swap_policy invalid: {mcfg.get('ne_swap_policy')!r} "
             "(only 'strict_v1' allowed)"
         )
+    text_policy_configured = "text_policy" in mcfg
+    if text_policy_configured and mcfg.get("text_policy") != TEXT_STRICT_POLICY:
+        errors.append(
+            f"manifest config.multi_perturbation.text_policy invalid: {mcfg.get('text_policy')!r} "
+            "(only 'strict_v1' allowed)"
+        )
     if "enabled" in mcfg and not isinstance(mcfg.get("enabled"), bool):
         errors.append("manifest config.multi_perturbation.enabled must be boolean")
     mops_cfg = mcfg.get("ops") or []
@@ -1416,7 +1541,7 @@ def validate(dataset_dir: Path) -> list[str]:
     mcount = 0
     mmin, mmax = 2, 3
     if m_strength_mode:
-        bad_mskeys = sorted(set(mcfg) - {"enabled", "strength_tiers", "ops", "seed", "ne_swap_policy"})
+        bad_mskeys = sorted(set(mcfg) - {"enabled", "strength_tiers", "ops", "seed", "ne_swap_policy", "text_policy"})
         if bad_mskeys:
             errors.append(f"manifest config.multi_perturbation strength_tiers mode has unexpected key(s): {bad_mskeys}")
         if list(neg_ops_cfg) != list(mops_cfg):
@@ -1482,7 +1607,7 @@ def validate(dataset_dir: Path) -> list[str]:
                 if isinstance(st_raw, dict) and not bad_mskeys and st_ranges:
                     errors.append("manifest config.multi_perturbation.strength_tiers is not canonical normalized form")
     elif counts_mode:
-        bad_ckey = sorted(set(mcfg) - {"enabled", "counts", "ops", "seed", "ne_swap_policy"})
+        bad_ckey = sorted(set(mcfg) - {"enabled", "counts", "ops", "seed", "ne_swap_policy", "text_policy"})
         if bad_ckey:
             errors.append(f"manifest config.multi_perturbation counts mode has unexpected key(s): {bad_ckey}")
         if list(neg_ops_cfg) != list(mops_cfg):
@@ -1508,7 +1633,7 @@ def validate(dataset_dir: Path) -> list[str]:
     else:
         if mcfg.get("counts") is not None:
             errors.append("manifest config.multi_perturbation.counts must be an object or null")
-        bad_mkeys = sorted(set(mcfg) - {"enabled", "count", "min_errors", "max_errors", "ops", "seed", "counts", "ne_swap_policy"})
+        bad_mkeys = sorted(set(mcfg) - {"enabled", "count", "min_errors", "max_errors", "ops", "seed", "counts", "ne_swap_policy", "text_policy"})
         if bad_mkeys:
             errors.append(f"manifest config.multi_perturbation has unknown key(s): {bad_mkeys}")
         mcount = mcfg.get("count", 0)
@@ -2022,6 +2147,10 @@ def validate(dataset_dir: Path) -> list[str]:
             errors.append(
                 f"{rid}: provenance.ne_swap_policy marker is only allowed on deterministic ne_swap rows"
             )
+        if isinstance(prov_marker, dict) and "text_policy" in prov_marker and kind != "perturbed":
+            errors.append(
+                f"{rid}: provenance.text_policy marker is only allowed on deterministic rows"
+            )
         if aid not in anchor_by_id:
             errors.append(f"{rid}: unknown anchor_id {aid!r}")
             continue
@@ -2226,6 +2355,20 @@ def validate(dataset_dir: Path) -> list[str]:
                     "(required by config multi_perturbation.ne_swap_policy)"
                 )
             strict_ne_row = row_has_ne and (ne_swap_policy_configured or row_marker == "strict_v1")
+            row_text_marker = row_prov.get("text_policy")
+            if "text_policy" in row_prov and row_text_marker != TEXT_STRICT_POLICY:
+                errors.append(
+                    f"{rid}: perturbed provenance.text_policy invalid: {row_text_marker!r} "
+                    "(only 'strict_v1' allowed)"
+                )
+            if text_policy_configured and row_text_marker != TEXT_STRICT_POLICY:
+                errors.append(
+                    f"{rid}: deterministic row missing provenance.text_policy='strict_v1' "
+                    "(required by config multi_perturbation.text_policy)"
+                )
+            strict_text_row = bool(
+                text_policy_configured or row_text_marker == TEXT_STRICT_POLICY
+            )
             k = len(ops_field)
             if not isinstance(n_inj, int) or isinstance(n_inj, bool) or n_inj != k:
                 errors.append(f"{rid}: n_injected_errors {n_inj!r} != len(perturbation_ops) {k}")
@@ -2330,6 +2473,8 @@ def validate(dataset_dir: Path) -> list[str]:
                 errors.extend(_check_error_semantics(rid, str(eop), base_text, text, perr, multi=(complexity == "multi")))
                 if strict_ne_row and eop == "ne_swap":
                     errors.extend(_check_ne_swap_strict(rid, perr, text))
+            if strict_text_row:
+                errors.extend(_check_text_policy_strict(rid, base_text, text, errs, ops_field))
             if complexity == "single" and len(errs) == 1 and isinstance(errs[0], dict):
                 e = errs[0]
                 s, en = e.get("span_start"), e.get("span_end")
@@ -3806,6 +3951,15 @@ def validate(dataset_dir: Path) -> list[str]:
     elif "ne_swap_policy" in negs:
         errors.append(
             "manifest negatives.ne_swap_policy present but config.multi_perturbation.ne_swap_policy absent"
+        )
+    if text_policy_configured:
+        if negs.get("text_policy") != mcfg.get("text_policy"):
+            errors.append(
+                "manifest negatives.text_policy != config.multi_perturbation.text_policy"
+            )
+    elif "text_policy" in negs:
+        errors.append(
+            "manifest negatives.text_policy present but config.multi_perturbation.text_policy absent"
         )
     if negs.get("ops_config") != neg_ops_cfg:
         errors.append("manifest negatives.ops_config != config.negative_ops")

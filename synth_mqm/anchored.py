@@ -76,7 +76,7 @@ from .perturb import (
     PERTURBATIONS,
     apply_perturbation,
     extract_entities,
-    is_junk_sentence,
+    legacy_is_junk_sentence,
     prose_sentences,
     sentence_start_ok,
     split_sentences,
@@ -729,7 +729,7 @@ def _is_prose_like(sent_text: str) -> bool:
     t = (sent_text or "").strip()
     if not t or "\n" in t:
         return False
-    if is_junk_sentence(t):
+    if legacy_is_junk_sentence(t):
         return False
     if _TEMPLATE_RE.search(t):
         return False

@@ -21,7 +21,7 @@ import random
 from collections import Counter
 from typing import Any
 
-from .perturb import prose_sentences, split_sentences, word_count
+from .perturb import legacy_prose_sentences, split_sentences, word_count
 from .scoring import make_error, score_errors
 
 PERTURB_QC_VERSION = "metadoceval-qc-v1"
@@ -729,7 +729,7 @@ def select_sentence_context(
     target_text: str, target_sentence: str, *, max_neighbors: int = 2,
 ) -> dict[str, list[str]]:
     """Deterministic context window: up to max_neighbors prose sentences on each side of target_sentence."""
-    texts = [s.text for s in prose_sentences(target_text, min_words=1)]
+    texts = [s.text for s in legacy_prose_sentences(target_text, min_words=1)]
     if target_sentence in texts:
         idx = texts.index(target_sentence)
     else:
@@ -747,7 +747,7 @@ def select_op_sentences(
 ) -> dict[str, str | None]:
     """Deterministically pick one unique prose sentence per op (different ops rotate through the list)."""
     rng = random.Random(f"{seed}:{doc_id}:llm_perturb")
-    sents = prose_sentences(target_text, min_words=8)
+    sents = legacy_prose_sentences(target_text, min_words=8)
     seen = Counter(s.text for s in sents)
     uniq = [s for s in sents if seen[s.text] == 1 and target_text.count(s.text) == 1]
     uniq = [s for s in uniq if min_words <= len(s.text.split()) <= max_words]

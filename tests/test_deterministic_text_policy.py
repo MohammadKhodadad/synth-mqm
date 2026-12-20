@@ -1,0 +1,454 @@
+"""Offline tests for P1-4 deterministic segmentation/citation/CJK/parenthetical text policy."""
+
+from __future__ import annotations
+
+import copy
+import json
+import random
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+
+from test_perturbation_strength_tiers import _base_cfg, _load_cfg, _resync  # noqa: E402
+from test_triplets import (  # noqa: E402
+    TEXTS,
+    _build_toy,
+    _jsonl,
+    _load_validator,
+    _write_jsonl,
+)
+
+from synth_mqm import triplets  # noqa: E402
+from synth_mqm.perturb import (  # noqa: E402
+    TEXT_STRICT_POLICY,
+    apply_perturbation,
+    has_balanced_quotes,
+    has_cjk,
+    is_junk_sentence,
+    is_strict_parenthetical,
+    is_strict_prose_sentence,
+    op_char_typo,
+    op_parenthetical_delete,
+    op_unrelated_insert,
+    op_word_drop,
+    prose_sentences,
+    split_sentences,
+)
+
+REPO = Path(__file__).resolve().parents[1]
+VALID_PROSE = "Researchers from Vienna explained the results during a public lecture."
+
+
+def _strict_text_patch(*, policy: str | None = "strict_v1"):
+    ops = list(triplets.DEFAULT_NEGATIVE_OPS)
+    mp: dict = {"enabled": True, "counts": {"1": "all"}, "ops": ops, "seed": 13}
+    if policy is not None:
+        mp["text_policy"] = policy
+    return {
+        "multi_perturbation": mp,
+        "triplets": {
+            "negative_ops": ops, "negatives_per_positive": 2,
+            "source_roles": ["human", "better"], "positive_tiers": ["human", "better"],
+            "pairs_per_anchor": 4, "multi_negatives_per_positive": 0, "rtt_negatives_per_positive": 0,
+        },
+    }
+
+
+def _copy(src: Path, dst: Path) -> Path:
+    shutil.copytree(src, dst)
+    return dst
+
+
+def test_splitter_ordinal_date_abbreviation_and_quote_guards():
+    # Audit examples: ordinal/date dots must not split ("Mitte des 18. Jahrhunderts", "im 17.
+    # Jahrhundert", "am 26. Mai"), while real sentence-end years/dates still split.
+    de = (
+        "Die Entwicklung begann Mitte des 18. Jahrhunderts und setzte sich im 17. Jahrhundert fort. "
+        "Der Bericht wurde am 26. Mai veröffentlicht. Danach folgten weitere Werke."
+    )
+    sents = [s.text for s in split_sentences(de)]
+    assert len(sents) == 3, sents
+    assert sents[0].endswith("im 17. Jahrhundert fort.")
+    assert sents[1].endswith("am 26. Mai veröffentlicht.")
+    assert sents[2] == "Danach folgten weitere Werke."
+    assert not any(x.startswith(("Jahrhunderts", "Mai")) for x in sents)
+    # Real sentence ends after a year still split.
+    for text, n in (
+        ("Das Buch erschien 1998. Der Autor schrieb danach weitere Werke.", 2),
+        ("The project started in 1998. The next phase followed later.", 2),
+        ("Thomas W. Simons Jr spoke at the conference. D.Phil. students listened.", 2),
+    ):
+        assert len(split_sentences(text)) == n, (text, [x.text for x in split_sentences(text)])
+    # Quote pairs: ASCII, German „…“, French «…», fullwidth/CJK 「…」; do not split inside an
+    # open quote and do not leave an isolated quote fragment.
+    for text, n in (
+        ("She said, \"This is fine. We can continue.\" Then she left.", 2),
+        ("Er sagte: „Das ist gut. Wir gehen weiter.“ Danach ging er.", 2),
+        ("Il a dit : « Ceci est bon. Nous continuons. » Puis il est parti.", 2),
+        ("彼は「これはよい。続けよう。」と言った。次へ進む。", 2),
+    ):
+        parts = split_sentences(text)
+        assert len(parts) == n, (text, [x.text for x in parts])
+        assert all(has_balanced_quotes(x.text) for x in parts), [x.text for x in parts]
+    # Orphan/unbalanced quote fragments are not eligible prose/sentence targets.
+    for frag in (
+        "” orphan closing quote fragment with enough words for a sentence.",
+        "“unclosed quoted sentence fragment with enough words to look valid.",
+        "「閉じられていない引用の断片は、十分な長さがあっても対象にしない。",
+    ):
+        assert is_junk_sentence(frag)
+        assert not is_strict_prose_sentence(frag, min_words=4)
+    doc = (
+        "A complete normal prose sentence appears here for the test. "
+        "” Orphan quote fragment should never be selected as a full sentence. "
+        "Another complete prose sentence appears later for the test."
+    )
+    eligible = prose_sentences(doc, min_words=4)
+    assert len(eligible) == 2
+    assert all(has_balanced_quotes(s.text) for s in eligible)
+    # Sentence duplicate/delete preserve balanced quotes and never select orphan fragments.
+    quoted_doc = (
+        "Er sagte: „Das ist gut. Wir gehen weiter.“ Danach ging er in die Stadt. "
+        "Die Forscher erklärten die Ergebnisse während eines öffentlichen Vortrags."
+    )
+    for seed in range(8):
+        rng = random.Random(seed)
+        res_dup = apply_perturbation(quoted_doc, "sentence_duplicate", rng, {})
+        if res_dup is not None:
+            assert has_balanced_quotes(res_dup["text"])
+            assert is_strict_prose_sentence(res_dup["error"]["span_text"], min_words=4)
+            assert "” orphan" not in res_dup["text"]
+        res_del = apply_perturbation(quoted_doc, "sentence_delete", random.Random(seed), {})
+        if res_del is not None:
+            assert has_balanced_quotes(res_del["text"])
+            assert is_strict_prose_sentence(res_del["error"]["removed_text"], min_words=4)
+
+
+def test_junk_citation_title_eligibility_and_unrelated_insert_pool():
+    bad_lines = [
+        "（原始内容存档于2020-02-19） （中文（简体））.",
+        "Wall Around the West: State Power and Immigration Controls in Europe and North America (Rowman and Littlefield, 2000).",
+        "Der Holocaust und warum er sich wiederholen kann.",
+        "See https://example.org/page for details about this archived document.",
+        "doi:10.1000/xyz123 and more words in this citation line for testing.",
+        "Retrieved from the original on 12 May 2020 via the Wayback Machine archive.",
+        "Smith, John. A Book Title. Cambridge University Press, 1998.",
+        "ISBN 978-3-406-68414-2 and a long citation line with several words attached.",
+    ]
+    for line in bad_lines:
+        assert is_junk_sentence(line), line
+        assert not is_strict_prose_sentence(line, min_words=4), line
+    doc = (
+        "Timothy Snyder is a historian who studies European history in the twentieth century.\n"
+        "Black Earth. Der Holocaust und warum er sich wiederholen kann. Übersetzung aus dem "
+        "Englischen von Ulla Höber. Beck, München 2015, ISBN 978-3-406-68414-2.\n"
+        "Wall Around the West: State Power and Immigration Controls in Europe and North America "
+        "(Rowman and Littlefield, 2000).\n"
+        "（原始内容存档于2020-02-19） （中文（简体））.\n"
+        "See https://example.org/page for more details about this archived document.\n"
+        "Local historians often visit the archives when they research family records or old maps."
+    )
+    eligible = [s.text for s in prose_sentences(doc, min_words=8)]
+    assert len(eligible) == 2, eligible
+    assert eligible[0].startswith("Timothy Snyder is a historian")
+    assert eligible[-1].startswith("Local historians often visit")
+    # unrelated_insert only inserts strict complete prose sentences from the pool.
+    target = "Marginal cost changes when production increases in this simple economic model."
+    bad_pool = bad_lines + ["（原始内容存档于2020-02-19）", "Der Holocaust und warum er sich wiederholen kann."]
+    assert op_unrelated_insert(target, random.Random("s"), {"sentence_pool": bad_pool}) is None
+    good = "Marie Curie worked in Paris for many years on important research projects."
+    for seed in range(8):
+        res = op_unrelated_insert(target, random.Random(seed), {"sentence_pool": bad_pool + [good]})
+        assert res is not None
+        new_text, err = res
+        assert err["perturbation"] == "unrelated_insert"
+        assert err["span_text"] == good and err["severity"] == "critical"
+        assert good in new_text and new_text[err["span_start"]:err["span_end"]] == good
+        assert all(b not in new_text for b in bad_lines)
+    # Strict generator pool from _triplet_pools excludes citation/title/subtitle lines.
+    anchors = []
+    for title, aid in (("Test Article", "en:test-article"), ("Second Article", "en:second-article")):
+        docs = {lg: {"doc_id": f"{aid}:{lg}", "text": TEXTS[title][lg], "title": title}
+                for lg in ("en", "fr")}
+        anchors.append({"anchor_id": aid, "topic": "t", "docs": docs})
+    pools = triplets._triplet_pools(anchors, ["en", "fr"], 13)
+    for lg, docs in pools.items():
+        for did, pool in docs.items():
+            for sent in pool["sentence_pool"]:
+                assert is_strict_prose_sentence(sent, min_words=4), (lg, did, sent)
+
+
+def test_cjk_units_word_drop_and_char_typo_skip_phrases_and_preserve_other_ops():
+    ja = TEXTS["Test Article"]["ja"] + " ヒトラーとスターリンは第二次世界大戦の時代に生きていた。"
+    zh = TEXTS["Test Article"]["zh"] + " 珠穆朗玛峰高度之谜长期以来吸引着许多研究者前来考察。"
+    for text in (ja, zh):
+        assert has_cjk(text)
+        for seed in range(8):
+            assert op_word_drop(text, random.Random(seed), {}) is None
+            assert op_char_typo(text, random.Random(seed), {}) is None
+        # Deletion/typo rows (if any from mixed prose) never remove/alter a CJK phrase.
+        for op in ("word_drop", "char_typo"):
+            for seed in range(8):
+                res = apply_perturbation(text, op, random.Random(seed), {})
+                if res is not None:
+                    err = res["error"]
+                    if op == "word_drop":
+                        assert not has_cjk(err["removed_text"])
+                        assert err["note"] == "single content word deleted"
+                    else:
+                        assert not has_cjk(err["original_span_text"])
+                        assert not has_cjk(err["span_text"])
+                        assert "single-character" in err["note"] and "inside a word" in err["note"]
+    # Existing CJK support for num_swap/sentence_delete/punct_delete remains intact.
+    zh_main = TEXTS["Test Article"]["zh"]
+    for op in ("num_swap", "sentence_delete", "punct_delete"):
+        res = apply_perturbation(zh_main, op, random.Random("t"), {})
+        assert res is not None, op
+        err = res["error"]
+        assert res["text"][err["span_start"]:err["span_end"]] == err["span_text"] or op == "punct_delete"
+
+
+def test_parenthetical_delete_quality_residue_and_cjk_latin_gloss():
+    valid_inner = "which uses several large machines in the factory"
+    assert is_strict_parenthetical(valid_inner)
+    for bad_inner in (
+        "1563-1620", "c. 1500", "1998", "18 August 1969", "published by Oxford University Press, 1998",
+        "or even the electoral", "see above", "Ming dynasty 1368-1644", "englisch marginal cost",
+        "ISBN 978-3-406-68414-2",
+    ):
+        assert not is_strict_parenthetical(bad_inner), bad_inner
+    # Latin-only gloss/name parentheticals are rejected inside CJK prose.
+    assert not is_strict_parenthetical("La Divina Commedia", doc_has_cjk=True)
+    assert not is_strict_parenthetical("Edward Lisle Strutt", doc_has_cjk=True)
+    assert is_strict_parenthetical(valid_inner, doc_has_cjk=False)
+    good_text = (
+        "The production process (which uses several large machines in the factory) "
+        "changed over time and improved output."
+    )
+    res = op_parenthetical_delete(good_text, random.Random("s"), {})
+    assert res is not None
+    new_text, err = res
+    assert err["removed_text"] == f"({valid_inner})"
+    assert err["note"] == "parenthetical phrase omitted"
+    assert new_text == "The production process changed over time and improved output."
+    assert "  " not in new_text and ",." not in new_text and ",," not in new_text
+    # Low-impact/year/date/non-substantive candidates are rejected (returns None when only bad).
+    for bad_text in (
+        "The study (published by Oxford University Press, 1998) was widely cited in later research.",
+        "The measure (1563-1620) covered a long historical period in this region.",
+        "The cost (c. 1500) was recorded in old fiscal documents from the city.",
+        "The text (or even the electoral) was discussed during a long public lecture.",
+        "The change, (which affects many workers in the factory).",
+        "The process, (which uses several large machines in the factory), changed over time.",
+    ):
+        assert op_parenthetical_delete(bad_text, random.Random("s"), {}) is None, bad_text
+    # CJK document with Latin gloss parenthetical: no deletion row.
+    zh_text = (
+        "這是一段關於文學與詩歌的長段落，其中提到但丁的『神曲』(La Divina Commedia) "
+        "以及其他重要的作品與評論。"
+    )
+    assert op_parenthetical_delete(zh_text, random.Random("s"), {}) is None
+    # If a valid candidate exists alongside a comma-residue candidate, output is always clean.
+    mixed_ctx = (
+        "The process (which uses several large machines in the factory) changed over time. "
+        "Another change, (which affects many workers in the factory)."
+    )
+    for seed in range(8):
+        res_m = op_parenthetical_delete(mixed_ctx, random.Random(seed), {})
+        if res_m is not None:
+            out, err_m = res_m
+            assert ",." not in out and ",," not in out and "  " not in out
+            assert "()" not in out and "(" not in err_m["removed_text"][1:-1]
+
+
+def test_text_policy_config_v3_snapshot_and_validation(tmp_path):
+    v3_raw = json.loads((REPO / "configs" / "triplets-8lang-5docs-v3.json").read_text(encoding="utf-8"))
+    v2_raw = json.loads((REPO / "configs" / "triplets-8lang.json").read_text(encoding="utf-8"))
+    v1_raw = json.loads((REPO / "configs" / "triplets-8lang-5docs-v1.json").read_text(encoding="utf-8"))
+    assert v3_raw["multi_perturbation"]["text_policy"] == "strict_v1"
+    assert v3_raw["multi_perturbation"]["ne_swap_policy"] == "strict_v1"
+    assert "text_policy" not in v2_raw["multi_perturbation"]
+    assert "text_policy" not in v1_raw["multi_perturbation"]
+    v3 = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang-5docs-v3.json")
+    assert v3["multi_perturbation"]["text_policy"] == "strict_v1"
+    raw = copy.deepcopy(_base_cfg())
+    raw["multi_perturbation"] = {
+        "enabled": True, "count": 4, "min_errors": 2, "max_errors": 3,
+        "ops": list(triplets.DEFAULT_NEGATIVE_OPS[:4]), "seed": 13,
+        "text_policy": "strict_v1",
+    }
+    raw["triplets"]["negative_ops"] = list(raw["multi_perturbation"]["ops"])
+    cfg = _load_cfg(tmp_path, raw, "text-policy.json")
+    assert cfg["multi_perturbation"]["text_policy"] == "strict_v1"
+    legacy = _load_cfg(tmp_path, _base_cfg(multi_perturbation={
+        "enabled": True, "count": 4, "min_errors": 2, "max_errors": 3,
+        "ops": list(raw["multi_perturbation"]["ops"]), "seed": 13,
+    }), "legacy-no-text-policy.json")
+    assert "text_policy" not in legacy["multi_perturbation"]
+    for bad in ("loose", "strict_v2", "", None, 1, True, ["strict_v1"]):
+        bad_raw = copy.deepcopy(raw)
+        bad_raw["multi_perturbation"]["text_policy"] = bad
+        with pytest.raises(ValueError, match="text_policy"):
+            _load_cfg(tmp_path, bad_raw, "bad-text-policy.json")
+
+
+def test_text_policy_toy_generation_markers_manifest_report_reader_and_tamper(tmp_path, monkeypatch):
+    validator = _load_validator()
+    out = _build_toy(
+        tmp_path, monkeypatch, anchors_n=3, no_llm=True, build_dir="out_text_policy",
+        patch=_strict_text_patch(),
+    )
+    assert validator.validate(out) == []
+    rows = _jsonl(out / "candidates.jsonl")
+    pert = [r for r in rows if r.get("candidate_kind") == "perturbed"]
+    assert pert and all((r.get("provenance") or {}).get("text_policy") == TEXT_STRICT_POLICY for r in pert)
+    assert all("text_policy" not in (r.get("provenance") or {}) for r in rows if r.get("candidate_kind") != "perturbed")
+    op_rows = {}
+    for r in pert:
+        op_rows.setdefault(r.get("perturbation"), r)
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["config"]["multi_perturbation"]["text_policy"] == TEXT_STRICT_POLICY
+    assert manifest["negatives"]["text_policy"] == TEXT_STRICT_POLICY
+    assert manifest["negatives"]["multi_perturbation"]["config"]["text_policy"] == TEXT_STRICT_POLICY
+    report = (out / "REPORT.md").read_text(encoding="utf-8")
+    assert "Strict deterministic text policy" in report and "provenance.text_policy" in report
+    reader = (out / "reader.html").read_text(encoding="utf-8")
+    assert "Strict deterministic text policy" in reader and "provenance.text_policy" in reader
+    # Generated affected-op rows satisfy strict checks by construction.
+    for op in ("word_drop", "char_typo"):
+        if op in op_rows:
+            err = op_rows[op]["annotations"]["errors"][0]
+            if op == "word_drop":
+                assert not has_cjk(err["removed_text"]) and err["note"] == "single content word deleted"
+            else:
+                assert not has_cjk(err["original_span_text"]) and not has_cjk(err["span_text"])
+
+    def _mut_row(d: Path, rid: str, mutate) -> None:
+        rs = _jsonl(d / "candidates.jsonl")
+        for r in rs:
+            if r["record_id"] == rid:
+                mutate(r)
+                break
+        _write_jsonl(d / "candidates.jsonl", rs)
+        _resync(d)
+
+    def _expect_strict(name: str, op: str, mutate, needle: str):
+        row = op_rows[op]
+        d = _copy(out, tmp_path / name)
+        _mut_row(d, row["record_id"], mutate)
+        errs = validator.validate(d)
+        assert any(needle in e for e in errs), (name, needle, errs[:15])
+        assert not any("sha256" in e.lower() or "hash mismatch" in e.lower() for e in errs)
+
+    # CJK word_drop/char_typo tamper.
+    _expect_strict("tamper_text_word_drop_cjk", "word_drop",
+                   lambda r: r["annotations"]["errors"][0].update({"removed_text": "ヒトラーとスターリン"}),
+                   "strict word_drop removed CJK phrase")
+    _expect_strict("tamper_text_word_drop_note", "word_drop",
+                   lambda r: r["annotations"]["errors"][0].update({"note": "token omitted"}),
+                   "strict word_drop note")
+    _expect_strict("tamper_text_char_typo_cjk", "char_typo",
+                   lambda r: r["annotations"]["errors"][0].update(
+                       {"original_span_text": "ヒトラーとスターリン", "span_text": "ヒトラーとスータリン"}),
+                   "strict char_typo targets CJK text")
+    _expect_strict("tamper_text_char_typo_note", "char_typo",
+                   lambda r: r["annotations"]["errors"][0].update(
+                       {"note": "single-character edit inside a word (misspelling)"}),
+                   "strict char_typo note")
+    # Parenthetical low-impact / CJK Latin gloss / residue.
+    _expect_strict("tamper_text_paren_year", "parenthetical_delete",
+                   lambda r: r["annotations"]["errors"][0].update({"removed_text": "(1563-1620)"}),
+                   "strict parenthetical_delete removed low-impact")
+    _expect_strict("tamper_text_paren_gloss_cjk", "parenthetical_delete",
+                   lambda r: r["annotations"]["errors"][0].update({"removed_text": "(La Divina Commedia)"}),
+                   "strict parenthetical_delete removed low-impact")
+    _expect_strict("tamper_text_paren_note", "parenthetical_delete",
+                   lambda r: r["annotations"]["errors"][0].update({"note": "brackets omitted"}),
+                   "strict parenthetical_delete note")
+    # Unrelated insert citation/book-title tamper and sentence ops citation/quote/ordinal fragments.
+    title = "Wall Around the West: State Power and Immigration Controls in Europe and North America (Rowman and Littlefield, 2000)."
+    _expect_strict("tamper_text_unrelated_citation", "unrelated_insert",
+                   lambda r: r["annotations"]["errors"][0].update({"span_text": title}),
+                   "strict unrelated_insert inserted span is not a strict complete prose sentence")
+    _expect_strict("tamper_text_sentence_delete_citation", "sentence_delete",
+                   lambda r: r["annotations"]["errors"][0].update({"removed_text": title}),
+                   "strict sentence_delete unit is not a strict complete prose sentence")
+    _expect_strict("tamper_text_sentence_duplicate_quote", "sentence_duplicate",
+                   lambda r: r["annotations"]["errors"][0].update(
+                       {"span_text": "“An unclosed quoted sentence fragment with enough words."}),
+                   "strict sentence_duplicate unit is not a strict complete prose sentence")
+    _expect_strict("tamper_text_sentence_truncate_citation", "sentence_truncate",
+                   lambda r: r["annotations"]["errors"][0].update({"original_span_text": title}),
+                   "strict sentence_truncate original_span_text is not a strict complete prose sentence")
+    _expect_strict("tamper_text_unrelated_note", "unrelated_insert",
+                   lambda r: r["annotations"]["errors"][0].update({"note": "inserted sentence"}),
+                   "strict unrelated_insert note")
+    # Marker missing/wrong value and config/manifest policy consistency.
+    d_missing = _copy(out, tmp_path / "tamper_text_marker_missing")
+    row0 = pert[0]
+    _mut_row(d_missing, row0["record_id"], lambda r: r["provenance"].pop("text_policy", None))
+    errs_missing = validator.validate(d_missing)
+    assert any("deterministic row missing provenance.text_policy='strict_v1'" in e for e in errs_missing), errs_missing[:10]
+    d_wrong = _copy(out, tmp_path / "tamper_text_marker_wrong")
+    _mut_row(d_wrong, row0["record_id"], lambda r: r["provenance"].update({"text_policy": "loose"}))
+    errs_wrong = validator.validate(d_wrong)
+    assert any("perturbed provenance.text_policy invalid" in e for e in errs_wrong), errs_wrong[:10]
+    non_pert = next(r for r in rows if r.get("candidate_kind") != "perturbed")
+    d_non = _copy(out, tmp_path / "tamper_text_marker_non_deterministic")
+    _mut_row(d_non, non_pert["record_id"],
+             lambda r: r.setdefault("provenance", {}).update({"text_policy": "strict_v1"}))
+    errs_non = validator.validate(d_non)
+    assert any("provenance.text_policy marker is only allowed on deterministic rows" in e for e in errs_non), errs_non[:10]
+    d_cfg = _copy(out, tmp_path / "tamper_text_config_policy")
+    m_cfg = json.loads((d_cfg / "manifest.json").read_text(encoding="utf-8"))
+    m_cfg["config"]["multi_perturbation"]["text_policy"] = "loose"
+    (d_cfg / "manifest.json").write_text(json.dumps(m_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    errs_cfg = validator.validate(d_cfg)
+    assert any("config.multi_perturbation.text_policy invalid" in e for e in errs_cfg), errs_cfg[:10]
+    for tag, mut in (
+        ("mismatch", lambda m: m["negatives"].update({"text_policy": "strict_v2"})),
+        ("missing", lambda m: m["negatives"].pop("text_policy", None)),
+    ):
+        d_neg = _copy(out, tmp_path / f"tamper_text_neg_policy_{tag}")
+        m_neg = json.loads((d_neg / "manifest.json").read_text(encoding="utf-8"))
+        mut(m_neg)
+        (d_neg / "manifest.json").write_text(json.dumps(m_neg, ensure_ascii=False, indent=2), encoding="utf-8")
+        errs_neg = validator.validate(d_neg)
+        assert any("manifest negatives.text_policy != config.multi_perturbation.text_policy" in e for e in errs_neg)
+
+    # Backward compatibility: policy-less config is valid (new rows still carry markers), and
+    # stripping markers yields a legacy dataset accepted by the validator.
+    legacy_out = _build_toy(
+        tmp_path, monkeypatch, anchors_n=3, no_llm=True, build_dir="out_text_legacy",
+        patch=_strict_text_patch(policy=None),
+    )
+    assert validator.validate(legacy_out) == []
+    lrows = _jsonl(legacy_out / "candidates.jsonl")
+    lpert = [r for r in lrows if r.get("candidate_kind") == "perturbed"]
+    assert lpert and all((r.get("provenance") or {}).get("text_policy") == TEXT_STRICT_POLICY for r in lpert)
+    lm = json.loads((legacy_out / "manifest.json").read_text(encoding="utf-8"))
+    assert "text_policy" not in lm["config"]["multi_perturbation"]
+    # Extra negatives.text_policy key when config has no text_policy is rejected.
+    d_extra = _copy(legacy_out, tmp_path / "tamper_text_neg_policy_extra")
+    m_extra = json.loads((d_extra / "manifest.json").read_text(encoding="utf-8"))
+    m_extra["negatives"]["text_policy"] = "strict_v1"
+    (d_extra / "manifest.json").write_text(json.dumps(m_extra, ensure_ascii=False, indent=2), encoding="utf-8")
+    errs_extra = validator.validate(d_extra)
+    assert any(
+        "manifest negatives.text_policy present but config.multi_perturbation.text_policy absent" in e
+        for e in errs_extra
+    ), errs_extra[:10]
+    d_legacy = _copy(legacy_out, tmp_path / "legacy_text_stripped")
+    lrs = _jsonl(d_legacy / "candidates.jsonl")
+    for r in lrs:
+        if isinstance(r.get("provenance"), dict):
+            r["provenance"].pop("text_policy", None)
+    _write_jsonl(d_legacy / "candidates.jsonl", lrs)
+    _resync(d_legacy)
+    assert validator.validate(d_legacy) == []

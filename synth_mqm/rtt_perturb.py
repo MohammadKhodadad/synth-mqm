@@ -31,7 +31,7 @@ from typing import Any
 
 from .anchored import _is_prose_like
 from .llm_perturb import levenshtein_ratio
-from .perturb import prose_sentences, word_count
+from .perturb import legacy_prose_sentences, word_count
 
 RTT_PROVIDER = "argos"
 RTT_SUPPORTED_LANGS = ("en", "fr", "de", "pt", "es", "zh", "ja", "ru")
@@ -698,7 +698,7 @@ def _span_conflict(s1: int, e1: int, s2: int, e2: int) -> bool:
 
 def eligible_rtt_sentences(text: str, excluded_spans: list[tuple[int, int]] | None = None) -> list[Any]:
     """Unique prose-like sentences (10-40 CJK-aware words) not overlapping excluded spans."""
-    sents = prose_sentences(text, min_words=8)
+    sents = legacy_prose_sentences(text, min_words=8)
     counts = Counter(s.text for s in sents)
     excluded = list(excluded_spans or [])
     out: list[Any] = []
