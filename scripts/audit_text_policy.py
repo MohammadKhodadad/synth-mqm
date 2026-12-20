@@ -23,6 +23,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from synth_mqm.perturb import (  # noqa: E402
+    _PAREN_SCAN_RE,
+    _parenthetical_deletion_candidate,
     has_balanced_quotes,
     has_cjk,
     is_junk_sentence,
@@ -254,6 +256,10 @@ def run_audit(dataset_dir: Path) -> dict[str, Any]:
     # 40-doc strict eligibility / sentence-pool dry run.
     by_lang: dict[str, dict[str, Any]] = {}
     doc_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    paren_strict = 0
+    paren_accepted = 0
+    paren_rejected = 0
+    paren_reject_examples: list[dict[str, Any]] = []
     for d in docs:
         lg = str(d.get("lang"))
         text = str(d.get("text") or "")
@@ -262,6 +268,24 @@ def run_audit(dataset_dir: Path) -> dict[str, Any]:
             s.text for s in eligible
             if 8 <= word_count(s.text) <= 30 and s.text.rstrip()[-1:] in ".!?…。！？"
         ]
+        for sent in eligible:
+            sc = has_cjk(sent.text)
+            for m in _PAREN_SCAN_RE.finditer(sent.text):
+                inner = m.group(1)
+                if not is_strict_parenthetical(inner, doc_has_cjk=sc):
+                    continue
+                paren_strict += 1
+                ms = sent.start + m.start()
+                me = sent.start + m.end()
+                if _parenthetical_deletion_candidate(text, ms, me) is None:
+                    paren_rejected += 1
+                    if len(paren_reject_examples) < 5:
+                        paren_reject_examples.append({
+                            "doc_id": d.get("doc_id"), "parenthetical": inner[:120],
+                            "context": text[max(0, ms - 30):min(len(text), me + 30)],
+                        })
+                else:
+                    paren_accepted += 1
         pool_unique = list(dict.fromkeys(pool_sents))
         skip = Counter()
         for s in split_sentences(text):
@@ -316,6 +340,12 @@ def run_audit(dataset_dir: Path) -> dict[str, Any]:
         "target_junk_by_op": dict(sorted(target_junk_by_op.items())),
         "target_total_by_op": dict(sorted(target_total_by_op.items())),
         "dry_run_by_lang": by_lang,
+        "parenthetical_dry_run": {
+            "strict_candidates": paren_strict,
+            "accepted_clean": paren_accepted,
+            "rejected_local_residue_or_stray_comma": paren_rejected,
+            "examples_rejected": paren_reject_examples,
+        },
     }
 
 

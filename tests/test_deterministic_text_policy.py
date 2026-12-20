@@ -78,6 +78,14 @@ def test_splitter_ordinal_date_abbreviation_and_quote_guards():
     assert sents[1].endswith("am 26. Mai veröffentlicht.")
     assert sents[2] == "Danach folgten weitere Werke."
     assert not any(x.startswith(("Jahrhunderts", "Mai")) for x in sents)
+    # Additional uppercase German ordinal followers/abbreviations must not split.
+    de2 = (
+        "Am 1. Jänner 1990 und am 26. Okt. 1990 sowie im 18. Jahrh. wurde es erwähnt. "
+        "Danach folgte mehr."
+    )
+    sents2 = [s.text for s in split_sentences(de2)]
+    assert len(sents2) == 2, sents2
+    assert sents2[0].endswith("wurde es erwähnt.")
     # Real sentence ends after a year still split.
     for text, n in (
         ("Das Buch erschien 1998. Der Autor schrieb danach weitere Werke.", 2),
@@ -90,12 +98,23 @@ def test_splitter_ordinal_date_abbreviation_and_quote_guards():
     for text, n in (
         ("She said, \"This is fine. We can continue.\" Then she left.", 2),
         ("Er sagte: „Das ist gut. Wir gehen weiter.“ Danach ging er.", 2),
+        ("Er sagte: ‚Das ist gut. Wir gehen weiter.‘ Danach ging er.", 2),
+        ("'This is a fine sentence. We can continue.' Then she left.", 2),
         ("Il a dit : « Ceci est bon. Nous continuons. » Puis il est parti.", 2),
         ("彼は「これはよい。続けよう。」と言った。次へ進む。", 2),
+        ("「これはよい。」次へ進む。", 2),
     ):
         parts = split_sentences(text)
         assert len(parts) == n, (text, [x.text for x in parts])
         assert all(has_balanced_quotes(x.text) for x in parts), [x.text for x in parts]
+    # Inch/foot marks and apostrophes are not quote pairs; unbalanced single-quote fragments fail.
+    assert has_balanced_quotes('The 15" screen is large and bright.')
+    assert is_strict_prose_sentence('The 15" screen is large and bright.', min_words=4)
+    assert has_balanced_quotes("The students' books are on the table.")
+    fragment_single = "This is a long fragment with enough words ending with'"
+    assert not has_balanced_quotes(fragment_single)
+    assert not is_strict_prose_sentence(fragment_single, min_words=4)
+    assert is_junk_sentence(fragment_single)
     # Orphan/unbalanced quote fragments are not eligible prose/sentence targets.
     for frag in (
         "” orphan closing quote fragment with enough words for a sentence.",
@@ -158,6 +177,33 @@ def test_junk_citation_title_eligibility_and_unrelated_insert_pool():
     assert len(eligible) == 2, eligible
     assert eligible[0].startswith("Timothy Snyder is a historian")
     assert eligible[-1].startswith("Local historians often visit")
+    # Ordinary prose mentioning editing/access/book/university is not junk; bare citation-like
+    # author/title/publisher lines are rejected.
+    for ok_line in (
+        "The book is based primarily on material by Judt, as edited by Snyder.",
+        "The village can be accessed in a few days on foot for the expedition team.",
+        "The university opened a new library in 1998 for all local students.",
+        "The local press reported the story in detail during the same week.",
+        "Researchers from Vienna explained the results during a public lecture.",
+    ):
+        assert not is_junk_sentence(ok_line), ok_line
+        assert is_strict_prose_sentence(ok_line, min_words=4), ok_line
+    for bad_bare in (
+        "Smith, John. A Book Title.",
+        "Rowman and Littlefield, 2000.",
+        "Cambridge University Press, 1998.",
+    ):
+        assert is_junk_sentence(bad_bare), bad_bare
+    # Short ordinary prose on an adjacent line is not dropped merely because a citation follows.
+    near_doc = (
+        "A short ordinary sentence is here.\n"
+        "Smith, John. A Book Title. Cambridge University Press, 1998.\n"
+        "Another short ordinary sentence is here."
+    )
+    near_eligible = [s.text for s in prose_sentences(near_doc, min_words=4)]
+    assert near_eligible == [
+        "A short ordinary sentence is here.", "Another short ordinary sentence is here."
+    ], near_eligible
     # unrelated_insert only inserts strict complete prose sentences from the pool.
     target = "Marginal cost changes when production increases in this simple economic model."
     bad_pool = bad_lines + ["（原始内容存档于2020-02-19）", "Der Holocaust und warum er sich wiederholen kann."]
@@ -254,6 +300,28 @@ def test_parenthetical_delete_quality_residue_and_cjk_latin_gloss():
         "以及其他重要的作品與評論。"
     )
     assert op_parenthetical_delete(zh_text, random.Random("s"), {}) is None
+    # Local residue window only: early valid parenthetical + later double-space/odd punctuation
+    # must still be accepted (previously the whole remainder of the document was scanned).
+    early_ok = (
+        "The process (increasing returns to scale) changed over time and improved output. "
+        "Later text has  double  spaces and ,. odd punctuation for the test."
+    )
+    early_res = op_parenthetical_delete(early_ok, random.Random("s"), {})
+    assert early_res is not None
+    assert early_res[0].startswith("The process changed over time")
+    assert early_res[1]["removed_text"] == "(increasing returns to scale)"
+    # Stray comma after parenthetical deletion is rejected (does not produce "process, changed").
+    assert op_parenthetical_delete(
+        "The process (which uses several large machines in the factory), changed over time.",
+        random.Random("s"), {},
+    ) is None
+    # Ordinary words press/book inside genuinely substantive parentheticals are accepted.
+    for inner in (
+        "the local press reported the story in detail",
+        "the book describes the economic history",
+        "which uses several large machines in the factory",
+    ):
+        assert is_strict_parenthetical(inner), inner
     # If a valid candidate exists alongside a comma-residue candidate, output is always clean.
     mixed_ctx = (
         "The process (which uses several large machines in the factory) changed over time. "
@@ -265,6 +333,7 @@ def test_parenthetical_delete_quality_residue_and_cjk_latin_gloss():
             out, err_m = res_m
             assert ",." not in out and ",," not in out and "  " not in out
             assert "()" not in out and "(" not in err_m["removed_text"][1:-1]
+            assert "process, changed" not in out
 
 
 def test_text_policy_config_v3_snapshot_and_validation(tmp_path):
@@ -452,3 +521,158 @@ def test_text_policy_toy_generation_markers_manifest_report_reader_and_tamper(tm
     _write_jsonl(d_legacy / "candidates.jsonl", lrs)
     _resync(d_legacy)
     assert validator.validate(d_legacy) == []
+
+
+def test_text_policy_multirow_grounding_and_char_typo_boundary_tamper(tmp_path, monkeypatch):
+    validator = _load_validator()
+    ops = [
+        "char_typo", "word_drop", "parenthetical_delete", "sentence_delete",
+        "sentence_duplicate", "sentence_truncate", "unrelated_insert",
+    ]
+    patch = {
+        "multi_perturbation": {
+            "enabled": True, "counts": {"1": "all", "2": 120}, "ops": ops, "seed": 13,
+            "text_policy": "strict_v1",
+        },
+        "triplets": {
+            "negative_ops": ops, "negatives_per_positive": 2,
+            "source_roles": ["human", "better"], "positive_tiers": ["human", "better"],
+            "pairs_per_anchor": 4, "multi_negatives_per_positive": 1, "rtt_negatives_per_positive": 0,
+        },
+    }
+    out = _build_toy(
+        tmp_path, monkeypatch, anchors_n=3, no_llm=True, build_dir="out_multi_strict", patch=patch,
+    )
+    assert validator.validate(out) == []
+    rows = _jsonl(out / "candidates.jsonl")
+    multi = [
+        r for r in rows
+        if r.get("candidate_kind") == "perturbed" and r.get("complexity") == "multi"
+    ]
+    singles = [
+        r for r in rows
+        if r.get("candidate_kind") == "perturbed" and r.get("complexity") == "single"
+    ]
+    assert multi and singles
+
+    def _row_with(op: str) -> dict:
+        return next(r for r in multi if op in (r.get("perturbation_ops") or []))
+
+    def _err_for(row: dict, op: str) -> dict:
+        return next(e for e in row["annotations"]["errors"] if e.get("perturbation") == op)
+
+    def _mut_row(d: Path, rid: str, mutate) -> None:
+        rs = _jsonl(d / "candidates.jsonl")
+        for r in rs:
+            if r["record_id"] == rid:
+                mutate(r)
+                break
+        _write_jsonl(d / "candidates.jsonl", rs)
+        _resync(d)
+
+    def _expect_multi(name: str, op: str, mutate, needle: str, extra: str = ""):
+        row = _row_with(op)
+        d = _copy(out, tmp_path / name)
+        _mut_row(d, row["record_id"], mutate)
+        errs = validator.validate(d)
+        assert any(needle in e and (not extra or extra in e) for e in errs), (name, needle, errs[:15])
+        assert not any("sha256" in e.lower() or "hash mismatch" in e.lower() for e in errs)
+
+    # Metadata-only tampering on valid multi rows (candidate unchanged) must fail grounding.
+    _expect_multi(
+        "tamper_multi_word_drop", "word_drop",
+        lambda r: _err_for(r, "word_drop").update({"removed_text": "content"}),
+        "strict word_drop removed_text",
+    )
+    _expect_multi(
+        "tamper_multi_parenthetical", "parenthetical_delete",
+        lambda r: _err_for(r, "parenthetical_delete").update(
+            {"removed_text": "(which affects many workers in the factory)"}),
+        "strict parenthetical_delete removed_text",
+    )
+
+    def _mut_sentence_delete(r: dict) -> None:
+        err = _err_for(r, "sentence_delete")
+        cands = [
+            s.text for s in prose_sentences(str(r.get("base_text") or ""), min_words=8)
+            if s.text != err.get("removed_text")
+        ]
+        assert cands, r["record_id"]
+        err["removed_text"] = cands[0]
+
+    _expect_multi(
+        "tamper_multi_sentence_delete", "sentence_delete", _mut_sentence_delete,
+        "strict sentence_delete text",
+    )
+
+    def _mut_sentence_truncate(r: dict) -> None:
+        err = _err_for(r, "sentence_truncate")
+        orig = str(err.get("original_span_text") or "")
+        prefix = " ".join(orig.split()[:3])
+        assert prefix and prefix != err.get("removed_text")
+        err["removed_text"] = prefix
+
+    _expect_multi(
+        "tamper_multi_sentence_truncate", "sentence_truncate", _mut_sentence_truncate,
+        "strict sentence_truncate removed_text",
+    )
+
+    # Other multi-row strict ops (unrelated_insert / sentence_duplicate) are grounded too.
+    _expect_multi(
+        "tamper_multi_unrelated_insert", "unrelated_insert",
+        lambda r: _err_for(r, "unrelated_insert").update(
+            {"span_text": "Another complete unrelated prose sentence appears in this document."}),
+        "span text mismatch",
+    )
+
+    def _mut_multi_duplicate(r: dict) -> None:
+        err = _err_for(r, "sentence_duplicate")
+        span = str(err.get("span_text") or "")
+        cand_text = str(r.get("candidate_text") or "")
+        pos = cand_text.find(span)
+        # Change the declared inserted sentence to an existing other sentence from base_text
+        # (metadata-only: candidate unchanged).
+        other = next(
+            (
+                s.text for s in prose_sentences(str(r.get("base_text") or ""), min_words=8)
+                if s.text != span and s.text not in cand_text[:pos]
+            ),
+            None,
+        )
+        assert other is not None, r["record_id"]
+        err["span_text"] = other
+
+    _expect_multi(
+        "tamper_multi_sentence_duplicate", "sentence_duplicate", _mut_multi_duplicate,
+        "span text mismatch",
+    )
+
+    # char_typo strict validator must reject boundary edits (index 0 or last), while the generator
+    # only emits interior edits 1..len-2.
+    char_row = next(r for r in singles if r.get("perturbation") == "char_typo")
+    char_err = char_row["annotations"]["errors"][0]
+    orig = char_err["original_span_text"]
+    for tag, bad_span in (
+        ("delete_first", orig[1:]),
+        ("delete_last", orig[:-1]),
+        ("swap_first", orig[1] + orig[0] + orig[2:]),
+    ):
+        d = _copy(out, tmp_path / f"tamper_char_boundary_{tag}")
+        def _mut_boundary(r: dict, bad_span: str = bad_span, tag: str = tag) -> None:
+            e = r["annotations"]["errors"][0]
+            s, en = e["span_start"], e["span_end"]
+            cand = str(r["candidate_text"])
+            r["candidate_text"] = cand[:s] + bad_span + cand[en:]
+            e["span_text"] = bad_span
+            e["span_end"] = s + len(bad_span)
+            e["note"] = (
+                "single-character transposition inside a word (misspelling)"
+                if tag == "swap_first"
+                else "single-character deletion inside a word (misspelling)"
+            )
+        _mut_row(d, char_row["record_id"], _mut_boundary)
+        errs = validator.validate(d)
+        assert any(
+            "strict char_typo span is not an interior single-char deletion/transposition" in e
+            for e in errs
+        ), (tag, errs[:12])

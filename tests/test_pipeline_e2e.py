@@ -521,10 +521,12 @@ def test_real_replay_fixture_builds_dataset(tmp_path):
     assert rc == 0
     docs = [json.loads(line) for line in (out / "documents.jsonl").open(encoding="utf-8")]
     rows = [json.loads(line) for line in (out / "candidates.jsonl").open(encoding="utf-8")]
-    # P1-4 strict deterministic text eligibility removes 5 low-quality legacy deterministic
-    # candidates from the old 163-row replay build; classic LLM replay selection is preserved
-    # via llm_perturb's legacy sentence selector (46 LLM rows unchanged).
-    assert len(docs) == 5 and len(rows) == 158
+    # P1-4 strict deterministic text eligibility filters low-quality legacy deterministic
+    # candidates from the old 163-row replay build; after correction-round junk tightening
+    # (ordinary prose no longer skipped) this rebuild yields 80 deterministic rows (161 total).
+    # Classic LLM replay selection is preserved via llm_perturb's legacy sentence selector
+    # (46 LLM rows unchanged).
+    assert len(docs) == 5 and len(rows) == 161
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["prompt_versions"] == {"improve": IMPROVE_PROMPT_VERSION, "perturb": PERTURB_PROMPT_VERSION}
     kinds: dict[str, int] = {}

@@ -353,8 +353,59 @@ def _check_ne_swap_strict(rid: str, err: dict[str, Any], cand: str) -> list[str]
 def _check_text_policy_strict(
     rid: str, base: str, cand: str, errs: list[dict[str, Any]], ops_field: list[str],
 ) -> list[str]:
-    """Strict_v1 deterministic text-policy checks for affected ops (CJK units, parentheticals, sentences)."""
+    """Strict_v1 deterministic text-policy checks for affected ops (CJK units, parentheticals, sentences).
+
+    For multi-row edits, each strict error's declared removed/original/inserted text is grounded
+    against the actual base_text -> candidate_text diff, so metadata-only tampering is rejected
+    even when the final candidate span slice itself is unchanged/self-consistent.
+    """
     problems: list[str] = []
+    base_s = base if isinstance(base, str) else ""
+    cand_s = cand if isinstance(cand, str) else ""
+    base_changed: list[str] = []
+    cand_changed: list[str] = []
+    if base_s != cand_s:
+        sm = difflib.SequenceMatcher(None, base_s, cand_s, autojunk=False)
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag != "equal":
+                base_changed.append(base_s[i1:i2])
+                cand_changed.append(cand_s[j1:j2])
+        # Token-level diff catches repeated-substring cases where char-level alignment hides a
+        # deletion behind a later insertion (e.g. word_drop + sentence_duplicate).
+        bt, ct = base_s.split(), cand_s.split()
+        if bt != ct:
+            tsm = difflib.SequenceMatcher(None, bt, ct, autojunk=False)
+            for tag, i1, i2, j1, j2 in tsm.get_opcodes():
+                if tag != "equal":
+                    base_changed.append(" ".join(bt[i1:i2]))
+                    cand_changed.append(" ".join(ct[j1:j2]))
+
+    def _in_segments(txt: str, segs: list[str]) -> bool:
+        if not txt:
+            return False
+        stripped = txt.strip()
+        return any(txt in seg or (stripped and stripped in seg) for seg in segs)
+
+    def _ground_removed(text: Any) -> str | None:
+        if not isinstance(text, str) or not text:
+            return "missing/non-string"
+        stripped = text.strip() or text
+        if text not in base_s and stripped not in base_s:
+            return "not found in base_text"
+        changed = _in_segments(text, base_changed) or base_s.count(stripped) > cand_s.count(stripped)
+        if not changed:
+            return "not consistent with base_text -> candidate_text change"
+        return None
+
+    def _ground_original(text: Any) -> str | None:
+        if not isinstance(text, str) or not text:
+            return "missing/non-string"
+        if text not in base_s:
+            return "not found in base_text"
+        if not (_in_segments(text, base_changed) or base_s.count(text) > cand_s.count(text)):
+            return "not consistent with base_text -> candidate_text change"
+        return None
+
     for err in errs:
         if not isinstance(err, dict):
             continue
@@ -369,6 +420,9 @@ def _check_text_policy_strict(
                     problems.append(f"{rid}: strict word_drop removed CJK phrase/token {rem!r} (must skip CJK units)")
                 if any(ch.isspace() for ch in rem) or not rem.isalpha():
                     problems.append(f"{rid}: strict word_drop removed span is not one content word: {rem!r}")
+                ground = _ground_removed(rem)
+                if ground:
+                    problems.append(f"{rid}: strict word_drop removed_text {rem!r} {ground}")
             if note != "single content word deleted":
                 problems.append(f"{rid}: strict word_drop note {note!r} != 'single content word deleted'")
         elif op == "char_typo":
@@ -381,21 +435,31 @@ def _check_text_policy_strict(
                     problems.append(f"{rid}: strict char_typo targets CJK text {orig!r} -> {span!r}")
                 if len(orig) < 6 or not orig.isalpha() or not span.isalpha():
                     problems.append(f"{rid}: strict char_typo is not a word-internal alphabetic edit")
+                # Generator only edits interior indices 1..len-2 (never first/last boundary).
                 deletion_ok = len(span) == len(orig) - 1 and any(
-                    span == orig[:i] + orig[i + 1:] for i in range(len(orig))
+                    span == orig[:i] + orig[i + 1:] for i in range(1, len(orig) - 1)
                 )
                 transpose_ok = len(span) == len(orig) and any(
                     span == orig[:i] + orig[i + 1] + orig[i] + orig[i + 2:]
-                    for i in range(len(orig) - 1)
+                    for i in range(1, len(orig) - 1)
                 )
                 if not (deletion_ok or transpose_ok):
-                    problems.append(f"{rid}: strict char_typo span is not a single-char deletion/transposition")
+                    problems.append(
+                        f"{rid}: strict char_typo span is not an interior single-char deletion/transposition"
+                    )
                 expected_note = (
                     "single-character deletion inside a word (misspelling)" if deletion_ok
                     else "single-character transposition inside a word (misspelling)"
                 )
                 if note != expected_note:
                     problems.append(f"{rid}: strict char_typo note {note!r} != {expected_note!r}")
+                if deletion_ok or transpose_ok:
+                    g_orig = _ground_original(orig)
+                    if g_orig:
+                        problems.append(f"{rid}: strict char_typo original {orig!r} {g_orig}")
+                    # The replacement span must still be the final candidate slice (existing
+                    # _check_error_semantics); downstream edits may modify the copy/slice, so no
+                    # separate cand_changed containment check is required for inserted spans.
         elif op == "parenthetical_delete":
             rem = err.get("removed_text")
             if not isinstance(rem, str) or not (rem.startswith("(") and rem.endswith(")")):
@@ -403,9 +467,9 @@ def _check_text_policy_strict(
             else:
                 inner = rem[1:-1]
                 s_ctx = err.get("span_start")
-                target_sent = cand
+                target_sent = cand_s
                 if isinstance(s_ctx, int) and not isinstance(s_ctx, bool):
-                    for sent in split_sentences(cand):
+                    for sent in split_sentences(cand_s):
                         if sent.start <= s_ctx <= sent.end:
                             target_sent = sent.text
                             break
@@ -413,13 +477,16 @@ def _check_text_policy_strict(
                     problems.append(
                         f"{rid}: strict parenthetical_delete removed low-impact/non-substantive/gloss parenthetical {rem!r}"
                     )
+                ground = _ground_removed(rem)
+                if ground:
+                    problems.append(f"{rid}: strict parenthetical_delete removed_text {rem!r} {ground}")
             if note != "parenthetical phrase omitted":
                 problems.append(f"{rid}: strict parenthetical_delete note {note!r} != 'parenthetical phrase omitted'")
             s = err.get("span_start")
-            if isinstance(s, int) and not isinstance(s, bool) and 0 <= s <= len(cand):
-                around = cand[max(0, s - 3):min(len(cand), s + 3)]
+            if isinstance(s, int) and not isinstance(s, bool) and 0 <= s <= len(cand_s):
+                around = cand_s[max(0, s - 3):min(len(cand_s), s + 3)]
                 if re.search(
-                    r",\s*[.!?;:,]|[,;:]\s*[,.]|[ \t]{2,}|\(\s*\)|\[\s*\]|[ \t][.,;:!?]",
+                    r",[ \t]*[.!?;:,]|[,;:][ \t]*[,.]|[ \t]{2,}|\(\s*\)|\[\s*\]|[ \t][.,;:!?]|,[ \t]*,",
                     around,
                 ):
                     problems.append(f"{rid}: strict parenthetical_delete leaves punctuation/spacing residue")
@@ -438,10 +505,14 @@ def _check_text_policy_strict(
                 problems.append(
                     f"{rid}: strict {op} unit is not a strict complete prose sentence: {str(txt)[:100]!r}"
                 )
+            elif op == "sentence_delete" and isinstance(txt, str):
+                ground = _ground_removed(txt)
+                if ground:
+                    problems.append(f"{rid}: strict {op} text {txt[:100]!r} {ground}")
             expected_note = "whole sentence omitted" if op == "sentence_delete" else "sentence duplicated"
             if note != expected_note:
                 problems.append(f"{rid}: strict {op} note {note!r} != {expected_note!r}")
-            if has_balanced_quotes(base) and not has_balanced_quotes(cand):
+            if has_balanced_quotes(base_s) and not has_balanced_quotes(cand_s):
                 problems.append(f"{rid}: strict {op} leaves unbalanced quotes in candidate")
         elif op == "sentence_truncate":
             orig = err.get("original_span_text")
@@ -450,11 +521,15 @@ def _check_text_policy_strict(
                     f"{rid}: strict sentence_truncate original_span_text is not a strict complete prose sentence: "
                     f"{str(orig)[:100]!r}"
                 )
+            removed = err.get("removed_text")
+            ground = _ground_removed(removed)
+            if ground:
+                problems.append(f"{rid}: strict sentence_truncate removed_text {str(removed)[:100]!r} {ground}")
             if not note.startswith("final clause removed at a punctuation boundary"):
                 problems.append(f"{rid}: strict sentence_truncate note mismatch: {note!r}")
             s = err.get("span_start")
             if isinstance(s, int) and not isinstance(s, bool):
-                for sent in split_sentences(cand):
+                for sent in split_sentences(cand_s):
                     if sent.start <= s <= sent.end:
                         if not is_strict_prose_sentence(sent.text, min_words=4):
                             problems.append(

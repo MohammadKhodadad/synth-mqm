@@ -34,7 +34,7 @@ from .scoring import make_error
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
 _CJK_TERMINALS = "。！？"
 _SENT_TERMINALS = ".!?…。！？"
-_CLOSERS = "\"'»”’)]」』】）》〉"
+_CLOSERS = "\"'»”’‘)]」』】）》〉"
 _SENT_STARTS = "\"'«“„¿¡（「『【"
 
 # Sentence end regex is defined after the ordinal/quote helpers below.
@@ -79,12 +79,18 @@ class Sent:
 # Uppercase German month/century/date-unit words that follow ordinal dots (26. Mai,
 # 18. Jahrhunderts). Other languages use lowercase months and are handled by the lowercase guard.
 _ORDINAL_FOLLOW_WORDS = {
-    "Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September",
-    "Oktober", "November", "Dezember", "Jahrhundert", "Jahrhunderts", "Jahrhunderte",
+    "Januar", "Jänner", "Februar", "Feb", "März", "Mrz", "April", "Apr", "Mai", "Juni",
+    "Jun", "Juli", "Jul", "August", "Aug", "September", "Sep", "Sept", "Oktober", "Okt",
+    "November", "Nov", "Dezember", "Dez", "Jahrhundert", "Jahrhunderts", "Jahrhunderte",
     "Jahrhunderten", "Jahrzehnt", "Jahrzehnts", "Jahr", "Jahre", "Jahren", "Jahres",
     "Jahrgang", "Band", "Bandes", "Kapitel", "Abschnitt", "Teil", "Auflage", "Ausgabe",
-    "Jh", "Jhd", "Jahrhundertwende", "Jahrtausend", "Jahrtausends",
+    "Jh", "Jhd", "Jahrh", "Jahrhundertwende", "Jahrtausend", "Jahrtausends",
 }
+_ABBREV_BEFORE_DOT = {
+    "Jan", "Jän", "Feb", "Mrz", "Apr", "Jun", "Jul", "Aug", "Sep", "Sept", "Okt", "Nov",
+    "Dez", "Jahrh", "Jhd", "Jh", "Nr", "Dr", "Prof", "St", "Str", "Abs", "Art", "Bd",
+}
+_CJK_QUOTE_CONTINUATIONS = set("ととはもがをにでへのや、")
 
 _QUOTE_OPEN_CLOSE = {
     "«": "»", "‹": "›", "「": "」", "『": "』", "《": "》", "〈": "〉", "【": "】",
@@ -92,15 +98,62 @@ _QUOTE_OPEN_CLOSE = {
 _QUOTE_CLOSERS = set(_QUOTE_OPEN_CLOSE.values()) | {"”"}
 
 
-def _feed_quotes(stack: list[str], chunk: str) -> bool:
-    """Update a quote stack with ``chunk`` (ASCII/fullwidth double, curly, German, French, CJK)."""
+def _feed_quotes(stack: list[str], text: str, start: int = 0, end: int | None = None) -> bool:
+    """Update a quote stack over text[start:end] (ASCII/fullwidth/curly/German/French/CJK).
+
+    Uses surrounding characters to distinguish apostrophes/possessives and inch/foot marks (15",
+    5') from quotation marks.
+    """
     ok = True
-    for ch in chunk:
+    n = len(text)
+    if end is None:
+        end = n
+    for i in range(start, end):
+        ch = text[i]
+        prev = text[i - 1] if i > 0 else ""
+        nxt = text[i + 1] if i + 1 < n else ""
         if ch in ('"', '＂'):
+            # Inch/second mark (15") unless it closes an already-open symmetric quote.
+            if (
+                prev.isdigit() and (not nxt or nxt.isspace() or not nxt.isalnum())
+                and not (stack and stack[-1] == ch)
+            ):
+                continue
             if stack and stack[-1] == ch:
                 stack.pop()
             else:
                 stack.append(ch)
+        elif ch == "'":
+            # Apostrophe inside a word (don't) or foot mark (5') is not a quote.
+            if prev.isalnum() and nxt.isalnum():
+                continue
+            if (
+                prev.isdigit() and (not nxt or not nxt.isalnum())
+                and not (stack and stack[-1] == "'")
+            ):
+                continue
+            if stack and stack[-1] == "'":
+                stack.pop()
+                continue
+            # Opening single quote before a word at a boundary.
+            if nxt.isalnum() and (not prev or prev.isspace() or prev in "([{\"«“‘„—–-"):
+                stack.append("'")
+                continue
+            # A trailing apostrophe/quote fragment at end of text with no opener is unbalanced.
+            if nxt == "" and prev.isalnum():
+                ok = False
+            elif not prev and nxt == "":
+                ok = False
+        elif ch == "‚":
+            stack.append("‘")
+        elif ch == "‘":
+            if stack and stack[-1] == "‘":
+                stack.pop()
+            else:
+                stack.append("’")
+        elif ch == "’":
+            if stack and stack[-1] in ("’", "‘"):
+                stack.pop()
         elif ch == "„":
             stack.append("de")
         elif ch == "“":
@@ -120,18 +173,14 @@ def _feed_quotes(stack: list[str], chunk: str) -> bool:
                 stack.pop()
             else:
                 ok = False
-        elif ch == "‘":
-            stack.append("’")
-        elif ch == "’":
-            if stack and stack[-1] == "’":
-                stack.pop()
     return ok
 
 
 def has_balanced_quotes(text: str) -> bool:
     """True when quote pairs in ``text`` are balanced (no orphan quote fragments)."""
+    t = text or ""
     stack: list[str] = []
-    ok = _feed_quotes(stack, text or "")
+    ok = _feed_quotes(stack, t, 0, len(t))
     return ok and not stack
 
 
@@ -178,12 +227,15 @@ def _false_sentence_boundary(text: str, m: re.Match[str]) -> bool:
     tok = text[k + 1:dot]
     if len(tok) == 1 and tok.isupper():
         return True
+    # Known abbreviations before a year/number ("26. Okt. 1990", "18. Jahrh. 1990").
+    if tok in _ABBREV_BEFORE_DOT and nxt.isdigit():
+        return True
     return False
 
 
 _SENT_END_RE = re.compile(
-    r'[.!?…。！？]+(?:\s*\[\d+\])*["»”’\'“＂)\]」』】）》〉]*'
-    r'(?:[ \t]*[»›”’」』】）》〉])?'
+    r'[.!?…。！？]+(?:\s*\[\d+\])*["»”’\'‘“＂)\]」』】）》〉]*'
+    r'(?:[ \t]*[»›”’‘」』】）》〉])?'
 )
 
 
@@ -206,18 +258,18 @@ def split_sentences(text: str) -> list[Sent]:
     for m in _SENT_END_RE.finditer(text):
         end = m.end()
         seg = m.group()
-        _feed_quotes(quote_stack, text[cursor:end])
+        _feed_quotes(quote_stack, text, cursor, end)
         cursor = end
         cjk_term = any(ch in seg for ch in _CJK_TERMINALS)
         # CJK sentences are not followed by whitespace: allow a split after 。！？, except when a
-        # closing CJK quote is embedded in a larger sentence ("「…。」と言った。").
+        # closing CJK quote is embedded in a larger sentence ("「…。」と言った。" / quoting particle).
         if end < n and not text[end].isspace():
             if not cjk_term:
                 continue
-            if seg.rstrip()[-1:] in "」』】）》〉" and not has_cjk(text[end]) and text[end] not in ".!?。！？":
-                continue
-            if seg.rstrip()[-1:] in "」』】）》〉" and has_cjk(text[end]) and text[end] not in _CJK_TERMINALS:
-                continue
+            if seg.rstrip()[-1:] in "」』】）》〉" and text[end] not in ".!?。！？":
+                if text[end] in _CJK_QUOTE_CONTINUATIONS:
+                    continue
+                # Embedded quote followed by a new sentence starts a split at the closer.
         # A sentence-ending punctuation inside an open quote does not split until the quote closes;
         # this prevents orphan quote fragments from partial quoted sentences.
         if quote_stack:
@@ -231,15 +283,14 @@ def split_sentences(text: str) -> list[Sent]:
 
 
 _JUNK_MARKERS = (
-    "http://", "https://", "www.", "archived from", "from the original on", "retrieved ",
-    "retrieved:", "accessed ", "wayback", "archive.org", "web.archive", "↑", "isbn", "doi:",
+    "http://", "https://", "www.", "archived from", "from the original on",
+    "wayback", "archive.org", "web.archive", "↑", "isbn", "doi:",
     "doi.org", "pmid", "pmc", "oclc", "bibcode", "arxiv", "jstor", "citace",
     "externí odkazy", "související články", "afrit af", "geymt þann",
     "sótt ", "参考文献", "參考文獻", "参考资料", "參考資料", "外部リンク", "外部連結",
     "外部链接", "関連項目", "脚注", "注釈", "出典", "参见", "參見", "примечания",
     "литература", "внешние ссылки", "ссылки", "источники", "библиография", "см. также",
     "原始内容存档", "原始內容存檔", "存档于", "存檔於", "（中文", "(中文", "（原始内容",
-    "translated by", "übersetzung aus", "herausgegeben von", "edited by",
 )
 _JUNK_HEADING_WORDS = {
     "references", "reference", "reference list", "further reading", "bibliography",
@@ -260,8 +311,15 @@ _CITATION_TAIL_RE = re.compile(
 _CITATION_LINE_RE = re.compile(
     r"(?i)(?:\bisbn\b|\bdoi\b|\bpp?\.\s*\d|\bvol\.\s*\d|"
     r"\(\s*[^()]{0,90}\b(?:1[5-9]|20)\d{2}\b[^()]*\)\s*[.!?]?\s*$|"
-    r"\b(?:press|verlag|books?|publishing|editions?|universit(?:y|ät)|übersetzung|"
-    r"translated by|herausgegeben|edited by)\b[^.\n]{0,100}\b(?:1[5-9]|20)\d{2}\b)"
+    r"\b(?:university press|academic press|verlag|books|publishing|editions?|press)\s*,\s*"
+    r"(?:1[5-9]|20)\d{2}\b|"
+    r"^(?:übersetzung aus|translated by|edited by|herausgegeben von)\b|"
+    r"^[A-Z][\w'’-]+,\s*[A-Z][\w'’-]+\.\s+\S.*[.!?]\s*$|"
+    r"^[^.!?\n]{2,80},\s*(?:1[5-9]|20)\d{2}\.?\s*$)"
+)
+_CITATION_ACCESS_RE = re.compile(
+    r"(?i)\baccessed\s+(?:on\s+)?(?:\d{1,2}\s+[A-Za-z]+\s+)?(?:1[5-9]|20)\d{2}\b|"
+    r"\bretrieved\s+(?:on\s+)?(?:\d{1,2}\s+[A-Za-z]+\s+)?(?:1[5-9]|20)\d{2}\b"
 )
 _ARCHIVE_FOOTER_RE = re.compile(
     r"(?i)(?:原始内容存档|原始內容存檔|存档于|存檔於|archived from|from the original on|"
@@ -291,27 +349,10 @@ def _sentence_context_is_junk(text: str, sent: Sent) -> bool:
         return True
     if any(m in line.lower() for m in _JUNK_MARKERS) and len(line) <= 500:
         return True
-    lines = text.splitlines()
-    acc = 0
-    idx = None
-    for i, ln in enumerate(lines):
-        if acc <= sent.start <= acc + len(ln):
-            idx = i
-            break
-        acc += len(ln) + 1
-    if idx is None:
-        return False
-    neighbors = [
-        lines[j].strip() for j in range(max(0, idx - 2), min(len(lines), idx + 3))
-        if j != idx and lines[j].strip()
-    ]
-    has_citation_neighbor = any(
-        _looks_like_citation_or_title_line(nb) or _CITATION_TAIL_RE.search(nb)
-        or _ARCHIVE_FOOTER_RE.search(nb) for nb in neighbors
-    )
-    # Short standalone title/subtitle/author lines inside a bibliography/citation block.
-    if has_citation_neighbor and len(line.split()) <= 10 and len(line) <= 180:
+    if _CITATION_ACCESS_RE.search(line):
         return True
+    # Neighbor lines are intentionally not used: short ordinary prose near a citation line must
+    # remain eligible. Title/subtitle lines are caught by line-local markers/patterns above.
     return False
 
 
@@ -333,7 +374,7 @@ def is_junk_sentence(text: str) -> bool:
         return True
     if _JUNK_RE.search(t) or _ARCHIVE_FOOTER_RE.search(t):
         return True
-    if _CITATION_LINE_RE.search(t) or _CITATION_TAIL_RE.search(t):
+    if _CITATION_LINE_RE.search(t) or _CITATION_TAIL_RE.search(t) or _CITATION_ACCESS_RE.search(t):
         return True
     if _SUBTITLE_LIKE_RE.match(t):
         return True
@@ -1438,7 +1479,7 @@ def _parenthetical_content_units(text: str) -> int:
     words = [w.casefold() for w in re.findall(r"[^\W\d_]+", text, re.UNICODE)]
     return sum(
         1 for w in words
-        if len(w) >= 3 and w not in _ENTITY_STOPWORDS_LOWER and w not in _COMMON_NON_ENTITY_WORDS
+        if len(w) >= 3 and w not in _ENTITY_STOPWORDS_LOWER
     )
 
 
@@ -1455,15 +1496,19 @@ def is_strict_parenthetical(inner: str, *, doc_has_cjk: bool = False) -> bool:
         return False
     if re.search(
         r"(?i)\b(?:dynasty|dynastie|dinast[ií]a|dinastia|династия|王朝|isbn|doi|issn|oclc|pmid|"
-        r"jstor|arxiv|pp?\.|vol\.|no\.|eds?\.|et al\.?|press|verlag|books?|publishing|"
-        r"editions?|translated by|übersetzung|herausgegeben|journal|review|citation|cited)\b",
+        r"jstor|arxiv|pp?\.|vol\.|no\.|eds?\.|et al\.?|verlag|"
+        r"translated by|übersetzung|herausgegeben|citation|cited|university press|"
+        r"academic press)\b",
         t,
     ):
         return False
+    # Language/gloss markers are rejected only in gloss position: at the start, or after a
+    # separator, optionally followed by ':'/'-' before the gloss text. Ordinary explanatory
+    # parentheticals mentioning e.g. "the English parliament" are not rejected.
     if re.search(
-        r"(?i)\b(?:english|englisch|french|français|german|deutsch|spanish|español|"
+        r"(?i)(?:^|[;,]\s*)(?:english|englisch|french|français|german|deutsch|spanish|español|"
         r"portuguese|português|italian|italiano|russian|русск\w*|latin|lit\.|literally|"
-        r"aka|a\.k\.a\.|also known as)\b",
+        r"aka|a\.k\.a\.|also known as)\s*(?::|-|–|—)?\s+\S",
         t,
     ):
         return False
@@ -1496,13 +1541,21 @@ def _parenthetical_deletion_candidate(text: str, ms: int, me: int) -> tuple[int,
     nxt = text[me] if me < len(text) else ""
     if prev and nxt and prev.isalnum() and nxt.isalnum():
         return None
+    # Do not leave a stray comma/semicolon/colon after deleting a parenthetical that had no
+    # matching left delimiter ("The process (which ...), changed" -> "The process, changed").
+    after_l = after.lstrip(" \t")
+    before_r = text[:ds].rstrip()
+    if after_l[:1] in ",;:" and not before_r.endswith(after_l[0]):
+        return None
     new_text = text[:ds] + text[me:]
-    # Check local punctuation/spacing residue created at the join; skip rather than produce
-    # ",.", double commas, orphan brackets, "word  next" or "word ." artifacts.
-    win_start = max(0, ds - 2)
-    win_end = min(len(new_text), ds + len(after) + 3)
+    # Check local punctuation/spacing residue ONLY around the join (not the rest of the document).
+    win_start = max(0, ds - 3)
+    win_end = min(len(new_text), ds + 3)
     around = new_text[win_start:win_end]
-    if re.search(r",\s*[.!?;:,]|[,;:]\s*[,.]|[ \t]{2,}|\(\s*\)|\[\s*\]|[ \t][.,;:!?]|,\s*,", around):
+    if re.search(
+        r",[ \t]*[.!?;:,]|[,;:][ \t]*[,.]|[ \t]{2,}|\(\s*\)|\[\s*\]|[ \t][.,;:!?]|,[ \t]*,",
+        around,
+    ):
         return None
     if has_balanced_quotes(text) and not has_balanced_quotes(new_text):
         return None
