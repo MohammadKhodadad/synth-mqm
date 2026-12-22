@@ -119,6 +119,11 @@ JSONL_FILES = ("documents.jsonl", "anchors.jsonl", "candidates.jsonl", "triplets
 SOURCE_ROLES = {"human", "better"}
 POSITIVE_TIERS = {"human", "better"}
 NO_OP_BETTER_REJECTION_REASON = "no_op_better_rejected"
+# Character-weighted tokenization for fast long-document similarity (CJK characters individually).
+_SIM_TOKEN_RE = re.compile(
+    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]|[^\W\d_]+|\d+|\s+|[^\w\s]|.",
+    re.UNICODE,
+)
 
 
 def _problems_indicate_noop_better(problems: object) -> bool:
@@ -380,20 +385,27 @@ def _check_text_policy_strict(
         b_changed: list[str] = []
         if a == b:
             return a_changed, b_changed
-        sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
-        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        # Token-level diff (words/digits/whitespace/punctuation, CJK chars individually) after
+        # trimming the common token prefix/suffix: full-document char-level SequenceMatcher is
+        # quadratic on large wiki articles (seconds per row), while this stays fast and still
+        # emits the contiguous changed substrings used by the strict grounding checks below.
+        ta = _SIM_TOKEN_RE.findall(a)
+        tb = _SIM_TOKEN_RE.findall(b)
+        nat, nbt = len(ta), len(tb)
+        nn = min(nat, nbt)
+        tp = 0
+        while tp < nn and ta[tp] == tb[tp]:
+            tp += 1
+        ts = 0
+        while ts < nn - tp and ta[nat - 1 - ts] == tb[nbt - 1 - ts]:
+            ts += 1
+        mat = ta[tp:nat - ts]
+        mbt = tb[tp:nbt - ts]
+        tsm = difflib.SequenceMatcher(None, mat, mbt, autojunk=True)
+        for tag, i1, i2, j1, j2 in tsm.get_opcodes():
             if tag != "equal":
-                a_changed.append(a[i1:i2])
-                b_changed.append(b[j1:j2])
-        # Token-level diff catches repeated-substring cases where char-level alignment hides a
-        # deletion behind a later insertion (e.g. word_drop + sentence_duplicate).
-        at, bt = a.split(), b.split()
-        if at != bt:
-            tsm = difflib.SequenceMatcher(None, at, bt, autojunk=False)
-            for tag, i1, i2, j1, j2 in tsm.get_opcodes():
-                if tag != "equal":
-                    a_changed.append(" ".join(at[i1:i2]))
-                    b_changed.append(" ".join(bt[j1:j2]))
+                a_changed.append("".join(mat[i1:i2]))
+                b_changed.append("".join(mbt[j1:j2]))
         return a_changed, b_changed
 
     base_changed, cand_changed = _diff_changed(base_s, cand_s)
@@ -466,7 +478,35 @@ def _check_text_policy_strict(
         return None
 
     def _sim(a: str, b: str) -> float:
-        return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+        if a == b:
+            return 1.0
+        la, lb = len(a), len(b)
+        if min(la, lb) < 4000:
+            return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+        # Fast near-identity ratio for long documents: match character-weighted tokens
+        # (letters/numbers/whitespace/punctuation, CJK chars individually) after trimming the
+        # common token prefix/suffix; avoids quadratic full-document SequenceMatcher cost.
+        ta = _SIM_TOKEN_RE.findall(a)
+        tb = _SIM_TOKEN_RE.findall(b)
+        n = min(len(ta), len(tb))
+        p = 0
+        while p < n and ta[p] == tb[p]:
+            p += 1
+        s = 0
+        while s < n - p and ta[len(ta) - 1 - s] == tb[len(tb) - 1 - s]:
+            s += 1
+        ma = ta[p:len(ta) - s]
+        mb = tb[p:len(tb) - s]
+        if not ma and not mb:
+            return 1.0
+        sm = difflib.SequenceMatcher(None, ma, mb, autojunk=True)
+        pref = [0]
+        for tok in ma:
+            pref.append(pref[-1] + len(tok))
+        matched = sum(len(tok) for tok in ta[:p]) + sum(len(tok) for tok in ta[len(ta) - s:])
+        for block in sm.get_matching_blocks():
+            matched += pref[block.a + block.size] - pref[block.a]
+        return 2.0 * matched / (la + lb)
 
     def _ground_duplicate(text: Any, s: Any, e: Any) -> str | None:
         if not isinstance(text, str) or not text:

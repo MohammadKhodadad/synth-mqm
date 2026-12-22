@@ -1,0 +1,291 @@
+{
+  "name": "triplets-8lang-5docs-v4",
+  "languages": [
+    "en",
+    "fr",
+    "de",
+    "pt",
+    "es",
+    "zh",
+    "ja",
+    "ru"
+  ],
+  "seed": 13,
+  "acquisition": {
+    "source": "wikipedia_pages",
+    "titles": [
+      "Marginal cost",
+      "Timothy Snyder",
+      "Mount Everest",
+      "Poetry",
+      "Vaccine"
+    ],
+    "topics": {
+      "Marginal cost": "Business & economics",
+      "Timothy Snyder": "History",
+      "Mount Everest": "Geography & environment",
+      "Poetry": "Literature & writing",
+      "Vaccine": "Medicine & Health",
+      "Coffee": "Food & culture",
+      "Marie Curie": "Science & technology",
+      "William Shakespeare": "Literature & writing",
+      "Malaria": "Medicine & Health",
+      "Association football": "Sports",
+      "World War II": "History"
+    },
+    "fallback_titles": [
+      "Coffee",
+      "Marie Curie",
+      "William Shakespeare",
+      "Malaria",
+      "Association football",
+      "World War II"
+    ],
+    "fetch_missing": true,
+    "min_interval_sec": 2.0,
+    "min_words": 100,
+    "max_words": 26000
+  },
+  "multi_perturbation": {
+    "enabled": true,
+    "ne_swap_policy": "strict_v1",
+    "text_policy": "strict_v1",
+    "ops": [
+      "char_typo",
+      "word_drop",
+      "word_swap",
+      "punct_delete",
+      "punct_add",
+      "sentence_delete",
+      "sentence_duplicate",
+      "sentence_truncate",
+      "span_repeat",
+      "num_swap",
+      "case_error",
+      "ne_swap",
+      "parenthetical_delete",
+      "unrelated_insert"
+    ],
+    "seed": 13,
+    "strength_tiers": {
+      "sparse": {
+        "errors": [
+          1,
+          2
+        ],
+        "count": 1000
+      },
+      "medium": {
+        "errors": [
+          3,
+          5
+        ],
+        "count": 600,
+        "distinct_sentences": true
+      },
+      "heavy": {
+        "errors": [
+          6,
+          8
+        ],
+        "count": 300,
+        "distinct_sentences": true
+      }
+    }
+  },
+  "llm_perturbation": {
+    "enabled": true,
+    "base_tier": "better",
+    "ops": [
+      "negation",
+      "antonym",
+      "hypernym",
+      "gender_pronoun",
+      "tense",
+      "aspect",
+      "case",
+      "preposition_article",
+      "pos_shift",
+      "interrogative",
+      "omit_conjunction",
+      "omit_subject",
+      "omit_ne",
+      "plausible_insert",
+      "mask_infill",
+      "unit_substitution",
+      "terminology_substitution",
+      "modality_change",
+      "lexical_consistency",
+      "tense_consistency",
+      "conjunction_substitution"
+    ],
+    "seed": 13,
+    "verify": true,
+    "strength_tiers": {
+      "sparse": {
+        "edits": [
+          1,
+          2
+        ],
+        "count": 80
+      },
+      "medium": {
+        "edits": [
+          3,
+          5
+        ],
+        "count": 40
+      },
+      "heavy": {
+        "edits": [
+          6,
+          8
+        ],
+        "count": 20
+      }
+    }
+  },
+  "rtt_perturbation": {
+    "enabled": true,
+    "base_tier": "better",
+    "provider": "argos",
+    "selection": {
+      "distinct_paragraphs": true,
+      "risk_aware": true,
+      "min_sentences": 1,
+      "max_sentences": 10,
+      "density_tiers": {
+        "light": {
+          "fraction": [
+            0.02,
+            0.05
+          ],
+          "count": 1
+        },
+        "medium": {
+          "fraction": [
+            0.05,
+            0.1
+          ],
+          "count": 1
+        },
+        "heavy": {
+          "fraction": [
+            0.1,
+            0.2
+          ],
+          "count": 1
+        }
+      },
+      "seed": 13
+    },
+    "types": {
+      "single": {
+        "enabled": true,
+        "type": "single_round",
+        "count": 3,
+        "pivots": [
+          "en",
+          "fr"
+        ]
+      },
+      "multi_hop": {
+        "enabled": true,
+        "type": "multi_hop",
+        "hops": [
+          3,
+          4
+        ],
+        "pivots": [
+          "en",
+          "fr",
+          "de",
+          "pt",
+          "es",
+          "zh",
+          "ja",
+          "ru"
+        ]
+      },
+      "low_resource": {
+        "enabled": true,
+        "type": "low_resource",
+        "count": 3,
+        "hops": [
+          1
+        ],
+        "pivots": [
+          "hi",
+          "sw",
+          "bn",
+          "id"
+        ]
+      }
+    },
+    "max_attempts_per_row": 24,
+    "min_levenshtein_ratio": 0.01,
+    "max_levenshtein_ratio": 0.35,
+    "min_word_length_ratio": 0.6,
+    "max_word_length_ratio": 1.7,
+    "seed": 13
+  },
+  "triplets": {
+    "source_roles": [
+      "human",
+      "better"
+    ],
+    "positive_tiers": [
+      "human",
+      "better"
+    ],
+    "exclude_noop_better": true,
+    "pairs_per_anchor": 4,
+    "negatives_per_positive": 3,
+    "multi_negatives_per_positive": 1,
+    "rtt_negatives_per_positive": 1,
+    "negative_ops": [
+      "char_typo",
+      "word_drop",
+      "word_swap",
+      "punct_delete",
+      "punct_add",
+      "sentence_delete",
+      "sentence_duplicate",
+      "sentence_truncate",
+      "span_repeat",
+      "num_swap",
+      "case_error",
+      "ne_swap",
+      "parenthetical_delete",
+      "unrelated_insert"
+    ]
+  },
+  "evaluation": {
+    "sample_triplets": null,
+    "sample_direct_pairs": null,
+    "sample_seed": 13,
+    "stratify_by": [
+      "source_role",
+      "positive_tier",
+      "negative_complexity",
+      "target_lang",
+      "perturbation_tier",
+      "rtt_type",
+      "rtt_density_tier"
+    ]
+  },
+  "llm": {
+    "backend": "openai",
+    "model": "gpt-6-luna",
+    "reasoning_effort": "low",
+    "concurrency": 6,
+    "replay_file": null,
+    "replay_provider": "replay",
+    "replay_model": "replay",
+    "improve_max_output_tokens": 8000,
+    "max_semantic_retries": 2
+  },
+  "output": {
+    "out_dir": null
+  }
+}

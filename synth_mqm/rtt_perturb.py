@@ -18,6 +18,7 @@ network calls happen here once the models are installed; translations are cached
 from __future__ import annotations
 
 import difflib
+import gc
 import hashlib
 import itertools
 import json
@@ -1006,6 +1007,13 @@ class RttProviderError(RuntimeError):
     """Raised when the local RTT provider (Argos Translate) cannot be loaded/used."""
 
 
+# Each loaded Argos CTranslate2 model reserves ~1 GB of virtual address space on Windows.
+# Keeping every installed direction loaded at once (22 direct packs) exhausts the commit limit
+# during full typed/multi-hop RTT builds with "bad allocation"; an LRU cap of 8 direct
+# package models keeps memory bounded while reloading evicted models lazily on demand.
+ARGOS_MAX_LOADED_MODELS = 8
+
+
 class RttTranslationCache:
     """Disk cache of local RTT translations keyed by provider/direction/text/model versions."""
 
@@ -1080,6 +1088,8 @@ class ArgosTranslator:
         self._translate = argos_translate
         self._loaded: dict[tuple[str, str], Any] = {}
         self._versions: dict[str, str] | None = None
+        self._recent_packages: dict[str, None] = {}
+        self.max_loaded_models = ARGOS_MAX_LOADED_MODELS
 
     def installed_versions(self) -> dict[str, str]:
         if self._versions is None:
@@ -1117,6 +1127,93 @@ class ArgosTranslator:
                 return f"composite:{source_lang}->en@{va}+en->{target_lang}@{vb}"
         return None
 
+    @staticmethod
+    def _direct_package_keys(tr: Any) -> list[str]:
+        """Return direct package keys (``src-tgt``) needed by a (possibly composite) translation."""
+        keys: list[str] = []
+        seen: set[int] = set()
+
+        def walk(obj: Any) -> None:
+            oid = id(obj)
+            if oid in seen:
+                return
+            seen.add(oid)
+            t1 = getattr(obj, "t1", None)
+            t2 = getattr(obj, "t2", None)
+            if t1 is not None and t2 is not None:
+                walk(t1)
+                walk(t2)
+                return
+            underlying = getattr(obj, "underlying", None)
+            if underlying is not None:
+                walk(underlying)
+                return
+            pkg = getattr(obj, "pkg", None)
+            src = getattr(getattr(obj, "from_lang", None), "code", None)
+            tgt = getattr(getattr(obj, "to_lang", None), "code", None)
+            if pkg is not None and src and tgt:
+                key = f"{src}-{tgt}"
+                if key not in keys:
+                    keys.append(key)
+
+        walk(tr)
+        return keys
+
+    def _installed_package_translations(self) -> dict[str, Any]:
+        """Map Argos direct ``package_key`` -> PackageTranslation holding the native translator."""
+        out: dict[str, Any] = {}
+        for rec in getattr(self._translate, "installed_translates", None) or []:
+            pkey = str(getattr(rec, "package_key", "") or "")
+            cached = getattr(rec, "cached_translation", None)
+            underlying = getattr(cached, "underlying", None)
+            if pkey and underlying is not None and hasattr(underlying, "translator"):
+                out[pkey] = underlying
+        return out
+
+    @staticmethod
+    def _release_package_model(pkg_tr: Any) -> None:
+        """Drop cached native CTranslate2/ONNX model handles; Argos reloads them lazily."""
+        if getattr(pkg_tr, "translator", None) is not None:
+            pkg_tr.translator = None
+        sentencizer = getattr(pkg_tr, "sentencizer", None)
+        if sentencizer is not None and getattr(sentencizer, "detector", None) is not None:
+            sentencizer.detector = None
+
+    def _limit_loaded_models(self, tr: Any) -> None:
+        """Evict least-recently-used direct package models before loading newer directions."""
+        if not hasattr(self, "_recent_packages"):
+            self._recent_packages = {}
+        max_loaded = max(1, int(getattr(self, "max_loaded_models", ARGOS_MAX_LOADED_MODELS)))
+        used = self._direct_package_keys(tr)
+        for key in used:
+            self._recent_packages.pop(key, None)
+            self._recent_packages[key] = None
+        models = self._installed_package_translations()
+        loaded = {
+            key for key, pkg_tr in models.items()
+            if getattr(pkg_tr, "translator", None) is not None
+        }
+        required = set(used)
+        for key in list(self._recent_packages):
+            if len(loaded | required) <= max_loaded:
+                break
+            if key in required or key not in loaded:
+                continue
+            self._release_package_model(models[key])
+            loaded.discard(key)
+            self._recent_packages.pop(key, None)
+        for key in sorted(loaded - required):
+            if len(loaded | required) <= max_loaded:
+                break
+            self._release_package_model(models[key])
+            loaded.discard(key)
+
+    def _release_all_models(self) -> None:
+        for pkg_tr in self._installed_package_translations().values():
+            self._release_package_model(pkg_tr)
+        if hasattr(self, "_recent_packages"):
+            self._recent_packages.clear()
+
     def translate(self, source_lang: str, target_lang: str, text: str) -> str:
         key = (source_lang, target_lang)
         tr = self._loaded.get(key)
@@ -1133,8 +1230,26 @@ class ArgosTranslator:
                     "(install the language pack first)"
                 )
             self._loaded[key] = tr
+        self._limit_loaded_models(tr)
         try:
             return str(tr.translate(text))
+        except (MemoryError, RuntimeError) as exc:
+            msg = str(exc).lower()
+            if isinstance(exc, MemoryError) or "bad allocation" in msg:
+                # Recover from a transient native allocation failure once by releasing every
+                # cached Argos model (the failing direction reloads lazily) and retrying.
+                self._release_all_models()
+                gc.collect()
+                try:
+                    self._limit_loaded_models(tr)
+                    return str(tr.translate(text))
+                except Exception as retry_exc:  # noqa: BLE001
+                    raise RttProviderError(
+                        f"Argos translation {source_lang}->{target_lang} failed: {retry_exc}"
+                    ) from retry_exc
+            raise RttProviderError(
+                f"Argos translation {source_lang}->{target_lang} failed: {exc}"
+            ) from exc
         except Exception as exc:  # noqa: BLE001
             raise RttProviderError(
                 f"Argos translation {source_lang}->{target_lang} failed: {exc}"
@@ -1235,6 +1350,7 @@ def build_rtt_rows(
     cache_dir: Path | str | None = None,
     argos_packages_dir: Path | str | None = None,
     max_attempts: int | None = None,
+    progress: Any = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Generate pending-audit round-trip-translation negative rows (local Argos).
 
@@ -1248,7 +1364,7 @@ def build_rtt_rows(
             anchors, base_rows, langs, rcfg, seed,
             deterministic_neg_rows=deterministic_neg_rows, llm_neg_rows=llm_neg_rows,
             translator=translator, cache_dir=cache_dir, argos_packages_dir=argos_packages_dir,
-            max_attempts=max_attempts,
+            max_attempts=max_attempts, progress=progress,
         )
     typed = "types" in rcfg
     entries = rtt_type_entries(rcfg)
@@ -1812,6 +1928,7 @@ def _build_rtt_selection_rows(
     cache_dir: Path | str | None = None,
     argos_packages_dir: Path | str | None = None,
     max_attempts: int | None = None,
+    progress: Any = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Multi-sentence distinct-paragraph RTT selection generation (pending audit)."""
     del anchors, langs  # doc/language metadata comes from eligible base rows
@@ -1883,6 +2000,11 @@ def _build_rtt_selection_rows(
 
     rows_out: list[dict[str, Any]] = []
     seq_by_base: Counter[str] = Counter()
+    overall_requested = requested_per_doc * len(docs_plan)
+    attempts_so_far = 0
+
+    def _pct_rtt(done: int) -> float:
+        return round(100.0 * done / overall_requested, 2) if overall_requested else 100.0
 
     def _new_detail() -> dict[str, Any]:
         return {
@@ -1893,7 +2015,15 @@ def _build_rtt_selection_rows(
     def _bump_skip(det: dict[str, Any], reason: str, n: int) -> None:
         det["skip_counts"][reason] = int(det["skip_counts"].get(reason, 0)) + int(n)
 
-    for doc_plan in docs_plan:
+    if progress is not None:
+        progress.emit(
+            "rtt", "selection_start", docs_total=len(docs_plan),
+            requested=overall_requested, plans_per_doc=p_count,
+            slots_per_doc=requested_per_doc, enabled_types=enabled_rtt_types,
+            max_attempts_per_row=effective_max_attempts,
+            cache_hits=int(cache.hits), cache_misses=int(cache.misses),
+        )
+    for doc_idx, doc_plan in enumerate(docs_plan):
         aid = str(doc_plan["anchor_id"])
         lang = str(doc_plan["lang"])
         did = str(doc_plan["doc_id"])
@@ -1904,6 +2034,14 @@ def _build_rtt_selection_rows(
         plans_for_doc = compute_document_selection_plans(rcfg, did, base_texts, base_ids)
         slots = plan_rtt_slots(rcfg, did)
         requested_doc = len(slots)
+        if progress is not None:
+            progress.emit(
+                "rtt", "doc_start", doc_index=doc_idx + 1, docs_total=len(docs_plan),
+                doc_id=did, lang=lang, requested_doc=requested_doc,
+                generated_total=len(rows_out), requested_total=overall_requested,
+                percent=_pct_rtt(len(rows_out)),
+                cache_hits=int(cache.hits), cache_misses=int(cache.misses),
+            )
         doc_stats: dict[str, Any] = {
             "anchor_id": aid, "lang": lang, "base_record_ids": list(base_ids),
             "requested": requested_doc, "generated": 0, "shortfall": 0,
@@ -1985,7 +2123,7 @@ def _build_rtt_selection_rows(
                 det["segments_generated"] += int(seg_count)
 
         document_plan_rows: list[dict[str, Any]] = []
-        for slot in slots:
+        for slot_idx, slot in enumerate(slots):
             pidx = int(slot["plan_index"])
             plan_info = plans_for_doc[pidx]
             pdef = plan_info["plan_def"]
@@ -2000,6 +2138,18 @@ def _build_rtt_selection_rows(
             hops = int(slot["hops"])
             target = int(plan_res["target_sentences"])
             meta = (rtt_type, str(hops), density_tier, str(target))
+            if progress is not None:
+                progress.emit(
+                    "rtt", "slot_start", doc_id=did, lang=lang,
+                    doc_index=doc_idx + 1, docs_total=len(docs_plan),
+                    slot_index=slot_idx + 1, slots_in_doc=len(slots),
+                    rtt_type=rtt_type, hops=hops, density_tier=density_tier,
+                    plan_id=plan_id, target_segments=target,
+                    generated_total=len(rows_out), requested_total=overall_requested,
+                    percent=_pct_rtt(len(rows_out)),
+                    attempts_total=attempts_so_far + doc_attempts,
+                    cache_hits=int(cache.hits), cache_misses=int(cache.misses),
+                )
             if target <= 0 or plan_res.get("skipped_reason"):
                 _rec_attempt(meta)
                 _rec_skip(meta, str(plan_res.get("skipped_reason") or "no_eligible_sentence"))
@@ -2080,6 +2230,18 @@ def _build_rtt_selection_rows(
                 _rec_attempt(meta)
                 source_sentence = str(cand["source_sentence"])
                 seg_start, seg_end = int(cand["segment_start"]), int(cand["segment_end"])
+                if progress is not None:
+                    progress.heartbeat(
+                        "rtt", event="progress", phase="attempt",
+                        doc_id=did, lang=lang, doc_index=doc_idx + 1, docs_total=len(docs_plan),
+                        rtt_type=rtt_type, hops=hops, density_tier=density_tier,
+                        plan_id=plan_id, target_segments=target,
+                        accepted_segments=len(accepted), slot_attempts=attempts_used, slot_index=slot_idx + 1,
+                        generated_total=len(rows_out), requested_total=overall_requested,
+                        percent=_pct_rtt(len(rows_out)),
+                        attempts_total=attempts_so_far + doc_attempts,
+                        cache_hits=int(cache.hits), cache_misses=int(cache.misses),
+                    )
                 reason: str | None = None
                 versions: dict[str, str] = {}
                 hop_outputs: list[str] = []
@@ -2090,6 +2252,18 @@ def _build_rtt_selection_rows(
                         out_raw, _leg_hit, leg_ver = _translate_cached(
                             translator, cache, provider, src_l, tgt_l, current_piece
                         )
+                        if progress is not None:
+                            progress.heartbeat(
+                                "rtt", event="progress", phase="translate_leg",
+                                doc_id=did, lang=lang, rtt_type=rtt_type, hops=hops,
+                                density_tier=density_tier, plan_id=plan_id,
+                                leg=f"{src_l}->{tgt_l}", leg_index=leg_idx + 1, legs_total=len(leg_pairs),
+                                leg_cache_hit=bool(_leg_hit), slot_attempts=attempts_used,
+                                generated_total=len(rows_out), requested_total=overall_requested,
+                                percent=_pct_rtt(len(rows_out)),
+                                attempts_total=attempts_so_far + doc_attempts,
+                                cache_hits=int(cache.hits), cache_misses=int(cache.misses),
+                            )
                         dkey = f"{src_l}->{tgt_l}"
                         versions[dkey] = leg_ver
                         info["model_versions"].setdefault(dkey, leg_ver)
@@ -2103,6 +2277,16 @@ def _build_rtt_selection_rows(
                         else:
                             back = out_piece
                 except RttProviderError as exc:
+                    if progress is not None:
+                        progress.emit(
+                            "rtt", "provider_error", message=str(exc),
+                            doc_id=did, lang=lang, rtt_type=rtt_type, hops=hops,
+                            density_tier=density_tier, plan_id=plan_id,
+                            generated_total=len(rows_out), requested_total=overall_requested,
+                            percent=_pct_rtt(len(rows_out)),
+                            attempts_total=attempts_so_far + doc_attempts,
+                            cache_hits=int(cache.hits), cache_misses=int(cache.misses),
+                        )
                     raise exc
                 if reason is None:
                     if not back or "\n" in back or "\r" in back:
@@ -2170,6 +2354,18 @@ def _build_rtt_selection_rows(
                 # abandoned-shortfall skip so attempts_total - segments_generated == skips.
                 if accepted:
                     _rec_skip(meta, "row_abandoned_shortfall", len(accepted))
+                if progress is not None:
+                    progress.heartbeat(
+                        "rtt", event="slot_shortfall",
+                        doc_id=did, lang=lang, rtt_type=rtt_type, hops=hops,
+                        density_tier=density_tier, plan_id=plan_id,
+                        target_segments=target, accepted_segments=len(accepted),
+                        slot_attempts=attempts_used,
+                        generated_total=len(rows_out), requested_total=overall_requested,
+                        percent=_pct_rtt(len(rows_out)),
+                        attempts_total=attempts_so_far + doc_attempts,
+                        cache_hits=int(cache.hits), cache_misses=int(cache.misses),
+                    )
                 continue
             accepted_sorted = sorted(
                 accepted, key=lambda c: (int(c["segment_start"]), int(c["segment_end"]))
@@ -2187,6 +2383,18 @@ def _build_rtt_selection_rows(
                 _rec_skip(meta, "duplicate_text")
                 if accepted_sorted:
                     _rec_skip(meta, "row_abandoned_shortfall", len(accepted_sorted))
+                if progress is not None:
+                    progress.heartbeat(
+                        "rtt", event="slot_shortfall",
+                        doc_id=did, lang=lang, rtt_type=rtt_type, hops=hops,
+                        density_tier=density_tier, plan_id=plan_id,
+                        target_segments=target, accepted_segments=len(accepted_sorted),
+                        reason="duplicate_text", slot_attempts=attempts_used,
+                        generated_total=len(rows_out), requested_total=overall_requested,
+                        percent=_pct_rtt(len(rows_out)),
+                        attempts_total=attempts_so_far + doc_attempts,
+                        cache_hits=int(cache.hits), cache_misses=int(cache.misses),
+                    )
                 continue
             models = dict(sorted(accepted_sorted[0]["models"].items()))
             segments: list[dict[str, Any]] = []
@@ -2315,6 +2523,19 @@ def _build_rtt_selection_rows(
             doc_pivots[str(chain[0])] += 1
             doc_chains["->".join(chain)] += 1
             _rec_generated(meta, len(segments))
+            if progress is not None:
+                progress.emit(
+                    "rtt", "row_generated", doc_id=did, lang=lang,
+                    doc_index=doc_idx + 1, docs_total=len(docs_plan),
+                    rtt_type=rtt_type, hops=hops, density_tier=density_tier,
+                    plan_id=plan_id, segment_count=len(segments), target_segments=target,
+                    pivot_chain="->".join(str(p) for p in chain),
+                    slot_attempts=attempts_used,
+                    generated_total=len(rows_out), requested_total=overall_requested,
+                    percent=_pct_rtt(len(rows_out)),
+                    attempts_total=attempts_so_far + doc_attempts,
+                    cache_hits=int(cache.hits), cache_misses=int(cache.misses),
+                )
 
         doc_stats["generated"] = len(doc_rows)
         doc_stats["shortfall"] = max(0, requested_doc - len(doc_rows))
@@ -2341,6 +2562,20 @@ def _build_rtt_selection_rows(
         info["per_doc"][did] = doc_stats
         if doc_rows:
             info["docs_covered"] += 1
+        attempts_so_far += doc_attempts
+        if progress is not None:
+            progress.emit(
+                "rtt", "doc_done", doc_index=doc_idx + 1, docs_total=len(docs_plan),
+                doc_id=did, lang=lang, generated_doc=len(doc_rows), requested_doc=requested_doc,
+                shortfall_doc=max(0, requested_doc - len(doc_rows)),
+                attempts_doc=doc_attempts, segments_doc=doc_segments,
+                generated_total=len(rows_out),
+                shortfall_total=max(0, overall_requested - len(rows_out)),
+                requested_total=overall_requested,
+                percent=_pct_rtt(len(rows_out)),
+                attempts_total=attempts_so_far,
+                cache_hits=int(cache.hits), cache_misses=int(cache.misses),
+            )
 
     info["total_generated"] = len(rows_out)
     info["total_requested"] = sum(int(st.get("requested", 0)) for st in info["per_doc"].values())

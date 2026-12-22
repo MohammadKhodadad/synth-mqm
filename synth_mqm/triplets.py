@@ -55,6 +55,7 @@ from typing import Any
 
 from . import __version__, wikipages
 from .anchored import _is_prose_like
+from .build_progress import BuildProgress, StageCheckpoint, compute_build_key, hash_payload
 from .improve import (
     IMPROVE_SCHEMA,
     NO_OP_BETTER_REASON,
@@ -114,7 +115,9 @@ from .pipeline import (
 from .rtt_perturb import (
     DEFAULT_RTT_CONFIG,
     RTT_LABEL_STATUS,
+    _eligible_rtt_bases,
     build_rtt_rows,
+    rtt_typed_requested_per_doc,
     validate_rtt_config,
 )
 from .scoring import make_error, score_errors
@@ -134,7 +137,7 @@ EXCLUDED_NEGATIVE_OPS = {"untranslated_insert": "source-language-specific across
 KIND_ORDER = {"human": 0, "better": 1, "perturbed": 2, "llm_perturbed": 3, "rtt_perturbed": 4}
 ALLOWED_EVAL_STRATA = (
     "source_role", "positive_tier", "negative_complexity", "source_lang", "target_lang", "negative_op", "anchor_id",
-    "direction", "rtt_type", "rtt_hops", "perturbation_tier",
+    "direction", "rtt_type", "rtt_hops", "rtt_density_tier", "rtt_segment_count", "perturbation_tier",
 )
 DEFAULT_EVAL_STRATA = ["source_role", "positive_tier", "negative_complexity", "target_lang"]
 MULTI_VISIT_ATTEMPTS = 8
@@ -2223,6 +2226,9 @@ def build_strength_tier_negative_rows(
     cfg: dict[str, Any],
     seed: int,
     pools_by_lang: dict[str, dict[str, dict[str, list[str]]]] | None = None,
+    *,
+    progress: BuildProgress | None = None,
+    checkpoint: StageCheckpoint | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Deterministic strength-tier negative generation (dataset-wide counts, even per-n split).
 
@@ -2353,6 +2359,10 @@ def build_strength_tier_negative_rows(
     seen_texts_by_base: dict[str, set[str]] = {bid: {base_text_by_id[bid]} for bid in base_ids}
     skip_total_all: Counter = Counter()
     attempts_all = 0
+    grand_requested = sum(int(t["count"]) for t in st_cfg.values())
+
+    def _pct(done: int) -> float:
+        return round(100.0 * done / grand_requested, 2) if grand_requested else 100.0
 
     def _finalize_n(
         n: int, stats: dict[str, Any], n_rows: list[dict[str, Any]], *,
@@ -2404,6 +2414,14 @@ def build_strength_tier_negative_rows(
         distinct_sentences = bool(tier_cfg["distinct_sentences"])
         by_n: dict[str, dict[str, Any]] = {}
         tier_rows: list[dict[str, Any]] = []
+        if progress is not None:
+            progress.emit(
+                "deterministic", "tier_start", tier=tname,
+                tier_requested=int(tier_cfg["count"]),
+                target_by_n={str(k): int(v) for k, v in sorted(targets[tname].items())},
+                generated_total=len(rows_out), requested_total=grand_requested,
+                percent=_pct(len(rows_out)),
+            )
         for n in range(lo, hi + 1):
             target = int(targets[tname][n])
             n_key = str(n)
@@ -2416,6 +2434,31 @@ def build_strength_tier_negative_rows(
                 st0["note"] = f"n={n} ({tname}): requested 0 rows; no attempts."
                 by_n[n_key] = st0
                 continue
+            unit = f"{tname}-n{n}"
+            if checkpoint is not None:
+                saved = checkpoint.load_unit(unit)
+                if saved is not None and isinstance(saved.get("rows"), list) and isinstance(saved.get("stats"), dict):
+                    done_rows = copy.deepcopy(saved["rows"])
+                    for r in done_rows:
+                        rows_out.append(r)
+                        tier_rows.append(r)
+                        seen_texts_by_base[str(r["base_record_id"])].add(str(r["candidate_text"]))
+                        if n >= 2:
+                            seq_by_base[str(r["base_record_id"])] += 1
+                    by_n[n_key] = saved["stats"]
+                    if progress is not None:
+                        progress.emit(
+                            "deterministic", "checkpoint_hit", tier=tname, n=n, unit=unit,
+                            rows=len(done_rows), generated_total=len(rows_out),
+                            requested_total=grand_requested, percent=_pct(len(rows_out)),
+                        )
+                    continue
+            if progress is not None:
+                progress.emit(
+                    "deterministic", "n_start", tier=tname, n=n, unit=unit, target=target,
+                    generated_total=len(rows_out), requested_total=grand_requested,
+                    percent=_pct(len(rows_out)),
+                )
             combos_per_base = math.comb(len(ops_pool), n) if len(ops_pool) >= n else 0
             stats: dict[str, Any] = {
                 "tier": tname, "n": n, "errors_range": list(errors_range),
@@ -2437,7 +2480,7 @@ def build_strength_tier_negative_rows(
             skipped_examples: list[dict[str, Any]] = stats["skipped_examples"]
             if n == 1:
                 pool_by_base: dict[str, list[dict[str, Any]]] = {}
-                for base in base_rows:
+                for base_idx, base in enumerate(base_rows):
                     bid = str(base["record_id"])
                     aid, lang, tier = str(base["anchor_id"]), str(base["lang"]), str(base["base_tier"])
                     base_text = base_text_by_id[bid]
@@ -2445,6 +2488,14 @@ def build_strength_tier_negative_rows(
                     seen_local = set(seen_texts_by_base[bid])
                     base_pool: list[dict[str, Any]] = []
                     for op in ops_pool:
+                        if progress is not None:
+                            progress.heartbeat(
+                                "deterministic", event="progress", phase="single_pool",
+                                tier=tname, n=n, target=target, generated_total=len(rows_out),
+                                requested_total=grand_requested, percent=_pct(len(rows_out)),
+                                attempts=stats["attempts_total"], base_index=base_idx,
+                                base_total=len(base_rows), op=op, pool_valid=len(base_pool),
+                            )
                         stats["combinations_attempted"] += 1
                         stats["per_base_combinations_attempted"][bid] += 1
                         stats["attempts_total"] += 1
@@ -2510,7 +2561,7 @@ def build_strength_tier_negative_rows(
                 selected_rows: list[dict[str, Any]] = []
                 passes = 0
                 while len(selected_rows) < target:
-                    progress = False
+                    made_progress = False
                     passes += 1
                     for idx in idx_order:
                         if len(selected_rows) >= target:
@@ -2518,8 +2569,8 @@ def build_strength_tier_negative_rows(
                         if ptr[idx] < len(queues[idx]):
                             selected_rows.append(queues[idx][ptr[idx]])
                             ptr[idx] += 1
-                            progress = True
-                    if not progress:
+                            made_progress = True
+                    if not made_progress:
                         break
                 shortfall = max(0, target - len(selected_rows))
                 exhausted = bool(shortfall > 0 or len(selected_rows) >= total_valid)
@@ -2533,6 +2584,18 @@ def build_strength_tier_negative_rows(
                     discarded=discarded, valid_pool_size=total_valid, passes=passes,
                 )
                 by_n[n_key] = stats
+                if checkpoint is not None:
+                    checkpoint.save_unit(unit, {
+                        "rows_count": len(selected_rows), "rows": selected_rows, "stats": stats,
+                    })
+                if progress is not None:
+                    progress.emit(
+                        "deterministic", "n_done", tier=tname, n=n, unit=unit,
+                        generated=len(selected_rows), requested=target, shortfall=shortfall,
+                        attempts=stats["attempts_total"], generated_total=len(rows_out),
+                        requested_total=grand_requested, percent=_pct(len(rows_out)),
+                        checkpointed=checkpoint is not None,
+                    )
                 continue
 
             all_combos = list(itertools.combinations(ops_pool, n))
@@ -2553,7 +2616,7 @@ def build_strength_tier_negative_rows(
                 if not active:
                     break
                 passes += 1
-                progress = False
+                made_progress = False
                 for idx in idx_order:
                     if len(n_rows) >= target:
                         break
@@ -2579,6 +2642,15 @@ def build_strength_tier_negative_rows(
                             res, why = _compose_multi_perturbation(base_text, list(combo), rng_seed, ctx)
                             stats["attempts_total"] += 1
                             stats["per_base_attempts"][bid] += 1
+                            if progress is not None:
+                                progress.heartbeat(
+                                    "deterministic", event="progress", phase="multi",
+                                    tier=tname, n=n, target=target, generated_total=len(rows_out),
+                                    requested_total=grand_requested, percent=_pct(len(rows_out)),
+                                    attempts=stats["attempts_total"], tier_generated=len(n_rows),
+                                    base=bid, combo=combo_label, attempt=attempt,
+                                    base_index=idx, base_total=len(base_rows),
+                                )
                             if res is None:
                                 stats["skip_counts"][why] += 1
                                 if len(skipped_examples) < 300:
@@ -2631,11 +2703,11 @@ def build_strength_tier_negative_rows(
                             rows_out.append(row)
                             tier_rows.append(row)
                             seen_texts_by_base[bid].add(str(row["candidate_text"]))
-                            progress = True
+                            made_progress = True
                             break
-                    if progress:
+                    if made_progress:
                         continue
-                if not progress:
+                if not made_progress:
                     break
             shortfall = max(0, target - len(n_rows))
             exhausted = bool(
@@ -2647,6 +2719,18 @@ def build_strength_tier_negative_rows(
                 discarded=0, valid_pool_size=len(n_rows), passes=passes,
             )
             by_n[n_key] = stats
+            if checkpoint is not None:
+                checkpoint.save_unit(unit, {
+                    "rows_count": len(n_rows), "rows": n_rows, "stats": stats,
+                })
+            if progress is not None:
+                progress.emit(
+                    "deterministic", "n_done", tier=tname, n=n, unit=unit,
+                    generated=len(n_rows), requested=target, shortfall=shortfall,
+                    attempts=stats["attempts_total"], generated_total=len(rows_out),
+                    requested_total=grand_requested, percent=_pct(len(rows_out)),
+                    checkpointed=checkpoint is not None,
+                )
 
         # Tier-level aggregate stats.
         tier_bid = Counter(str(r["base_record_id"]) for r in tier_rows)
@@ -2700,6 +2784,14 @@ def build_strength_tier_negative_rows(
             per_n_flat[n_key] = st
         attempts_all += int(tier_stat["attempts_total"])
         skip_total_all.update(tier_skip)
+        if progress is not None:
+            progress.emit(
+                "deterministic", "tier_done", tier=tname,
+                generated=int(tier_stat["generated"]), requested=int(tier_stat["requested"]),
+                shortfall=int(tier_stat["shortfall"]), attempts=int(tier_stat["attempts_total"]),
+                generated_total=len(rows_out), requested_total=grand_requested,
+                percent=_pct(len(rows_out)),
+            )
 
     total_requested = sum(int(t["count"]) for t in st_cfg.values())
     total_generated = len(rows_out)
@@ -3237,6 +3329,8 @@ def build_llm_perturb_rows(
     concurrency: int = 1,
     no_llm: bool = False,
     max_output_tokens: int = 1024,
+    progress: BuildProgress | None = None,
+    checkpoint: StageCheckpoint | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """LLM single+multi-error negatives in per-error-count (counts) mode.
 
@@ -3260,6 +3354,7 @@ def build_llm_perturb_rows(
             backend, anchors, _eligible_base_rows(base_rows), langs, cfg, seed,
             deterministic_neg_rows=deterministic_neg_rows, calls=calls, failures=failures,
             concurrency=concurrency, no_llm=no_llm, max_output_tokens=max_output_tokens,
+            progress=progress, checkpoint=checkpoint,
         )
     base_rows = _eligible_base_rows(base_rows)
     calls = calls if calls is not None else []
@@ -3602,6 +3697,8 @@ def build_llm_strength_tier_rows(
     concurrency: int = 1,
     no_llm: bool = False,
     max_output_tokens: int = 1024,
+    progress: BuildProgress | None = None,
+    checkpoint: StageCheckpoint | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """LLM strength-tier negatives: dataset-wide tier counts allocated evenly across edit ranges.
 
@@ -3777,6 +3874,10 @@ def build_llm_strength_tier_rows(
     rows_out: list[dict[str, Any]] = []
     per_tier = {}
     per_n_flat = {}
+    grand_requested = sum(int(t["count"]) for t in st_cfg.values())
+
+    def _pct(done: int) -> float:
+        return round(100.0 * done / grand_requested, 2) if grand_requested else 100.0
 
     def _finalize_n(
         n: int, stats: dict[str, Any], n_rows: list[dict[str, Any]], skip_counts: Counter,
@@ -3839,6 +3940,14 @@ def build_llm_strength_tier_rows(
         tier_rows: list[dict[str, Any]] = []
         tier_calls_start = len(calls)
         tier_failures_start = len(failures)
+        if progress is not None:
+            progress.emit(
+                "llm_strength", "tier_start", tier=tname,
+                tier_requested=int(tier_cfg["count"]),
+                target_by_n={str(k): int(v) for k, v in sorted(targets[tname].items())},
+                generated_total=len(rows_out), requested_total=grand_requested,
+                percent=_pct(len(rows_out)), calls=len(calls),
+            )
         for n in range(lo, hi + 1):
             target = int(targets[tname][n])
             n_key = str(n)
@@ -3847,6 +3956,39 @@ def build_llm_strength_tier_rows(
                 st0["note"] = f"n={n} ({tname}): requested 0 rows; no attempts/calls."
                 by_n[n_key] = st0
                 continue
+            unit = f"{tname}-n{n}"
+            if checkpoint is not None:
+                saved = checkpoint.load_unit(unit)
+                if (
+                    saved is not None and isinstance(saved.get("rows"), list)
+                    and isinstance(saved.get("stats"), dict)
+                ):
+                    done_rows = copy.deepcopy(saved["rows"])
+                    for r in done_rows:
+                        rows_out.append(r)
+                        tier_rows.append(r)
+                        seen_texts_by_base[str(r["base_record_id"])].add(str(r["candidate_text"]))
+                        if n >= 2:
+                            llm_seq_by_base[str(r["base_record_id"])] += 1
+                    calls.extend(copy.deepcopy(saved.get("calls") or []))
+                    failures.extend(copy.deepcopy(saved.get("failures") or []))
+                    by_n[n_key] = saved["stats"]
+                    if progress is not None:
+                        progress.emit(
+                            "llm_strength", "checkpoint_hit", tier=tname, n=n, unit=unit,
+                            rows=len(done_rows), generated_total=len(rows_out),
+                            requested_total=grand_requested, percent=_pct(len(rows_out)),
+                            calls=len(calls),
+                        )
+                    continue
+            if progress is not None:
+                progress.emit(
+                    "llm_strength", "n_start", tier=tname, n=n, unit=unit, target=target,
+                    generated_total=len(rows_out), requested_total=grand_requested,
+                    percent=_pct(len(rows_out)), calls=len(calls),
+                )
+            unit_calls_start = len(calls)
+            unit_failures_start = len(failures)
             combos_per_base = math.comb(len(ops_pool), n) if len(ops_pool) >= n else 0
             stats: dict[str, Any] = {
                 "tier": tname, "n": n, "edits_range": list(edits_range),
@@ -3957,6 +4099,16 @@ def build_llm_strength_tier_rows(
                                 verify_calls_n[st] += 1
                     for outcome, cnt in (job_res.get("attempt_outcomes") or {}).items():
                         sentence_outcomes[str(outcome)] += int(cnt)
+                    if progress is not None:
+                        progress.heartbeat(
+                            "llm_strength", event="progress", tier=tname, n=n, target=target,
+                            generated_total=len(rows_out), requested_total=grand_requested,
+                            percent=_pct(len(rows_out)), calls=len(calls),
+                            attempts=stats["attempts_total"], tier_generated=len(n_rows),
+                            base=bid, combo="+".join(str(c) for c in combo),
+                            calls_accepted=llm_calls.get("accepted", 0),
+                            verify_calls=verify_calls_n.get("requests", 0),
+                        )
                     if not job_res.get("ok"):
                         why = str(job_res.get("reason") or "failed")
                         skip_counts[why] += 1
@@ -4000,6 +4152,23 @@ def build_llm_strength_tier_rows(
                 passes=last_pass if want > 0 else None,
             )
             by_n[n_key] = stats
+            if checkpoint is not None:
+                checkpoint.save_unit(unit, {
+                    "rows_count": len(n_rows), "rows": n_rows, "stats": stats,
+                    "calls": calls[unit_calls_start:],
+                    "failures": failures[unit_failures_start:],
+                })
+            if progress is not None:
+                progress.emit(
+                    "llm_strength", "n_done", tier=tname, n=n, unit=unit,
+                    generated=len(n_rows), requested=target, shortfall=shortfall,
+                    attempts=stats["attempts_total"],
+                    calls=stats["llm_calls"].get("requests", 0),
+                    calls_accepted=stats["llm_calls"].get("accepted", 0),
+                    verify_calls=stats["verify_calls"].get("requests", 0),
+                    generated_total=len(rows_out), requested_total=grand_requested,
+                    percent=_pct(len(rows_out)), checkpointed=checkpoint is not None,
+                )
 
         tier_calls = calls[tier_calls_start:]
         tier_failures = failures[tier_failures_start:]
@@ -4104,6 +4273,18 @@ def build_llm_strength_tier_rows(
         }
         per_tier[tname] = tier_stat
         per_n_flat.update(by_n)
+        if progress is not None:
+            progress.emit(
+                "llm_strength", "tier_done", tier=tname,
+                generated=int(tier_stat["generated"]), requested=int(tier_stat["requested"]),
+                shortfall=int(tier_stat["shortfall"]), attempts=int(tier_stat["attempts_total"]),
+                calls=int(tier_stat["llm_calls"].get("requests", 0)),
+                calls_accepted=int(tier_stat["llm_calls"].get("accepted", 0)),
+                verify_calls=int(tier_stat["verify_calls"].get("requests", 0)),
+                orphaned_accepted_calls=int(tier_stat.get("orphaned_accepted_calls", 0)),
+                generated_total=len(rows_out), requested_total=grand_requested,
+                percent=_pct(len(rows_out)),
+            )
 
     info = _llm_info(
         config_info, enabled, no_llm, {}, ops_pool, lseed, per_n_flat, rows_out, eligible_bases,
@@ -4737,11 +4918,41 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
     if overrides.get("backend") in ("openai-batch", "batch"):
         raise ValueError("Batch API is not supported by the triplets pipeline (use sync 'openai' or 'replay')")
 
+    progress_path = (
+        Path(overrides["progress_path"]) if overrides.get("progress_path")
+        else data_dir / "cache" / "v4_build_progress.jsonl"
+    )
+    progress = BuildProgress(
+        progress_path, echo=True,
+        tick_interval=float(overrides.get("progress_tick_seconds") or 10.0),
+    )
+    backend_kind_eff = str(overrides.get("backend") or cfg["llm"].get("backend") or "openai")
+    model_eff = str(overrides.get("model") or cfg["llm"].get("model") or "gpt-6-luna")
+    effort_eff = str(overrides.get("reasoning_effort") or cfg["llm"].get("reasoning_effort") or "low")
+    build_key = compute_build_key(
+        cfg, seed, backend=backend_kind_eff, model=model_eff,
+        reasoning_effort=effort_eff, no_llm=no_llm,
+    )
+    ckpt_root = (
+        Path(overrides["checkpoint_dir"]) if overrides.get("checkpoint_dir")
+        else data_dir / "cache" / "v4_build"
+    )
+    ckpt_enabled = not bool(overrides.get("no_checkpoint"))
+    progress.emit(
+        "build", "start", message=f"{name}: languages={langs} seed={seed}",
+        config=str(config_path), out_dir=str(out_dir), build_key=build_key,
+        checkpoint_dir=str(ckpt_root / build_key), checkpoints_enabled=ckpt_enabled,
+        backend=backend_kind_eff, model=model_eff, reasoning_effort=effort_eff,
+        no_llm=no_llm, concurrency=concurrency,
+    )
     print(f"[triplets] {name}: languages={langs} seed={seed} config={config_path}", flush=True)
+    print(f"[progress] file={progress_path} build_key={build_key} checkpoint_dir={ckpt_root / build_key}", flush=True)
     # -- 1. acquisition ------------------------------------------------------------------------
+    progress.emit("acquisition", "start", config=str(config_path))
     acq_res = wikipages.acquire_wikipedia_pages(cfg, data_dir, refresh=bool(overrides.get("refresh_pages")), quiet=False)
     anchors = acq_res["anchors"]
     print(f"[acquisition] selected {len(anchors)} anchors: " + ", ".join(f"{a['anchor_id']} ({a['topic']})" for a in anchors), flush=True)
+    progress.emit("acquisition", "done", anchors=len(anchors), anchor_ids=[str(a["anchor_id"]) for a in anchors])
 
     # -- 2. reference candidates ---------------------------------------------------------------
     human_rows = build_human_rows(anchors)
@@ -4753,20 +4964,32 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
     if no_llm:
         backend = _NoLLMBackend()
         print("[llm] --no-llm set: skipping BETTER tier (no better rows; triplets use human positives/negatives only)", flush=True)
+        progress.emit("better", "skipped", message="--no-llm set: skipping BETTER tier")
     else:
         backend = _make_backend_from_config(cfg, data_dir, repo_root, overrides)
         print(f"[llm] backend={backend.name} model={backend.model}" + (f" source={getattr(backend, 'source', None)}" if backend.name == "replay" else ""), flush=True)
+        progress.emit("better", "start", docs=sum(1 for a in anchors for lg in langs if lg != ANCHOR_LANG),
+                      backend=backend.name, model=backend.model)
         better_rows = run_triplet_improvements(
             backend, anchors, cfg,
             max_output_tokens=int(overrides.get("improve_max_output_tokens") or cfg["llm"].get("improve_max_output_tokens") or 8000),
             calls=calls, failures=failures, concurrency=concurrency,
         )
+        accepted_better = sum(1 for r in better_rows if is_eligible_better_row(r))
+        progress.emit("better", "done", accepted=accepted_better, rows=len(better_rows),
+                      requests=len(calls), failures=len(failures))
     better_by_id = {r["record_id"]: r for r in better_rows if is_eligible_better_row(r)}
 
     # -- 3. deterministic negatives (legacy single+multi OR per-error counts) --------------------
     base_rows = _eligible_base_rows([*human_rows, *better_rows])
+    base_deps = hash_payload(base_rows)
+    det_ckpt = StageCheckpoint(
+        ckpt_root, build_key, "deterministic", deps_hash=base_deps,
+        progress=progress, enabled=ckpt_enabled,
+    )
     pools_by_lang = _triplet_pools(anchors, langs, seed)
     if is_counts_mode(cfg):
+        progress.emit("deterministic", "stage_start", mode="counts", base_rows=len(base_rows))
         neg_rows, negatives_info = build_counts_negative_rows(
             anchors, base_rows, langs, cfg, seed, pools_by_lang=pools_by_lang,
         )
@@ -4781,8 +5004,23 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
               f"(base rows={len(base_rows)}; counts mode: {per_n_summary}; "
               f"ops={len(cfg['multi_perturbation']['ops'])})", flush=True)
     elif is_strength_tiers_mode(cfg):
+        det_tiers = cfg["multi_perturbation"]["strength_tiers"]
+        progress.emit(
+            "deterministic", "stage_start", mode="strength_tiers", base_rows=len(base_rows),
+            requested=sum(int(t["count"]) for t in det_tiers.values()),
+            tiers={str(k): int(v["count"]) for k, v in det_tiers.items()},
+            checkpoint_dir=str(det_ckpt.directory) if det_ckpt.directory else None,
+            checkpointed=bool(det_ckpt.enabled),
+        )
         neg_rows, negatives_info = build_strength_tier_negative_rows(
             anchors, base_rows, langs, cfg, seed, pools_by_lang=pools_by_lang,
+            progress=progress, checkpoint=det_ckpt,
+        )
+        progress.emit(
+            "deterministic", "stage_done", mode="strength_tiers",
+            rows=len(neg_rows), requested=int(negatives_info.get("total_requested", 0)),
+            shortfall=int(negatives_info.get("total_shortfall", 0)),
+            attempts=int(negatives_info.get("attempts_total", 0)),
         )
         single_neg_rows = [r for r in neg_rows if r.get("complexity") == "single"]
         multi_neg_rows = [r for r in neg_rows if r.get("complexity") == "multi"]
@@ -4796,6 +5034,7 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
               f"(base rows={len(base_rows)}; strength_tiers: {tier_summary}; "
               f"ops={len(cfg['multi_perturbation']['ops'])})", flush=True)
     else:
+        progress.emit("deterministic", "stage_start", mode="legacy", base_rows=len(base_rows))
         single_neg_rows, negatives_info = build_negative_rows(anchors, base_rows, langs, cfg, seed, pools_by_lang=pools_by_lang)
         multi_neg_rows, multi_info = build_multi_negative_rows(
             anchors, base_rows, langs, cfg, seed, pools_by_lang=pools_by_lang, existing_single_rows=single_neg_rows,
@@ -4814,6 +5053,7 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
         print(f"[negatives] {len(neg_rows)} perturbed rows = {len(single_neg_rows)} single + {len(multi_neg_rows)} multi "
               f"(requested multi={multi_info.get('requested')}, shortfall={multi_info.get('shortfall')}; base rows={len(base_rows)}; "
               f"min single pool per base={pool_min}; ops={len(cfg['triplets']['negative_ops'])})", flush=True)
+        progress.emit("deterministic", "stage_done", mode="legacy", rows=len(neg_rows))
 
     if "ne_swap_policy" in cfg["multi_perturbation"]:
         negatives_info["ne_swap_policy"] = cfg["multi_perturbation"]["ne_swap_policy"]
@@ -4822,11 +5062,33 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
 
     # -- 3b. LLM perturbations (optional counts mode; single + multi) ---------------------------
     det_neg_rows = list(neg_rows)
+    llm_ckpt = StageCheckpoint(
+        ckpt_root, build_key, "llm_strength",
+        deps_hash=hash_payload({"base_rows": base_rows, "deterministic_rows": det_neg_rows}),
+        progress=progress, enabled=ckpt_enabled,
+    )
+    llm_stage_active = bool(cfg["llm_perturbation"]["enabled"]) and not no_llm
+    if llm_stage_active:
+        progress.emit(
+            "llm_strength", "stage_start", mode="strength_tiers" if is_llm_strength_tiers_mode(cfg) else "counts",
+            base_rows=len(base_rows), deterministic_rows=len(det_neg_rows),
+            checkpoint_dir=str(llm_ckpt.directory) if llm_ckpt.directory else None,
+            checkpointed=bool(llm_ckpt.enabled),
+        )
     llm_neg_rows, llm_info = build_llm_perturb_rows(
         None if no_llm else backend, anchors, base_rows, langs, cfg, seed,
         deterministic_neg_rows=neg_rows, calls=calls, failures=failures,
         concurrency=concurrency, no_llm=no_llm, max_output_tokens=1024,
+        progress=progress, checkpoint=llm_ckpt,
     )
+    if llm_stage_active:
+        progress.emit(
+            "llm_strength", "stage_done", rows=len(llm_neg_rows),
+            single=int(llm_info.get("total_generated_single", 0)),
+            multi=int(llm_info.get("total_generated_multi", 0)),
+            orphaned_accepted_calls=int(llm_info.get("orphaned_accepted_calls", 0)),
+            requests=len(calls), failures=len(failures),
+        )
     negatives_info["llm_perturbation"] = llm_info
     if llm_neg_rows:
         neg_rows = [*neg_rows, *llm_neg_rows]
@@ -4847,11 +5109,34 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
               f"orphaned accepted calls={llm_info.get('orphaned_accepted_calls')})", flush=True)
 
     # -- 3c. Round-trip-translation negatives (local Argos; NOT disabled by --no-llm) ---------
+    rtt_started = time.time()
+    rtt_cfg_norm = cfg["rtt_perturbation"]
+    rtt_requested_hint: int | None = None
+    if isinstance(rtt_cfg_norm.get("selection"), dict):
+        rtt_requested_hint = rtt_typed_requested_per_doc(rtt_cfg_norm) * len(
+            _eligible_rtt_bases(base_rows, str(rtt_cfg_norm.get("base_tier", "better")))
+        )
+    progress.emit(
+        "rtt", "stage_start",
+        requested=rtt_requested_hint,
+        enabled=bool(cfg["rtt_perturbation"]["enabled"]),
+        cache_dir=str(data_dir / "cache" / "rtt"),
+    )
     rtt_neg_rows, rtt_info = build_rtt_rows(
         anchors, base_rows, langs, cfg, seed,
         deterministic_neg_rows=det_neg_rows, llm_neg_rows=llm_neg_rows,
         cache_dir=data_dir / "cache" / "rtt",
         argos_packages_dir=data_dir / "cache" / "argos" / "packages",
+        progress=progress,
+    )
+    progress.emit(
+        "rtt", "stage_done", rows=len(rtt_neg_rows),
+        requested=int(rtt_info.get("total_requested", 0)),
+        shortfall=int(rtt_info.get("total_shortfall", 0)),
+        attempts=int(rtt_info.get("attempts_total", 0)),
+        cache_hits=int((rtt_info.get("cache") or {}).get("hits", 0)),
+        cache_misses=int((rtt_info.get("cache") or {}).get("misses", 0)),
+        elapsed_sec=round(time.time() - rtt_started, 1),
     )
     negatives_info["rtt_perturbation"] = rtt_info
     if rtt_neg_rows:
@@ -4885,6 +5170,7 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
         )
 
     # -- 4. sample pairs + triplets ------------------------------------------------------------
+    progress.emit("sampling", "start", base_rows=len(base_rows), negative_rows=len(neg_rows))
     sampled_pairs = sample_pairs(anchors, langs, int(cfg["triplets"]["pairs_per_anchor"]), seed)
     triplets, pairs_meta, skipped_combos = build_triplets(
         anchors, langs, sampled_pairs, human_by_id, better_by_id, neg_rows, cfg, seed,
@@ -4892,6 +5178,8 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
     triplets = order_triplets_for_output(triplets, pairs_meta, cfg)
     sampling_info = build_sampling_manifest(anchors, langs, pairs_meta, skipped_combos, triplets, cfg, seed)
     print(f"[sampling] {len(sampled_pairs)} pairs sampled -> {len(triplets)} triplets (skipped combos={len(skipped_combos)})", flush=True)
+    progress.emit("sampling", "done", sampled_pairs=len(sampled_pairs), triplets=len(triplets),
+                  skipped_combos=len(skipped_combos))
 
     # -- 5. order candidates -------------------------------------------------------------------
     lang_order = {lg: i for i, lg in enumerate(langs)}
@@ -4915,6 +5203,7 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
     all_rows = sorted([*human_rows, *better_rows, *neg_rows], key=cand_sort_key)
 
     # -- 6. write outputs (staged, atomic) -----------------------------------------------------
+    progress.emit("write", "start", rows=len(all_rows), triplets=len(triplets), out_dir=str(out_dir))
     final_out_dir = out_dir
     final_out_dir.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{final_out_dir.name}.staging-", dir=str(final_out_dir.parent)))
@@ -4932,6 +5221,13 @@ def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any]
             shutil.rmtree(stage, ignore_errors=True)
     print(f"[done] {final_out_dir} | anchors={len(anchors)} docs={len(anchors) * len(langs)} rows={len(all_rows)} "
           f"triplets={len(triplets)} | backend={backend.name} | cost_usd={usage['summary']['cost_usd']} | elapsed={time.time() - t_start:.1f}s", flush=True)
+    progress.emit(
+        "build", "done", out_dir=str(final_out_dir), anchors=len(anchors),
+        docs=len(anchors) * len(langs), rows=len(all_rows), triplets=len(triplets),
+        backend=backend.name, cost_usd=usage["summary"]["cost_usd"],
+        elapsed_sec=round(time.time() - t_start, 1),
+    )
+    progress.close()
     return final_out_dir
 
 

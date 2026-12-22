@@ -10,6 +10,7 @@ import shutil
 import sys
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1172,6 +1173,103 @@ def test_argos_translator_composite_descriptor_without_importing_argos():
     tr._versions["fr->hi"] = "9.9-direct"
     assert tr.model_version("fr", "hi") == "9.9-direct"
     assert tr.is_available("fr", "hi") is True
+
+
+def test_argos_translator_lru_model_eviction_and_bad_allocation_retry():
+    # Unit-level fakes avoid importing argostranslate; each direct package holds a fake native
+    # model handle on its PackageTranslation, mirroring Argos's global installed translations.
+    class _PkgTr:
+        def __init__(self, src, tgt):
+            self.pkg = object()
+            self.from_lang = SimpleNamespace(code=src)
+            self.to_lang = SimpleNamespace(code=tgt)
+            self.translator = object()
+            self.sentencizer = SimpleNamespace(detector=object())
+            self.load_count = 0
+
+    class _Direct:
+        def __init__(self, pkg_tr, *, fail_bad_alloc_once=False, error=None):
+            self.underlying = pkg_tr
+            self.fail_bad_alloc_once = fail_bad_alloc_once
+            self.error = error
+            self.calls = 0
+
+        def translate(self, text):
+            self.calls += 1
+            if self.pkg.translator is None:
+                self.pkg.translator = object()
+                self.pkg.load_count += 1
+            if self.error is not None:
+                raise self.error
+            if self.fail_bad_alloc_once and self.calls == 1:
+                raise MemoryError("bad allocation")
+            return f"translated:{text}"
+
+        @property
+        def pkg(self):
+            return self.underlying
+
+    class _Composite:
+        def __init__(self, t1, t2, *, fail_bad_alloc_once=False):
+            self.t1 = t1
+            self.t2 = t2
+            self.fail_bad_alloc_once = fail_bad_alloc_once
+            self.calls = 0
+
+        def translate(self, text):
+            self.calls += 1
+            if self.fail_bad_alloc_once and self.calls == 1:
+                raise MemoryError("bad allocation")
+            return self.t2.translate(self.t1.translate(text))
+
+    pkg_fr_en = _PkgTr("fr", "en")
+    pkg_en_hi = _PkgTr("en", "hi")
+    pkg_en_de = _PkgTr("en", "de")
+    direct_fr_en = _Direct(pkg_fr_en)
+    direct_en_hi = _Direct(pkg_en_hi)
+    direct_en_de = _Direct(pkg_en_de)
+    composite = _Composite(direct_fr_en, direct_en_hi)
+    assert rtt_perturb.ArgosTranslator._direct_package_keys(composite) == ["fr-en", "en-hi"]
+    assert rtt_perturb.ArgosTranslator._direct_package_keys(direct_en_de) == ["en-de"]
+
+    tr_fake = _Composite(direct_fr_en, direct_en_hi, fail_bad_alloc_once=True)
+    installed = [
+        SimpleNamespace(package_key="fr-en", cached_translation=direct_fr_en),
+        SimpleNamespace(package_key="en-hi", cached_translation=direct_en_hi),
+        SimpleNamespace(package_key="en-de", cached_translation=direct_en_de),
+    ]
+    fake_mod = SimpleNamespace(
+        installed_translates=installed,
+        get_translation_from_codes=lambda s, t: tr_fake if (s, t) == ("fr", "hi") else None,
+    )
+    tr = rtt_perturb.ArgosTranslator.__new__(rtt_perturb.ArgosTranslator)
+    tr._translate = fake_mod
+    tr._loaded = {}
+    tr._recent_packages = {}
+    tr.max_loaded_models = 2
+    # First call hits a bad allocation -> all models released and retried once successfully.
+    assert tr.translate("fr", "hi", "texte") == "translated:translated:texte"
+    assert tr_fake.calls == 2
+    assert pkg_fr_en.translator is not None and pkg_en_hi.translator is not None
+    assert pkg_en_de.translator is None  # evicted to honor the cap of 2
+    assert "fr-en" in tr._recent_packages and "en-hi" in tr._recent_packages
+    # Now translate direct en->de: the LRU limit is 2, so one of fr-en/en-hi is evicted
+    # (translator + MiniSBD detector released) while the current direction stays loaded.
+    tr._loaded[("en", "de")] = direct_en_de
+    assert tr.translate("en", "de", "word") == "translated:word"
+    assert pkg_en_de.translator is not None
+    loaded = [k for k, p in (("fr-en", pkg_fr_en), ("en-hi", pkg_en_hi), ("en-de", pkg_en_de))
+              if p.translator is not None]
+    assert len(loaded) <= 2
+    evicted = [p for p in (pkg_fr_en, pkg_en_hi) if p.translator is None]
+    assert len(evicted) == 1
+    assert evicted[0].sentencizer.detector is None
+    # A non-allocation provider error is wrapped as RttProviderError without retry.
+    bad = _Direct(pkg_en_de, error=ValueError("provider exploded"))
+    tr._loaded[("en", "de")] = bad
+    with pytest.raises(rtt_perturb.RttProviderError, match="provider exploded"):
+        tr.translate("en", "de", "word")
+    assert bad.calls == 1
 
 
 def test_rtt_typed_generation_all_types_hops_low_resource_composite_replay_and_stats(tmp_path):

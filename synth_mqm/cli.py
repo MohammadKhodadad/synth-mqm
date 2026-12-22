@@ -147,6 +147,14 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--improve-max-output-tokens", type=_pos_int("--improve-max-output-tokens"), default=None)
     t.add_argument("--max-semantic-retries", type=_nonneg_int("--max-semantic-retries"), default=None)
     t.add_argument("--concurrency", type=_pos_int("--concurrency"), default=None, help="concurrent sync BETTER requests (default: config llm.concurrency)")
+    t.add_argument("--progress-file", dest="progress_path", default=None,
+                   help="progress JSONL/heartbeat file (default: <data-dir>/cache/v4_build_progress.jsonl)")
+    t.add_argument("--progress-tick-seconds", type=_pos_float("--progress-tick-seconds"), default=None,
+                   help="heartbeat interval seconds (default 10)")
+    t.add_argument("--checkpoint-dir", default=None,
+                   help="stage checkpoint root (default: <data-dir>/cache/v4_build)")
+    t.add_argument("--no-checkpoint", action="store_true",
+                   help="disable stage checkpoint reuse/writes for this run")
     return ap
 
 
@@ -193,8 +201,10 @@ def main(argv: list[str] | None = None) -> int:
         overrides = {k: getattr(args, k) for k in (
             "out_dir", "data_dir", "backend", "model", "reasoning_effort", "replay_file", "replay_provider",
             "replay_model", "seed", "titles", "improve_max_output_tokens", "max_semantic_retries", "concurrency",
+            "progress_path", "progress_tick_seconds", "checkpoint_dir",
         )}
         overrides["no_llm"] = bool(args.no_llm)
+        overrides["no_checkpoint"] = bool(args.no_checkpoint)
         overrides["fetch_missing"] = bool(args.fetch_missing)
         overrides["refresh_pages"] = bool(args.refresh_pages)
         try:
