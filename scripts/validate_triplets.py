@@ -385,10 +385,13 @@ def _check_text_policy_strict(
         b_changed: list[str] = []
         if a == b:
             return a_changed, b_changed
-        # Token-level diff (words/digits/whitespace/punctuation, CJK chars individually) after
-        # trimming the common token prefix/suffix: full-document char-level SequenceMatcher is
-        # quadratic on large wiki articles (seconds per row), while this stays fast and still
-        # emits the contiguous changed substrings used by the strict grounding checks below.
+        # Exact token-level diff: words/digits/whitespace/punctuation (CJK characters
+        # individually) after trimming the common token prefix/suffix. Full-document
+        # char-level SequenceMatcher is quadratic on large wiki articles, and
+        # autojunk=True on tokens makes popular tokens junk so changed blocks balloon and
+        # include unchanged words (wrongly grounding tampered strict_v1 metadata). For
+        # long spans, content-defined chunking (CDC) aligns identical token runs and only
+        # the small changed blocks are diffed exactly with autojunk=False.
         ta = _SIM_TOKEN_RE.findall(a)
         tb = _SIM_TOKEN_RE.findall(b)
         nat, nbt = len(ta), len(tb)
@@ -401,11 +404,96 @@ def _check_text_policy_strict(
             ts += 1
         mat = ta[tp:nat - ts]
         mbt = tb[tp:nbt - ts]
-        tsm = difflib.SequenceMatcher(None, mat, mbt, autojunk=True)
-        for tag, i1, i2, j1, j2 in tsm.get_opcodes():
-            if tag != "equal":
-                a_changed.append("".join(mat[i1:i2]))
-                b_changed.append("".join(mbt[j1:j2]))
+
+        exact_token_limit = 1_500_000
+        cdc_window = 4
+        cdc_mask = 127
+        cdc_base = 1_000_003
+        cdc_mod = (1 << 64) - 1
+        cdc_power = pow(cdc_base, cdc_window, 1 << 64)
+        # Token-string -> integer mapping shared by both sides so CDC boundaries depend
+        # only on local token content (and are identical for identical token runs).
+        token_ids: dict[str, int] = {}
+
+        def _chunk_bounds(tokens: list[str]) -> list[tuple[int, int]]:
+            n = len(tokens)
+            if n == 0:
+                return []
+            if n <= cdc_window:
+                return [(0, n)]
+            ids: list[int] = []
+            for tok in tokens:
+                idx = token_ids.get(tok)
+                if idx is None:
+                    idx = len(token_ids) + 1
+                    token_ids[tok] = idx
+                ids.append(idx)
+            bounds: list[tuple[int, int]] = []
+            start = 0
+            h = 0
+            for i, x in enumerate(ids):
+                h = (h * cdc_base + x) & cdc_mod
+                if i >= cdc_window:
+                    h = (h - ids[i - cdc_window] * cdc_power) & cdc_mod
+                    if ((h ^ (h >> 29) ^ (h >> 17)) & cdc_mask) == 0:
+                        bounds.append((start, i + 1))
+                        start = i + 1
+            if start < n:
+                bounds.append((start, n))
+            return bounds
+
+        def _emit_exact(ma: list[str], mb: list[str]) -> None:
+            if not ma and not mb:
+                return
+            if not ma:
+                b_changed.append("".join(mb))
+                return
+            if not mb:
+                a_changed.append("".join(ma))
+                return
+            sm = difflib.SequenceMatcher(None, ma, mb, autojunk=False)
+            for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                if tag == "equal":
+                    continue
+                if i2 > i1:
+                    a_changed.append("".join(ma[i1:i2]))
+                if j2 > j1:
+                    b_changed.append("".join(mb[j1:j2]))
+
+        def _refine(ma: list[str], mb: list[str], depth: int) -> None:
+            if not ma and not mb:
+                return
+            if not ma or not mb:
+                _emit_exact(ma, mb)
+                return
+            if len(ma) * len(mb) <= exact_token_limit or depth >= 4:
+                _emit_exact(ma, mb)
+                return
+            ba = _chunk_bounds(ma)
+            bb = _chunk_bounds(mb)
+            if len(ba) <= 1 and len(bb) <= 1:
+                # No content-defined boundary to align on; never loop, diff exactly.
+                _emit_exact(ma, mb)
+                return
+            ca = [tuple(ma[s:e]) for s, e in ba]
+            cb = [tuple(mb[s:e]) for s, e in bb]
+            csm = difflib.SequenceMatcher(None, ca, cb, autojunk=False)
+            ops = csm.get_opcodes()
+            if not any(tag == "equal" for tag, *_ in ops):
+                # Chunk alignment found no identical chunk (e.g. dense independent edits):
+                # fall back to the exact token diff for this block.
+                _emit_exact(ma, mb)
+                return
+            for tag, i1, i2, j1, j2 in ops:
+                if tag == "equal":
+                    continue
+                ais = ba[i1][0] if i1 < len(ba) else len(ma)
+                aie = ba[i2 - 1][1] if i2 > i1 else ais
+                bjs = bb[j1][0] if j1 < len(bb) else len(mb)
+                bje = bb[j2 - 1][1] if j2 > j1 else bjs
+                _refine(ma[ais:aie], mb[bjs:bje], depth + 1)
+
+        _refine(mat, mbt, 0)
         return a_changed, b_changed
 
     base_changed, cand_changed = _diff_changed(base_s, cand_s)

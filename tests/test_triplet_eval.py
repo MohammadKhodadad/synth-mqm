@@ -1278,3 +1278,73 @@ def test_eval_mixed_gold_and_llm_pending_negative_triplets(tmp_path):
     assert stats["triplets"] == 8 and stats["total_occurrences"] == 24
     assert judged and stats["direct_usages"] == 8
     assert all(row["judge_key"] and row["judge_score"] for row in judged)
+
+
+def test_source_role_comparison_table_includes_n_pairs_column(tmp_path):
+    d = _make_tiny_dataset(tmp_path)
+    out = tmp_path / "eval_role_cmp"
+    summary = evaluate_triplet_dataset(
+        d, _replay_backend(tmp_path), model="replay-test", concurrency=2, out_dir=out,
+    )
+    md = (out / "summary_tables.md").read_text(encoding="utf-8")
+    assert md == triplet_summary_to_markdown(summary)
+    lines = md.splitlines()
+    heading_idx = lines.index(
+        "## Source-role comparison: human translation vs BETTER as non-English source"
+    )
+    table_lines = []
+    for line in lines[heading_idx + 1:]:
+        if line.startswith("## "):
+            break
+        if line.startswith("|"):
+            table_lines.append(line)
+    assert table_lines, "source-role comparison table missing"
+    header = [c.strip() for c in table_lines[0].strip("|").split("|")]
+    assert header[0] == "scope" and header[1] == "n_pairs"
+    assert "human_src_win%" in header and "better_src_win%" in header
+    rows = {}
+    for line in table_lines[2:]:
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        assert len(cells) == len(header), (header, cells)
+        rows[cells[0]] = cells
+    rc = summary["triplets"]["source_role_comparison"]
+    assert rc["overall"]["n_pairs"] == 2
+    assert rows["overall"][1] == "2"
+    assert rows["overall"][header.index("human_src_win%")] == "100.00"
+    assert rows["overall"][header.index("better_src_win%")] == "100.00"
+    assert rows["overall"][header.index("both_win")] == "2"
+    assert rows["src=fr"][1] == "2"
+    assert rows["src=fr"][header.index("human_src_win%")] == "100.00"
+    assert rows["src=fr"][header.index("better_src_win%")] == "100.00"
+
+
+def test_limitations_identical_better_bullet_is_data_driven(tmp_path):
+    d = _make_tiny_dataset(tmp_path / "with_ident")
+    out = tmp_path / "eval_with_ident"
+    summary = evaluate_triplet_dataset(
+        d, _replay_backend(tmp_path / "with_ident"), model="replay-test", concurrency=2, out_dir=out,
+    )
+    assert summary["inputs"]["direct_identical_text_pairs"] == 1
+    bullets = [x for x in summary["limitations"] if "claimed 0 edits" in x]
+    assert len(bullets) == 1
+    assert bullets[0].startswith("1 accepted BETTER docs claimed 0 edits (identical text")
+
+    # Dataset with no identical-text direct pair: the stale 0-edit limitation must be omitted.
+    d0 = _make_tiny_dataset(tmp_path / "no_ident")
+    cands = [json.loads(line) for line in (d0 / "candidates.jsonl").open(encoding="utf-8") if line.strip()]
+    target = next(r for r in cands if r["record_id"] == "en:a1:de:better")
+    target["candidate_text"] = "B alpha eins."
+    with (d0 / "candidates.jsonl").open("w", encoding="utf-8") as fh:
+        for r in cands:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    responses = dict(JUDGE_RESPONSES)
+    responses[("en", "de", T_EN1, "B alpha eins.")] = [_err("minor")]
+    out0 = tmp_path / "eval_no_ident"
+    summary0 = evaluate_triplet_dataset(
+        d0, _replay_backend(tmp_path / "no_ident", responses), model="replay-test",
+        concurrency=2, out_dir=out0,
+    )
+    assert summary0["inputs"]["direct_identical_text_pairs"] == 0
+    assert summary0["human_vs_better"]["identical_text_docs"] == []
+    assert not any("claimed 0 edits" in x for x in summary0["limitations"])
+    assert summary0["limitations"] == summary["limitations"][:7] + summary["limitations"][8:]

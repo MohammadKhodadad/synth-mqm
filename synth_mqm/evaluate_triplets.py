@@ -1300,6 +1300,7 @@ def evaluate_triplet_dataset(
         ],
     }
 
+    n_identical_direct = int(inputs_meta.get("direct_identical_text_pairs") or 0)
     summary: dict[str, Any] = {
         "generated_utc": generated_utc,
         "dataset": dataset_dir.name, "dataset_dir": str(dataset_dir), "dataset_type": "triplets",
@@ -1365,7 +1366,8 @@ def evaluate_triplet_dataset(
             "No human audit of judge errors or of BETTER rows; construction-gold negatives are deterministic per-error-count perturbations (single- and multi-error, n distinct ops with non-overlapping mapped spans), not independent human MQM labels. LLM-perturbed (llm_generated_pending_audit) and round-trip-translation (rtt_generated_pending_audit) negatives are pending-audit, never gold_by_construction, and are excluded from construction-gold agreement; RTT negatives have no typed MQM error count.",
             "Evaluation may use a seeded stratified subset (evaluation.sample_triplets / sample_direct_pairs) instead of all triplets/direct docs; metrics cover only sampled rows and are not a full-dataset census (total/selected/excluded counts and selected ids are recorded in evaluation_sampling).",
             "CJK length normalisation counts CJK characters individually via perturb.word_count; penalties are raw additive weighted counts, so length affects per-1k metrics more than raw penalty totals.",
-            "5 accepted BETTER docs claimed 0 edits (identical text to the human translation): their direct human-vs-BETTER judge inputs collapse to one deduplicated call and are ties by construction.",
+            *([f"{n_identical_direct} accepted BETTER docs claimed 0 edits (identical text to the human translation): their direct human-vs-BETTER judge inputs collapse to one deduplicated call and are ties by construction."]
+              if n_identical_direct > 0 else []),
             "Triplet rows are treated as independent samples in aggregate metrics even when they share sources/targets; the paired source_role comparison controls for anchor, language pair, positive tier and negative record.",
             "Per-row provenance and judge keys refer to the unique deduplicated judge call; usage/cost is counted once per unique call.",
         ],
@@ -1973,9 +1975,9 @@ def triplet_summary_to_markdown(summary: dict[str, Any]) -> str:
                  "diff = better-source margin − human-source margin (positive = BETTER source gives a larger margin).")
     lines.append("")
     hdr = ["scope"] + ROLE_CMP_HEADERS
-    body = [["overall"] + _role_cmp_row([], rc["overall"])[1:]]
+    body = [["overall"] + _role_cmp_row([], rc["overall"])]
     for lg, m in rc["by_source_lang"].items():
-        body.append([f"src={lg}"] + _role_cmp_row([], m)[1:])
+        body.append([f"src={lg}"] + _role_cmp_row([], m))
     lines.append(_md_table(hdr, body))
     lines.append("")
     lines.append(f"- Excluded `anchor` rows (English source): {rc['excluded_anchor_rows']} · unmatched human-only groups: "

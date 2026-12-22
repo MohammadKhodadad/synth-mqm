@@ -1060,3 +1060,83 @@ def test_text_policy_multirow_grounding_and_char_typo_boundary_tamper(tmp_path, 
             "strict char_typo span is not an interior single-char deletion/transposition" in e
             for e in errs
         ), (tag, errs[:12])
+
+def test_strict_text_policy_long_doc_precise_diff_rejects_word_drop_metadata_tamper():
+    """Regression for the P1 autojunk token-diff bypass on long multi-error documents.
+
+    With sequence length >200, popular tokens become junk under SequenceMatcher(autojunk=True);
+    changed blocks then balloon and contain unchanged words, so tampering word_drop.removed_text
+    to an unchanged word (e.g. "inferior"/"superior") wrongly grounded against the bloated
+    base changed segment. The precise chunked/exact token diff must reject those tampers while
+    still accepting the valid row. (Old code returns [] for the tampered cases.)
+    """
+    validator = _load_validator()
+    sentences = [
+        "En este caso, cuando el coste marginal de la unidad es inferior al coste medio, "
+        "el coste medio siguiente tendra un valor inferior al coste medio.",
+        "Ocurre lo contrario cuando el coste marginal de la unidad es superior al coste medio "
+        "en el mercado y en la fabrica.",
+        "La empresa puede producir hasta cierto punto, pero despues de que la produccion del "
+        "producto alcance un coste minimo, la produccion posterior solo aumentara el coste total.",
+        "El coste marginal de la produccion cambia cuando la fabrica produce una unidad "
+        "adicional del bien en el mercado.",
+        "El coste medio incluye gastos fijos como edificios y maquinaria, mientras que el coste "
+        "marginal los ignora en el mercado.",
+        "Los economistas comparan las decisiones de largo plazo con las decisiones de corto "
+        "plazo en el mercado y en la fabrica cada ano.",
+        "El comite explico el cambio en el coste total y la cantidad producida por la fabrica "
+        "en la region el ano pasado.",
+        "El informe describe resultados superiores para el proceso de produccion y el coste de "
+        "la nueva maquina en la fabrica.",
+        "Las bibliotecas publicas conservan libros y periodicos para futuros lectores en muchos "
+        "paises y en muchas ciudades.",
+        "Los investigadores explicaron los resultados durante una conferencia publica sobre la "
+        "fabrica y el mercado en la region.",
+    ]
+    base = " ".join(sentences * 3)
+    edits = []
+    i = base.find("producir")
+    assert i >= 0
+    edits.append((i, i + len("producir"), "producr"))
+    i = base.find("adicional")
+    assert i >= 0
+    edits.append((i, i + len("adicional"), ""))
+    i = base.find("largo plazo")
+    assert i >= 0
+    edits.append((i, i + len("largo plazo"), "plazo largo"))
+    i = base.rfind("muchas ciudades")
+    assert i >= 0
+    edits.append((i, i + len("muchas ciudades"), "ciudades muchas"))
+    cand = base
+    for s, e, rep in sorted(edits, key=lambda x: x[0], reverse=True):
+        cand = cand[:s] + rep + cand[e:]
+    assert len(validator._SIM_TOKEN_RE.findall(base)) > 1000
+    assert validator._SIM_TOKEN_RE.findall(base) != validator._SIM_TOKEN_RE.findall(cand)
+
+    p = cand.find("producr")
+    dp = cand.find("una  unidad") + len("una ")
+    q = cand.find("plazo largo")
+    r = cand.rfind("ciudades muchas")
+    assert p >= 0 and dp >= 0 and q >= 0 and r >= 0
+    errors = [
+        {"perturbation": "char_typo", "original_span_text": "producir", "span_text": "producr",
+         "span_start": p, "span_end": p + len("producr"),
+         "note": "single-character deletion inside a word (misspelling)"},
+        {"perturbation": "word_drop", "removed_text": "adicional", "span_text": "",
+         "span_start": dp, "span_end": dp, "note": "single content word deleted"},
+        {"perturbation": "word_swap", "original_span_text": "largo plazo", "span_text": "plazo largo",
+         "span_start": q, "span_end": q + len("plazo largo"), "note": "two adjacent words swapped"},
+        {"perturbation": "word_swap", "original_span_text": "muchas ciudades", "span_text": "ciudades muchas",
+         "span_start": r, "span_end": r + len("ciudades muchas"), "note": "two adjacent words swapped"},
+    ]
+    ops = ["char_typo", "word_drop", "word_swap"]
+    assert validator._check_text_policy_strict("long_multi", base, cand, errors, ops) == []
+
+    for tampered in ("inferior", "superior", "cuando", "coste", "marginal", "medio"):
+        tampered_errors = copy.deepcopy(errors)
+        next(e for e in tampered_errors if e["perturbation"] == "word_drop")["removed_text"] = tampered
+        problems = validator._check_text_policy_strict("long_multi", base, cand, tampered_errors, ops)
+        assert any(
+            "strict word_drop removed_text" in msg and "not consistent with base_text -> candidate_text change" in msg
+            for msg in problems
+        ), (tampered, problems)
