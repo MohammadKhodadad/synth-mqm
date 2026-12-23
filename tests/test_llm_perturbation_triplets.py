@@ -207,7 +207,9 @@ def test_llm_perturbation_config_and_catalogue(tmp_path):
     lcfg = cfg["llm_perturbation"]
     assert lcfg["enabled"] is True
     assert lcfg["counts"] == {"1": 140, "2": 70}
-    assert lcfg["ops"] == list(LLM_OPS.keys()) and len(lcfg["ops"]) == 21
+    legacy_ops = [o for o in LLM_OPS if o != "num_swap"]
+    assert lcfg["ops"] == legacy_ops and len(lcfg["ops"]) == 21
+    assert "num_swap" in LLM_OPS and len(LLM_OPS) == 22
     assert lcfg["seed"] == 13
     assert lcfg["verify"] is True
     assert lcfg["base_tier"] == "better"

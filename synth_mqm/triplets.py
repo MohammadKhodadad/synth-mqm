@@ -67,6 +67,7 @@ from .improve import (
 )
 from .llm import (
     JSONRequest,
+    LLMBudgetExceeded,
     LLMError,
     LLMValidationError,
     load_env,
@@ -74,18 +75,27 @@ from .llm import (
 )
 from .llm_perturb import (
     LLM_OPS,
+    LLM_V2_OPS,
+    PERTURB_PROMPT_VERSION_V1,
+    PERTURB_PROMPT_VERSION_V2,
     PERTURB_QC_VERSION,
     PERTURB_SCHEMA,
-    PERTURB_VERIFY_PROMPT_VERSION,
+    PERTURB_V2_SCHEMA,
+    PERTURB_VERIFY_PROMPT_VERSION_V2,
     PERTURB_VERIFY_SCHEMA,
+    PERTURB_VERIFY_V2_SCHEMA,
     build_perturb_system_prompt,
     build_perturb_user_prompt,
     build_perturb_verify_system_prompt,
     build_perturb_verify_user_prompt,
+    is_v2_prompt_version,
     llm_edit_region,
+    normalize_prompt_version_id,
+    resolve_perturb_prompt_version,
     select_sentence_context,
     validate_llm_perturb_payload,
     validate_perturb_verify_payload,
+    verify_prompt_version_for,
 )
 from .perturb import (
     NE_SWAP_STRICT_POLICY,
@@ -100,7 +110,6 @@ from .perturb import (
 )
 from .pipeline import (
     IMPROVE_PROMPT_VERSION,
-    PERTURB_PROMPT_VERSION,
     PRICE_TABLE_DATE,
     SCHEMA_VERSION,
     _finalize_staging,
@@ -744,7 +753,7 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
     lcfg_raw = cfg.get("llm_perturbation")
     if not isinstance(lcfg_raw, dict):
         raise ValueError("config.llm_perturbation must be a JSON object")
-    allowed_lkeys = {"enabled", "counts", "strength_tiers", "ops", "seed", "verify", "base_tier"}
+    allowed_lkeys = {"enabled", "counts", "strength_tiers", "ops", "seed", "verify", "base_tier", "prompt_version"}
     bad_lkeys = sorted(set(lcfg_raw) - allowed_lkeys)
     if bad_lkeys:
         raise ValueError(f"unknown llm_perturbation config key(s): {bad_lkeys}")
@@ -775,6 +784,15 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
         raise ValueError(
             f"unknown llm_perturbation.ops: {bad_lops}; known LLM_OPS: {sorted(LLM_OPS)}"
         )
+    lprompt_explicit = "prompt_version" in lcfg_raw
+    lprompt_id = normalize_prompt_version_id(lcfg_raw.get("prompt_version"))
+    if lprompt_id == "v2":
+        bad_v2_ops = [o for o in lops if o not in LLM_V2_OPS]
+        if bad_v2_ops:
+            raise ValueError(
+                f"llm_perturbation.prompt_version 'v2' ({PERTURB_PROMPT_VERSION_V2}) supports only the semantic "
+                f"ops {list(LLM_V2_OPS)}; got unsupported op(s): {bad_v2_ops}"
+            )
     lseed = lcfg_raw.get("seed")
     if lseed is None:
         lseed = cfg["seed"]
@@ -830,7 +848,7 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
             lst_norm[tname] = {"edits": [int(elo), int(ehi)], "count": int(cnt)}
             ltier_ranges.append((tname, int(elo), int(ehi)))
         _validate_disjoint_strength_ranges(ltier_ranges, prefix="llm_perturbation")
-        cfg["llm_perturbation"] = {
+        lcfg_norm = {
             "enabled": lenabled,
             "strength_tiers": lst_norm,
             "ops": lops,
@@ -838,6 +856,9 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
             "verify": lverify,
             "base_tier": lbase_tier,
         }
+        if lprompt_explicit:
+            lcfg_norm["prompt_version"] = lprompt_id
+        cfg["llm_perturbation"] = lcfg_norm
     else:
         lcounts_raw = lcfg_raw.get("counts")
         lcounts_norm: dict[str, Any] = {}
@@ -876,7 +897,7 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
                         f"llm_perturbation.counts[{k!r}] must be 'all' or a non-negative integer, got {v!r}"
                     )
                 lcounts_norm[str(n)] = val
-        cfg["llm_perturbation"] = {
+        lcfg_norm = {
             "enabled": lenabled,
             "counts": {str(n): lcounts_norm[str(n)] for n in sorted(int(x) for x in lcounts_norm)},
             "ops": lops,
@@ -884,6 +905,9 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
             "verify": lverify,
             "base_tier": lbase_tier,
         }
+        if lprompt_explicit:
+            lcfg_norm["prompt_version"] = lprompt_id
+        cfg["llm_perturbation"] = lcfg_norm
 
     # -- round-trip-translation (RTT) config (optional; disabled/zero by default) --------------
     rtt_raw = raw.get("rtt_perturbation", DEFAULT_RTT_CONFIG)
@@ -2853,11 +2877,12 @@ _LLM_PROSE_MAX_WORDS = 40
 
 def llm_perturb_request_id(
     base_record_id: str, n: int, combo_label: str, step: int, op: str, attempt: int,
+    prompt_version: str = PERTURB_PROMPT_VERSION_V1,
 ) -> str:
     """Unique deterministic request id encoding base/n/combo/step/op/sentence-attempt/prompt version."""
     return (
         f"perturb:llm:{base_record_id}:n{n}:{combo_label}:step{step}:{op}:attempt{attempt}:"
-        f"{PERTURB_PROMPT_VERSION}"
+        f"{prompt_version}"
     )
 
 
@@ -2894,8 +2919,24 @@ def _llm_sentence_order(
     return sents
 
 
+def _llm_prompt_versions_from_cfg(lcfg: dict[str, Any]) -> tuple[str, str, str]:
+    """Resolve (perturb prompt version, verify prompt version, normalized config id) for a config."""
+    pv_raw = lcfg.get("prompt_version", "v1")
+    pv_id = normalize_prompt_version_id(pv_raw)
+    pv = resolve_perturb_prompt_version(pv_id)
+    if is_v2_prompt_version(pv):
+        bad = [str(o) for o in (lcfg.get("ops") or []) if o not in LLM_V2_OPS]
+        if bad:
+            raise ValueError(
+                f"prompt version {PERTURB_PROMPT_VERSION_V2!r} supports only the semantic ops "
+                f"{list(LLM_V2_OPS)}; got unsupported op(s): {bad}"
+            )
+    return pv, verify_prompt_version_for(pv), pv_id
+
+
 def _llm_edit_error(
     op: str, orig_sentence: str, edited_sentence: str, edit_start: int, payload_note: str,
+    *, severity_score: int | None = None, semantic_effect: str | None = None,
 ) -> tuple[dict[str, Any], int, int, int, int, str, str]:
     """Build the requested-label LLM MQM error for one validated single edit (clean removed/orig fields)."""
     spec = LLM_OPS[op]
@@ -2905,6 +2946,10 @@ def _llm_edit_error(
     removed = orig_mid if (not span_text and orig_mid) else None
     original_span_text = orig_mid if (span_text and orig_mid) else None
     note = spec["description"]
+    if severity_score is not None:
+        note += f" | severity {int(severity_score)}/5"
+    if semantic_effect:
+        note += f" | effect: {str(semantic_effect)[:200]}"
     if payload_note:
         note += f" | model note: {str(payload_note)[:200]}"
     err = make_error(
@@ -2932,6 +2977,7 @@ def _llm_job_context(
 def _run_llm_perturb_job(
     backend: Any, *, base: dict[str, Any], combo: tuple[str, ...], n: int, lseed: int,
     system_prompt: str, verify_system_prompt: str, verify: bool, max_output_tokens: int,
+    prompt_version: str = PERTURB_PROMPT_VERSION_V1,
 ) -> dict[str, Any]:
     """Run one (base, op-subset) LLM perturbation job with bounded deterministic sentence attempts.
 
@@ -2958,11 +3004,21 @@ def _run_llm_perturb_job(
     accepted_rids: list[str] = []
     n_attempts = 0
     n_verify_attempts = 0
+    is_v2 = is_v2_prompt_version(prompt_version)
+    verify_prompt_version = verify_prompt_version_for(prompt_version)
+    gen_schema = PERTURB_V2_SCHEMA if is_v2 else PERTURB_SCHEMA
+    gen_schema_name = "single_error_perturbation_v2" if is_v2 else "single_error_perturbation"
+    ver_schema = PERTURB_VERIFY_V2_SCHEMA if verify_prompt_version == PERTURB_VERIFY_PROMPT_VERSION_V2 else PERTURB_VERIFY_SCHEMA
+    ver_schema_name = "single_error_verification_v2" if verify_prompt_version == PERTURB_VERIFY_PROMPT_VERSION_V2 else "single_error_verification"
 
-    def _fail(reason: str) -> dict[str, Any]:
-        return {"ok": False, "reason": reason, "calls": local_calls, "failures": local_failures,
-                "attempts": n_attempts, "verify_attempts": n_verify_attempts,
-                "attempt_outcomes": dict(attempt_outcomes), "accepted_rids": accepted_rids}
+    def _fail(reason: str, *, budget_exhausted: bool = False, budget_reason: str | None = None) -> dict[str, Any]:
+        out = {"ok": False, "reason": reason, "calls": local_calls, "failures": local_failures,
+               "attempts": n_attempts, "verify_attempts": n_verify_attempts,
+               "attempt_outcomes": dict(attempt_outcomes), "accepted_rids": accepted_rids}
+        if budget_exhausted:
+            out["budget_exhausted"] = True
+            out["budget_reason"] = str(budget_reason or reason)[:300]
+        return out
 
     for step, op in enumerate(combo):
         excluded = [(int(e["span_start"]), int(e["span_end"])) for e in errors] + list(edited_regions)
@@ -2980,20 +3036,23 @@ def _run_llm_perturb_job(
             if current_text.count(orig_sentence) != 1 or current_text[os_start:os_end] != orig_sentence:
                 last_reason = "sentence_not_unique"
                 continue
-            rid = llm_perturb_request_id(bid, n, combo_label, step, op, attempt)
+            rid = llm_perturb_request_id(bid, n, combo_label, step, op, attempt, prompt_version=prompt_version)
             context = select_sentence_context(current_text, orig_sentence)
-            user = build_perturb_user_prompt(op, orig_sentence, lang, context=context)
+            user = build_perturb_user_prompt(op, orig_sentence, lang, context=context, prompt_version=prompt_version)
 
             def validator(payload: dict[str, Any], _op: str = op, _sent: str = orig_sentence) -> tuple[bool, Any]:
-                ok, problems, _ = validate_llm_perturb_payload(_op, _sent, payload)
+                ok, problems, _ = validate_llm_perturb_payload(_op, _sent, payload, prompt_version=prompt_version)
                 return ok, problems
 
             n_attempts += 1
             try:
                 resp = backend.complete_json(
-                    rid, system_prompt, user, schema_name="single_error_perturbation",
-                    schema=PERTURB_SCHEMA, validator=validator, max_output_tokens=max_output_tokens,
+                    rid, system_prompt, user, schema_name=gen_schema_name,
+                    schema=gen_schema, validator=validator, max_output_tokens=max_output_tokens,
                 )
+            except LLMBudgetExceeded as exc:
+                n_attempts -= 1  # no call was made; keep attempts_total == logged generation calls
+                return _fail("budget_exceeded", budget_exhausted=True, budget_reason=str(exc))
             except LLMValidationError as exc:
                 n_fail = len(local_failures)
                 _log_rejected_error(
@@ -3017,7 +3076,9 @@ def _run_llm_perturb_job(
                 attempt_outcomes["skipped"] += 1
                 last_reason = "skipped"
                 continue
-            ok, problems, info = validate_llm_perturb_payload(op, orig_sentence, payload)
+            ok, problems, info = validate_llm_perturb_payload(
+                op, orig_sentence, payload, prompt_version=prompt_version,
+            )
             if not ok:
                 _log_call(local_calls, request_id=rid, kind="llm_perturb", doc_id=doc_id, op=op,
                           status="rejected", resp=resp, problems=problems)
@@ -3065,6 +3126,8 @@ def _run_llm_perturb_job(
                 payload_note = info.get("note") or ""
                 new_err, _o_s, _o_e, e_s, e_e, _orig_mid, span_text = _llm_edit_error(
                     op, orig_sentence, edited_sent, os_start, str(payload_note),
+                    severity_score=(info.get("severity_score") if is_v2 else None),
+                    semantic_effect=(info.get("semantic_effect") if is_v2 else None),
                 )
                 ns, ne = int(new_err["span_start"]), int(new_err["span_end"])
                 if not (0 <= ns <= ne <= len(new_text)) or new_text[ns:ne] != span_text:
@@ -3098,19 +3161,25 @@ def _run_llm_perturb_job(
                 verify_rid = f"{rid}:verify"
                 verify_user = build_perturb_verify_user_prompt(
                     op, orig_sentence, edited_sent, lang, context=context,
+                    prompt_version=verify_prompt_version,
                 )
 
-                def verify_validator(payload: dict[str, Any]) -> tuple[bool, Any]:
-                    ok_v, problems_v, _ = validate_perturb_verify_payload(payload)
+                def verify_validator(payload: dict[str, Any], _op: str = op) -> tuple[bool, Any]:
+                    ok_v, problems_v, _ = validate_perturb_verify_payload(
+                        payload, prompt_version=verify_prompt_version, op=_op,
+                    )
                     return ok_v, problems_v
 
                 n_verify_attempts += 1
                 try:
                     vresp = backend.complete_json(
                         verify_rid, verify_system_prompt, verify_user,
-                        schema_name="single_error_verification", schema=PERTURB_VERIFY_SCHEMA,
+                        schema_name=ver_schema_name, schema=ver_schema,
                         validator=verify_validator, max_output_tokens=max_output_tokens,
                     )
+                except LLMBudgetExceeded as exc:
+                    n_verify_attempts -= 1  # no call was made; keep verify_attempts == logged verify calls
+                    return _fail("budget_exceeded", budget_exhausted=True, budget_reason=str(exc))
                 except LLMValidationError as exc:
                     n_fail = len(local_failures)
                     _log_rejected_error(
@@ -3125,7 +3194,9 @@ def _run_llm_perturb_job(
                     last_reason = "verifier_rejected"
                     continue
                 vpayload = vresp.parsed if isinstance(vresp.parsed, dict) else {}
-                vok, vproblems, vinfo = validate_perturb_verify_payload(vpayload)
+                vok, vproblems, vinfo = validate_perturb_verify_payload(
+                    vpayload, prompt_version=verify_prompt_version, op=op,
+                )
                 if not vok:
                     _log_call(local_calls, request_id=verify_rid, kind="llm_perturb_verify",
                               doc_id=doc_id, op=op, status="rejected", resp=vresp, problems=vproblems)
@@ -3158,6 +3229,13 @@ def _run_llm_perturb_job(
                     "request_id": vresp.request_id, "cached": vresp.cached,
                     "valid": True, "reason": str(vinfo.get("reason") or "")[:500],
                 }
+                if verify_prompt_version == PERTURB_VERIFY_PROMPT_VERSION_V2:
+                    verifier_rec.update({
+                        "type_ok": bool(vinfo.get("type_ok")),
+                        "severity_ok": bool(vinfo.get("severity_ok")),
+                        "naturalness_ok": bool(vinfo.get("naturalness_ok")),
+                        "severity_score": int(vinfo.get("severity_score")),
+                    })
             accepted_rids.append(str(resp.request_id))
             attempt_outcomes["accepted"] += 1
             edit_rec = {
@@ -3173,6 +3251,9 @@ def _run_llm_perturb_job(
                 "qc": qc_rec,
                 "verifier": verifier_rec,
             }
+            if is_v2:
+                edit_rec["severity_score"] = int(info.get("severity_score"))
+                edit_rec["semantic_effect"] = str(info.get("semantic_effect") or "")[:500]
             edits.append(edit_rec)
             errors = [*mapped_errors, new_err]
             edited_regions = [*new_regions, (os_start, os_start + len(edited_sent))]
@@ -3226,8 +3307,12 @@ def _build_llm_negative_row(
     final_text: str, errors: list[dict[str, Any]], edits: list[dict[str, Any]],
     scores: dict[str, Any], lseed: int, seq: int, *, verify: bool,
     perturbation_tier: str | None = None, selection: str = "counts",
+    prompt_version: str = PERTURB_PROMPT_VERSION_V1,
+    verify_prompt_version: str | None = None,
 ) -> dict[str, Any]:
     aid, lang, tier = str(base["anchor_id"]), str(base["lang"]), str(base["base_tier"])
+    pv = str(prompt_version or PERTURB_PROMPT_VERSION_V1)
+    vpv = (str(verify_prompt_version) if verify_prompt_version else verify_prompt_version_for(pv)) if verify else None
     doc_id = str(base["doc_id"])
     raw_ops = list(combo)
     full_ops = [f"llm_{o}" for o in raw_ops]
@@ -3246,8 +3331,8 @@ def _build_llm_negative_row(
         "ops": raw_ops,
         "thresholds": {o: float(LLM_OPS[o]["max_levenshtein_ratio"]) for o in raw_ops},
         "edit_shapes": {o: str(LLM_OPS[o].get("edit_shape") or "any") for o in raw_ops},
-        "prompt_version": PERTURB_PROMPT_VERSION,
-        "verify_prompt_version": PERTURB_VERIFY_PROMPT_VERSION if verify else None,
+        "prompt_version": pv,
+        "verify_prompt_version": vpv,
     }
     row = {
         **_article_fields({"anchor_id": aid, "topic": base["topic"], "docs": {lang: {
@@ -3270,8 +3355,8 @@ def _build_llm_negative_row(
                     "mechanically verified and replayable from edits, but whether the model truly introduced the "
                     "requested error types is pending independent audit — NOT gold by construction.",
             "llm": {
-                "prompt_version": PERTURB_PROMPT_VERSION,
-                "verify_prompt_version": PERTURB_VERIFY_PROMPT_VERSION if verify else None,
+                "prompt_version": pv,
+                "verify_prompt_version": vpv,
                 "n_edits": len(edits),
                 "ops": raw_ops,
                 "edits": edits,
@@ -3288,10 +3373,10 @@ def _build_llm_negative_row(
             "base_record_id": str(base["record_id"]),
             "base_text_chars": len(str(base["candidate_text"])),
             "base_text_words": word_count(str(base["candidate_text"])),
-            "prompt_version": PERTURB_PROMPT_VERSION,
+            "prompt_version": pv,
             "qc_version": PERTURB_QC_VERSION,
             "verified": bool(verify),
-            "verify_prompt_version": PERTURB_VERIFY_PROMPT_VERSION if verify else None,
+            "verify_prompt_version": vpv,
             "selection": selection,
             "mode": mode,
             "research": [LLM_OPS[o]["research"] for o in raw_ops],
@@ -3364,6 +3449,7 @@ def build_llm_perturb_rows(
     enabled = bool(lcfg["enabled"])
     verify = bool(lcfg.get("verify", True))
     base_tier = str(lcfg.get("base_tier", "better"))
+    prompt_version, verify_prompt_version, prompt_version_id = _llm_prompt_versions_from_cfg(lcfg)
     if base_tier not in ("better", "human", "both"):
         raise ValueError(
             f"llm_perturbation.base_tier must be one of 'better', 'human', 'both', got {base_tier!r}"
@@ -3374,6 +3460,8 @@ def build_llm_perturb_rows(
         "enabled": enabled, "counts": copy.deepcopy(counts_cfg), "ops": list(ops_pool), "seed": lseed,
         "verify": verify, "base_tier": base_tier,
     }
+    if "prompt_version" in lcfg:
+        config_info["prompt_version"] = prompt_version_id
     # Base-row eligibility by configured base_tier. English is now eligible for LLM perturbations
     # (there is no English BETTER row, so English always uses its human/anchor base row):
     #  - "better" (default): one base per document — better when available, else human fallback
@@ -3527,8 +3615,11 @@ def build_llm_perturb_rows(
         if bid in seen_texts_by_base:
             seen_texts_by_base[bid].add(str(r.get("candidate_text")))
     llm_seq_by_base: Counter[str] = Counter()
-    system_prompts = {lg: build_perturb_system_prompt(ANCHOR_LANG, lg) for lg in {str(b["lang"]) for b in eligible_bases}}
-    verify_system_prompt = build_perturb_verify_system_prompt()
+    system_prompts = {
+        lg: build_perturb_system_prompt(ANCHOR_LANG, lg, prompt_version=prompt_version)
+        for lg in {str(b["lang"]) for b in eligible_bases}
+    }
+    verify_system_prompt = build_perturb_verify_system_prompt(prompt_version=verify_prompt_version)
     eff_concurrency = max(1, int(concurrency or 1))
     run_parallel = backend is not None and getattr(backend, "name", None) != "replay" and eff_concurrency > 1
 
@@ -3597,7 +3688,7 @@ def build_llm_perturb_rows(
                             _run_llm_perturb_job, backend, base=base, combo=combo, n=n, lseed=lseed,
                             system_prompt=system_prompts[str(base["lang"])],
                             verify_system_prompt=verify_system_prompt, verify=verify,
-                            max_output_tokens=max_output_tokens,
+                            max_output_tokens=max_output_tokens, prompt_version=prompt_version,
                         )
                         for _idx, combo, _pn, base in jobs
                     ]
@@ -3608,7 +3699,7 @@ def build_llm_perturb_rows(
                         backend, base=base, combo=combo, n=n, lseed=lseed,
                         system_prompt=system_prompts[str(base["lang"])],
                         verify_system_prompt=verify_system_prompt, verify=verify,
-                        max_output_tokens=max_output_tokens,
+                        max_output_tokens=max_output_tokens, prompt_version=prompt_version,
                     )
                     for _idx, combo, _pn, base in jobs
                 ]
@@ -3661,7 +3752,7 @@ def build_llm_perturb_rows(
                     seq = llm_seq_by_base[bid]
                 row = _build_llm_negative_row(
                     base, n, combo, value, final_text, res["errors"], res["edits"], res["scores"], lseed, seq,
-                    verify=verify,
+                    verify=verify, prompt_version=prompt_version, verify_prompt_version=verify_prompt_version,
                 )
                 seen_texts_by_base[bid].add(final_text)
                 n_rows.append(row)
@@ -3713,6 +3804,7 @@ def build_llm_strength_tier_rows(
     enabled = bool(lcfg["enabled"])
     verify = bool(lcfg.get("verify", True))
     base_tier = str(lcfg.get("base_tier", "better"))
+    prompt_version, verify_prompt_version, prompt_version_id = _llm_prompt_versions_from_cfg(lcfg)
     if base_tier not in ("better", "human", "both"):
         raise ValueError(
             f"llm_perturbation.base_tier must be one of 'better', 'human', 'both', got {base_tier!r}"
@@ -3729,6 +3821,8 @@ def build_llm_strength_tier_rows(
         "enabled": enabled, "strength_tiers": copy.deepcopy(st_cfg), "ops": list(ops_pool),
         "seed": lseed, "verify": verify, "base_tier": base_tier,
     }
+    if "prompt_version" in lcfg:
+        config_info["prompt_version"] = prompt_version_id
     human_bases = [b for b in base_rows if str(b.get("base_tier", "human")) == "human"]
     better_by_doc = {str(b["doc_id"]): b for b in base_rows if str(b.get("base_tier")) == "better"}
     if base_tier == "human":
@@ -3867,14 +3961,19 @@ def build_llm_strength_tier_rows(
         if bid in seen_texts_by_base:
             seen_texts_by_base[bid].add(str(r.get("candidate_text")))
     llm_seq_by_base: Counter = Counter()
-    system_prompts = {lg: build_perturb_system_prompt(ANCHOR_LANG, lg) for lg in {str(b["lang"]) for b in eligible_bases}}
-    verify_system_prompt = build_perturb_verify_system_prompt()
+    system_prompts = {
+        lg: build_perturb_system_prompt(ANCHOR_LANG, lg, prompt_version=prompt_version)
+        for lg in {str(b["lang"]) for b in eligible_bases}
+    }
+    verify_system_prompt = build_perturb_verify_system_prompt(prompt_version=verify_prompt_version)
     eff_concurrency = max(1, int(concurrency or 1))
     run_parallel = backend is not None and getattr(backend, "name", None) != "replay" and eff_concurrency > 1
     rows_out: list[dict[str, Any]] = []
     per_tier = {}
     per_n_flat = {}
     grand_requested = sum(int(t["count"]) for t in st_cfg.values())
+    budget_stopped = False
+    budget_stop_reason: str | None = None
 
     def _pct(done: int) -> float:
         return round(100.0 * done / grand_requested, 2) if grand_requested else 100.0
@@ -3955,6 +4054,40 @@ def build_llm_strength_tier_rows(
                 st0 = _empty_n(n, 0, tname, edits_range)
                 st0["note"] = f"n={n} ({tname}): requested 0 rows; no attempts/calls."
                 by_n[n_key] = st0
+                continue
+            if budget_stopped:
+                combos_per_base = math.comb(len(ops_pool), n) if len(ops_pool) >= n else 0
+                stats = {
+                    "tier": tname, "n": n, "edits_range": list(edits_range),
+                    "mode": "numeric", "value": target, "requested": target,
+                    "generated": 0, "shortfall": target, "exhausted": True,
+                    "total_possible_combinations": len(eligible_bases) * combos_per_base,
+                    "combinations_per_base": combos_per_base,
+                    "combinations_attempted": 0,
+                    "unattempted_combinations": len(eligible_bases) * combos_per_base,
+                    "attempts_total": 0, "skip_counts": Counter(), "sentence_attempt_outcomes": {},
+                    "discarded_unselected": 0, "valid_pool_size": 0,
+                    "k_distribution": {}, "ops_distribution": {}, "ops_combo_counts": {},
+                    "base_rows_total": len(eligible_bases), "bases_covered": 0,
+                    "per_base_counts": {bid: 0 for bid in base_ids},
+                    "per_base_attempts": {bid: 0 for bid in base_ids},
+                    "per_base_combinations_attempted": {bid: 0 for bid in base_ids},
+                    "pool_sizes": {}, "by_lang": {},
+                    "llm_calls": {"requests": 0, "accepted": 0, "skipped": 0, "rejected": 0},
+                    "verify_calls": {"requests": 0, "accepted": 0, "skipped": 0, "rejected": 0},
+                    "verify_attempts_total": 0,
+                    "orphaned_accepted_calls": 0, "verify_orphaned_accepted_calls": 0,
+                    "skipped_examples": [], "budget_stopped": True,
+                }
+                _finalize_n(
+                    n, stats, [], Counter(), Counter(), Counter(), Counter(), 0,
+                    shortfall=target, exhausted=True, passes=None,
+                )
+                stats["note"] += (
+                    " Stopped before this unit: generation+verifier budget cap reached "
+                    f"({budget_stop_reason})."
+                )
+                by_n[n_key] = stats
                 continue
             unit = f"{tname}-n{n}"
             if checkpoint is not None:
@@ -4045,6 +4178,7 @@ def build_llm_strength_tier_rows(
             pos = 0
             last_pass = 0
             want = target
+            unit_budget_stopped = False
             while pos < len(schedule):
                 if len(n_rows) >= want:
                     break
@@ -4060,7 +4194,7 @@ def build_llm_strength_tier_rows(
                                 _run_llm_perturb_job, backend, base=base, combo=combo, n=n, lseed=lseed,
                                 system_prompt=system_prompts[str(base["lang"])],
                                 verify_system_prompt=verify_system_prompt, verify=verify,
-                                max_output_tokens=max_output_tokens,
+                                max_output_tokens=max_output_tokens, prompt_version=prompt_version,
                             )
                             for _idx, combo, _pn, base in jobs
                         ]
@@ -4071,7 +4205,7 @@ def build_llm_strength_tier_rows(
                             backend, base=base, combo=combo, n=n, lseed=lseed,
                             system_prompt=system_prompts[str(base["lang"])],
                             verify_system_prompt=verify_system_prompt, verify=verify,
-                            max_output_tokens=max_output_tokens,
+                            max_output_tokens=max_output_tokens, prompt_version=prompt_version,
                         )
                         for _idx, combo, _pn, base in jobs
                     ]
@@ -4136,11 +4270,26 @@ def build_llm_strength_tier_rows(
                     row = _build_llm_negative_row(
                         base, n, combo, target, final_text, res["errors"], res["edits"], res["scores"],
                         lseed, seq, verify=verify, perturbation_tier=tname, selection="strength_tiers",
+                        prompt_version=prompt_version, verify_prompt_version=verify_prompt_version,
                     )
                     seen_texts_by_base[bid].add(final_text)
                     n_rows.append(row)
                     rows_out.append(row)
                     tier_rows.append(row)
+                if any(bool(jr.get("budget_exhausted")) for jr in results):
+                    budget_stopped = True
+                    unit_budget_stopped = True
+                    budget_stop_reason = next(
+                        (str(jr.get("budget_reason") or "") for jr in results if jr.get("budget_exhausted")), ""
+                    ) or "generation+verifier budget cap reached"
+                    if progress is not None:
+                        progress.emit(
+                            "llm_strength", "budget_stop", tier=tname, n=n,
+                            reason=budget_stop_reason, generated=len(n_rows), target=target,
+                            generated_total=len(rows_out), requested_total=grand_requested,
+                            percent=_pct(len(rows_out)), calls=len(calls),
+                        )
+                    break
             shortfall = max(0, want - len(n_rows))
             exhausted = bool(
                 shortfall > 0
@@ -4151,8 +4300,13 @@ def build_llm_strength_tier_rows(
                 verify_attempts_n, shortfall=shortfall, exhausted=exhausted,
                 passes=last_pass if want > 0 else None,
             )
+            if unit_budget_stopped:
+                stats["budget_stopped"] = True
+                stats["note"] += (
+                    f" Stopped early mid-unit: generation+verifier budget cap reached ({budget_stop_reason})."
+                )
             by_n[n_key] = stats
-            if checkpoint is not None:
+            if checkpoint is not None and not (unit_budget_stopped and shortfall > 0):
                 checkpoint.save_unit(unit, {
                     "rows_count": len(n_rows), "rows": n_rows, "stats": stats,
                     "calls": calls[unit_calls_start:],
@@ -4290,6 +4444,9 @@ def build_llm_strength_tier_rows(
         config_info, enabled, no_llm, {}, ops_pool, lseed, per_n_flat, rows_out, eligible_bases,
         calls, failures, strength_tiers_cfg=st_cfg, per_tier=per_tier,
     )
+    if budget_stopped:
+        info["budget_stopped"] = True
+        info["budget_stop_reason"] = budget_stop_reason
     info["note"] = (
         "LLM strength-tier negatives: tier counts are dataset-wide and evenly allocated across the "
         "tier's edit range; existing per-n generation/verification/replay machinery is reused; rows "
@@ -5646,6 +5803,9 @@ def _write_triplet_outputs(
         "max_semantic_retries": int(overrides["max_semantic_retries"]) if overrides.get("max_semantic_retries") is not None else int(llm_cfg.get("max_semantic_retries", 2)),
         "batch": False,
     }
+    llm_pv_id = normalize_prompt_version_id((cfg.get("llm_perturbation") or {}).get("prompt_version"))
+    manifest_perturb_pv = resolve_perturb_prompt_version(llm_pv_id)
+    manifest_verify_pv = verify_prompt_version_for(manifest_perturb_pv)
     manifest: dict[str, Any] = {
         "name": cfg["name"], "dataset_type": "triplets",
         "pipeline_version": __version__, "schema_version": SCHEMA_VERSION,
@@ -5683,8 +5843,8 @@ def _write_triplet_outputs(
                     "no_op_better=false and no-op rows are excluded from all pools/references.",
         },
         "prompt_versions": {
-            "improve": IMPROVE_PROMPT_VERSION, "perturb": PERTURB_PROMPT_VERSION,
-            "perturb_verify": PERTURB_VERIFY_PROMPT_VERSION, "judge": None,
+            "improve": IMPROVE_PROMPT_VERSION, "perturb": manifest_perturb_pv,
+            "perturb_verify": manifest_verify_pv, "judge": None,
             "note": "judge prompt (judge-v1) is not part of this dataset build; blind MQM evaluation is Phase 2. "
                     "perturb is the single-edit LLM perturbation prompt/schema version used for LLM negative rows; "
                     "perturb_verify is the independent second-pass verifier prompt/schema version (optional via "

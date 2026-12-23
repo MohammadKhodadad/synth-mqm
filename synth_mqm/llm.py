@@ -75,6 +75,14 @@ class LLMValidationError(LLMError):
         self.batch_id = batch_id
 
 
+class LLMBudgetExceeded(LLMError):
+    """A budget guard refused to start a live LLM call before exceeding the configured cap.
+
+    Raised before any API request is sent, so it never represents a billed call; callers should
+    stop gracefully, persist partial progress and report the shortfall.
+    """
+
+
 @dataclass
 class ChatResponse:
     request_id: str

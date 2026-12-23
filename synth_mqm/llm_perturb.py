@@ -25,8 +25,67 @@ from .perturb import legacy_prose_sentences, split_sentences, word_count
 from .scoring import make_error, score_errors
 
 PERTURB_QC_VERSION = "metadoceval-qc-v1"
+# Prompt v1 is the legacy prompt/schema/verifier contract used by existing v4 rows and replay
+# tests; it MUST stay byte-compatible. Prompt v2 (`perturb-v2-severe`) targets only major/critical
+# semantic errors, adds structured severity evidence, and requires a non-empty verifier reason for
+# both valid=true and valid=false.
+PERTURB_PROMPT_VERSION_V1 = "perturb-v1"
+PERTURB_PROMPT_VERSION_V2 = "perturb-v2-severe"
 PERTURB_VERIFY_PROMPT_VERSION = "perturb-verify-v1"
+PERTURB_VERIFY_PROMPT_VERSION_V2 = "perturb-verify-v2"
+PERTURB_PROMPT_VERSION_BY_ID = {"v1": PERTURB_PROMPT_VERSION_V1, "v2": PERTURB_PROMPT_VERSION_V2}
+PERTURB_VERIFY_PROMPT_VERSION_BY_PERTURB = {
+    PERTURB_PROMPT_VERSION_V1: PERTURB_VERIFY_PROMPT_VERSION,
+    PERTURB_PROMPT_VERSION_V2: PERTURB_VERIFY_PROMPT_VERSION_V2,
+}
+PROMPT_VERSION_IDS = ("v1", "v2")
+# Prompt v2 is defined only for this semantic 8-op subset (7 legacy ops + new LLM num_swap).
+LLM_V2_OPS: tuple[str, ...] = (
+    "negation", "antonym", "omit_ne", "plausible_insert", "mask_infill",
+    "unit_substitution", "modality_change", "num_swap",
+)
 _DEFAULT_MAX_LEVENSHTEIN_RATIO = 0.20
+
+
+def normalize_prompt_version_id(value: Any = None) -> str:
+    """Normalize an optional config prompt version (`v1`/`v2` or full prompt id) to its id."""
+    if value is None or value == "":
+        return "v1"
+    text = str(value).strip()
+    if text in ("v1", PERTURB_PROMPT_VERSION_V1):
+        return "v1"
+    if text in ("v2", PERTURB_PROMPT_VERSION_V2):
+        return "v2"
+    raise ValueError(
+        f"unknown llm_perturbation.prompt_version {value!r}; allowed: 'v1' (default, {PERTURB_PROMPT_VERSION_V1}) "
+        f"or 'v2' ({PERTURB_PROMPT_VERSION_V2})"
+    )
+
+
+def resolve_perturb_prompt_version(value: Any = None) -> str:
+    """Resolve a config value to the concrete perturbation prompt/schema version string."""
+    return PERTURB_PROMPT_VERSION_BY_ID[normalize_prompt_version_id(value)]
+
+
+def verify_prompt_version_for(perturb_prompt_version: Any) -> str:
+    """Return the verifier prompt/schema version paired with a perturbation prompt version."""
+    pv = str(perturb_prompt_version or PERTURB_PROMPT_VERSION_V1)
+    if pv in PERTURB_VERIFY_PROMPT_VERSION_BY_PERTURB:
+        return PERTURB_VERIFY_PROMPT_VERSION_BY_PERTURB[pv]
+    return PERTURB_VERIFY_PROMPT_VERSION
+
+
+def is_v2_prompt_version(value: Any) -> bool:
+    return str(value) == PERTURB_PROMPT_VERSION_V2
+
+
+def is_v2_verify_prompt_version(value: Any) -> bool:
+    return str(value) == PERTURB_VERIFY_PROMPT_VERSION_V2
+
+
+def min_severity_score_for_op(op: str) -> int:
+    """Minimum v2 severity score: 5 for critical ops, 4 for major ops (1-3 are rejected)."""
+    return 5 if LLM_OPS[op]["severity"] == "critical" else 4
 
 
 def levenshtein_distance(a: str, b: str) -> int:
@@ -67,6 +126,13 @@ LLM_OPS: dict[str, dict[str, Any]] = {
                        "(add or remove a negation word, or switch a negated verb form). Keep everything else identical.",
         "research": "DEMETR #8 change to negation (critical); SMAUG transf-neg (Polyjuice)",
         "max_levenshtein_ratio": _DEFAULT_MAX_LEVENSHTEIN_RATIO, "edit_shape": "any",
+        "v2_instruction": "Flip the truth polarity of the core predicate or whole claim (affirmative <-> negative) "
+                          "with the smallest contiguous edit; the sentence's truth value must reverse.",
+        "v2_avoid": "Negating a peripheral modifier without reversing the main claim, punctuation-only changes, "
+                    "adding a double negative that preserves truth, or changing more than the polarity locus.",
+        "v2_example_good": "The treatment reduces mortality. -> The treatment does not reduce mortality.",
+        "v2_example_weak": "The treatment is very effective. -> The treatment is not very effective. "
+                           "(only weakens a modifier; core claim unchanged)",
     },
     "antonym": {
         "category": "accuracy", "subcategory": "mistranslation", "severity": "critical",
@@ -75,6 +141,13 @@ LLM_OPS: dict[str, dict[str, Any]] = {
                        "remains grammatical; keep everything else identical.",
         "research": "DEMETR #7 change to antonym (critical)",
         "max_levenshtein_ratio": _DEFAULT_MAX_LEVENSHTEIN_RATIO, "edit_shape": "replacement",
+        "v2_instruction": "Replace the core predicate or content word (verb, noun, adjective or adverb that carries "
+                          "the main assertion) with its true antonym so the sentence's claim becomes false or "
+                          "materially different; keep everything else identical.",
+        "v2_avoid": "Near-synonyms, register/style variants, degree changes that keep the same truth value, "
+                    "antonyms of peripheral modifiers, or replacing a word where no true target-language antonym fits.",
+        "v2_example_good": "The reaction is exothermic. -> The reaction is endothermic.",
+        "v2_example_weak": "The results were good. -> The results were excellent. (near-synonym/degree swap, not antonym)",
     },
     "hypernym": {
         "category": "accuracy", "subcategory": "mistranslation", "severity": "major",
@@ -164,6 +237,15 @@ LLM_OPS: dict[str, dict[str, Any]] = {
         "instruction": "Delete ONE named entity that is not the subject of the sentence; leave the rest unchanged.",
         "research": "DEMETR #24 omitted named entity (critical)",
         "max_levenshtein_ratio": 0.25, "edit_shape": "deletion", "max_removed_words": 8,
+        "v2_instruction": "Delete ONE real named entity (a specific person, place, organisation, work, event or "
+                          "other proper name) that is not the grammatical subject; the omission must make the "
+                          "sentence substantively incomplete or misleading. Leave the rest unchanged.",
+        "v2_avoid": "Deleting common nouns, pronouns, titles or descriptive phrases that are not named entities; "
+                    "deleting the subject (pro-drop languages stay natural and the omission is not an error); "
+                    "deleting a name that carries no substantive claim in the sentence.",
+        "v2_example_good": "The Treaty of Versailles was signed in Paris in 1919. -> The Treaty of Versailles was signed in 1919.",
+        "v2_example_weak": "The famous treaty was signed in Paris. -> The treaty was signed in Paris. "
+                           "(deletes a non-entity descriptive adjective, not a named entity)",
     },
     "plausible_insert": {
         "category": "accuracy", "subcategory": "addition", "severity": "critical",
@@ -172,6 +254,15 @@ LLM_OPS: dict[str, dict[str, Any]] = {
                        "meaning in a plausible way; leave everything else identical.",
         "research": "DEMETR #6 incorrect word added (critical)",
         "max_levenshtein_ratio": 0.35, "edit_shape": "insertion", "max_added_words": 5,
+        "v2_instruction": "Insert ONE substantive false condition, claim, quantity, cause, time or relation "
+                          "(1-5 words) that keeps the sentence fluent but makes it factually wrong; leave "
+                          "everything else identical.",
+        "v2_avoid": "Inserting negation, polarity or restrictive particles ('not', 'only', 'never', 'all', "
+                    "'except', etc.), neutral hedges/fillers ('perhaps', 'generally', 'also'), or benign "
+                    "modifiers that do not change the truth of the claim.",
+        "v2_example_good": "The bridge was completed in 1932. -> The bridge was completed in 1932 after a severe earthquake.",
+        "v2_example_weak": "The bridge was completed in 1932. -> The bridge was not completed in 1932. "
+                           "(bare polarity particle; use negation op instead)",
     },
     "mask_infill": {
         "category": "accuracy", "subcategory": "mistranslation", "severity": "major",
@@ -181,6 +272,14 @@ LLM_OPS: dict[str, dict[str, Any]] = {
         "research": "SMAUG transf-swp-poisson-span / mask in-fill (mT5)",
         "max_levenshtein_ratio": 0.35, "edit_shape": "replacement",
         "max_orig_words": 4, "max_edit_words": 4,
+        "v2_instruction": "Replace ONE short content span (1-4 words) with a different fluent phrase that changes "
+                          "who/what/where/when/how or the asserted relation so the sentence clearly means "
+                          "something else; keep grammar natural and the rest identical.",
+        "v2_avoid": "Antonym-only swaps, weak synonyms, spelling/register/style variants, function-word edits, "
+                    "or replacements that leave the proposition essentially unchanged.",
+        "v2_example_good": "The vaccine was developed to prevent measles. -> The vaccine was developed to treat diabetes.",
+        "v2_example_weak": "The researcher increased the dose. -> The researcher decreased the dose. "
+                           "(pure antonym swap; use antonym instead)",
     },
     "unit_substitution": {
         "category": "accuracy", "subcategory": "mistranslation", "severity": "major",
@@ -190,6 +289,14 @@ LLM_OPS: dict[str, dict[str, Any]] = {
                        "becomes wrong.",
         "research": "Semantic unit/quantity substitution from the perturbation synthesis table (major)",
         "max_levenshtein_ratio": _DEFAULT_MAX_LEVENSHTEIN_RATIO, "edit_shape": "replacement",
+        "v2_instruction": "Replace ONE measurement unit with a real, different unit of a different magnitude in the "
+                          "target language (e.g. km -> miles, kg -> pounds, °C -> °F) while keeping the number and "
+                          "the rest of the sentence identical, so the stated quantity becomes clearly wrong.",
+        "v2_avoid": "Spelling variants, translations or same-magnitude synonyms (m/metre, °C/Celsius), invented "
+                    "abbreviations, changing the number, or units whose conversion leaves the quantity roughly equal.",
+        "v2_example_good": "The mountain is 8,848 metres high. -> The mountain is 8,848 feet high.",
+        "v2_example_weak": "The mountain is 8,848 metres high. -> The mountain is 8,848 meters high. "
+                           "(spelling variant, same quantity)",
     },
     "terminology_substitution": {
         "category": "accuracy", "subcategory": "mistranslation", "severity": "major",
@@ -206,6 +313,33 @@ LLM_OPS: dict[str, dict[str, Any]] = {
                        "the modality of the sentence changes; keep everything else identical.",
         "research": "Modality/commitment shift from the perturbation synthesis table (major)",
         "max_levenshtein_ratio": _DEFAULT_MAX_LEVENSHTEIN_RATIO, "edit_shape": "replacement",
+        "v2_instruction": "Change ONE modal verb or modal expression so the modality genuinely shifts between "
+                          "possibility, obligation, ability, permission or certainty (e.g. can -> must, may -> "
+                          "will, should -> could); the rest of the sentence stays identical.",
+        "v2_avoid": "Near-equivalent modals that keep the same force (can -> may for possibility), tense/person "
+                    "changes, adding negation, or replacing a non-modal word.",
+        "v2_example_good": "The drug can reduce pain. -> The drug must reduce pain.",
+        "v2_example_weak": "The drug may reduce pain. -> The drug could reduce pain. "
+                           "(near-equivalent possibility modality; weak)",
+    },
+    "num_swap": {
+        "category": "accuracy", "subcategory": "mistranslation", "severity": "critical",
+        "description": "one number, date or quantity changed to a wrong value",
+        "instruction": "Change ONE number, date, year, percentage or quantity in the sentence to a different, "
+                       "clearly wrong value while keeping its unit/format and everything else identical.",
+        "research": "Severe semantic number/date/quantity perturbation (prompt-v2 semantic subset; critical)",
+        # Numeric value changes can lengthen/shorten a number (8 -> 18, 420 -> 42), which the
+        # character-minimal diff classifies as insertion/deletion; accept any single contiguous edit.
+        "max_levenshtein_ratio": _DEFAULT_MAX_LEVENSHTEIN_RATIO, "edit_shape": "any",
+        "v2_instruction": "Change ONE factual number, year/date, percentage or quantity to a different, clearly "
+                          "wrong value (change the magnitude or value materially, not just formatting); keep the "
+                          "unit/format and the rest of the sentence identical.",
+        "v2_avoid": "Changing a citation/year that is a bibliographic identifier rather than a claim, changing "
+                    "formatting or separators only, changing several numbers, or a trivial +/-1 change where "
+                    "the claim remains materially accurate.",
+        "v2_example_good": "The population was 8 million in 2010. -> The population was 18 million in 2010.",
+        "v2_example_weak": "The population was 8 million in 2010. -> The population was 8,0 million in 2010. "
+                           "(formatting-only change; quantity unchanged)",
     },
     "lexical_consistency": {
         "category": "accuracy", "subcategory": "terminology", "severity": "major",
@@ -594,6 +728,36 @@ PERTURB_VERIFY_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+# Prompt v2 adds structured severity evidence to generation and structured check verdicts to the
+# verifier. The v1 schemas above stay untouched for legacy replay/validation compatibility.
+PERTURB_V2_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "edited_sentence": {"type": ["string", "null"]},
+        "note": {"type": ["string", "null"]},
+        "severity_score": {"type": ["integer", "null"]},
+        "semantic_effect": {"type": ["string", "null"]},
+        "skip": {"type": "boolean"},
+        "reason": {"type": ["string", "null"]},
+    },
+    "required": ["edited_sentence", "note", "severity_score", "semantic_effect", "skip", "reason"],
+    "additionalProperties": False,
+}
+
+PERTURB_VERIFY_V2_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "valid": {"type": "boolean"},
+        "reason": {"type": "string"},
+        "type_ok": {"type": "boolean"},
+        "severity_ok": {"type": "boolean"},
+        "naturalness_ok": {"type": "boolean"},
+        "severity_score": {"type": "integer"},
+    },
+    "required": ["valid", "reason", "type_ok", "severity_ok", "naturalness_ok", "severity_score"],
+    "additionalProperties": False,
+}
+
 
 def _normalize_context_items(context: Any) -> list[str]:
     """Normalize optional context (list[str], str, or {'before': [...], 'after': [...]}) to strings."""
@@ -642,7 +806,28 @@ def _op_constraint_text(op: str) -> str:
     return f"{detail}; character Levenshtein ratio must stay <= {max_ratio:.2f}"
 
 
-def build_perturb_system_prompt(src_lang: str, tgt_lang: str) -> str:
+def _v2_op_guidance_lines(op: str, tgt_lang: str) -> str:
+    spec = LLM_OPS[op]
+    score = min_severity_score_for_op(op)
+    score_rule = "must be 5 (critical)" if score == 5 else "must be 4 or 5 (major)"
+    lines = [
+        f"Requested error: {op} — {spec['description']}",
+        f"Prompt-v2 instruction: {spec.get('v2_instruction') or spec['instruction']}",
+        f"Prompt-v2 avoid: {spec.get('v2_avoid') or 'weak, style-only or unrelated edits.'}",
+        f"Positive example (illustrative English; realize the edit naturally in {lang_name(tgt_lang)}): "
+        f"{spec.get('v2_example_good') or ''}",
+        f"Weak edit to avoid (illustrative): {spec.get('v2_example_weak') or ''}",
+        f"Requested MQM severity label: {spec['severity']} — severity_score {score_rule}.",
+        f"Deterministic constraint: {_op_constraint_text(op)}.",
+    ]
+    return "\n".join(lines)
+
+
+def build_perturb_system_prompt(
+    src_lang: str, tgt_lang: str, prompt_version: str = PERTURB_PROMPT_VERSION_V1,
+) -> str:
+    if is_v2_prompt_version(prompt_version):
+        return _build_perturb_v2_system_prompt(src_lang, tgt_lang)
     if src_lang == tgt_lang:
         role = (
             f"You are a professional {lang_name(tgt_lang)} linguist and target-language editor. "
@@ -664,11 +849,77 @@ def build_perturb_system_prompt(src_lang: str, tgt_lang: str) -> str:
     )
 
 
+def _build_perturb_v2_system_prompt(src_lang: str, tgt_lang: str) -> str:
+    if src_lang == tgt_lang:
+        role = (
+            f"You are a professional {lang_name(tgt_lang)} linguist and target-language editor. "
+            "You receive ONE target-language sentence from a published human-written text (plus optional "
+            "surrounding target-language context)."
+        )
+    else:
+        role = (
+            f"You are a professional linguist and {lang_name(src_lang)}->{lang_name(tgt_lang)} translation "
+            "post-editor. You receive ONE target-language sentence from a published human post-edited "
+            "translation (plus optional surrounding target-language context)."
+        )
+    return (
+        f"{role}\n\n"
+        "SEVERE SEMANTIC PERTURBATION — prompt v2\n"
+        "Introduce exactly ONE requested error using one minimal contiguous edit. ONLY major or critical "
+        "meaning-changing errors are acceptable. A weak edit is a failure: reject it and return skip instead "
+        "of forcing an edit.\n\n"
+        "Severity rubric (1–5):\n"
+        "- 5 = critical: reverses truth/polarity, changes a number, unit, date or named entity, or introduces "
+        "a false claim.\n"
+        "- 4 = major: substantive proposition, relation or scope error that clearly changes what the sentence "
+        "asserts.\n"
+        "- 1–3 = minor: punctuation, grammar, style/register, near-synonym or weak word-choice differences "
+        "that do not clearly change the asserted meaning. NEVER return an edit scored 1–3.\n\n"
+        "Non-negotiable rules:\n"
+        "1. Edit the target-language sentence only; apply ONE minimal contiguous edit and keep every other "
+        "character verbatim. Do not edit the context.\n"
+        f"2. Natural target-language realization: the result must be fluent, grammatical and idiomatic "
+        f"{lang_name(tgt_lang)} in isolation. No English glosses, transliteration, markup, placeholders, "
+        "brackets, explanations or line breaks.\n"
+        "3. No weak or non-semantic edits: NO punctuation-only changes; NO pro-drop subject deletion; NO "
+        "near-synonym, register, style, tense/aspect or function-word swaps; NO neutral, hedging or filler "
+        "insertions; NO edits that leave the truth of the claim essentially unchanged.\n"
+        "4. Preserve names, numbers, units and dates unless the requested operation explicitly targets them.\n"
+        "5. Reject weak edits rather than force them: if no major/critical error of the requested type exists "
+        "in the sentence, return skip=true with a short reason.\n"
+        "6. Structured severity evidence is required on every non-skip edit: severity_score (integer 1–5; 5 "
+        "for critical ops, 4 or 5 for major ops) and semantic_effect (concise phrase/sentence stating how the "
+        "asserted meaning becomes false or materially different), plus a short note.\n\n"
+        "Return a single JSON object only, with no explanation outside it."
+    )
+
+
 def build_perturb_user_prompt(
     op: str, target_sentence: str, tgt_lang: str, *, context: Any = None,
+    prompt_version: str = PERTURB_PROMPT_VERSION_V1,
 ) -> str:
     spec = LLM_OPS[op]
     context_text = _context_block(tgt_lang, context)
+    if is_v2_prompt_version(prompt_version):
+        if op not in LLM_V2_OPS:
+            raise ValueError(f"prompt version {PERTURB_PROMPT_VERSION_V2!r} has no v2 instructions for op {op!r}")
+        guidance = _v2_op_guidance_lines(op, tgt_lang)
+        return f"""{context_text}Target sentence ({lang_name(tgt_lang)}): "{target_sentence}"
+
+{guidance}
+
+Rules:
+- Edit the target sentence only; the context is context only — do not edit it.
+- Apply ONE minimal contiguous edit; keep everything else in the target sentence verbatim.
+- Output must be natural, grammatical {lang_name(tgt_lang)}, single line, non-empty and different from the target sentence.
+- Target only a major or critical meaning-changing error as defined in the prompt-v2 rubric. If the best edit
+  would be punctuation-only, grammar/style-only, a near-synonym/register swap, a pro-drop subject deletion,
+  a neutral hedge/filler, or would leave the claim essentially unchanged, return skip=true with a clear reason.
+- Never add English glosses, transliteration, markup, placeholders, brackets or explanations; never translate
+  or paraphrase the whole sentence.
+
+Return JSON object: {{"edited_sentence": "<full edited sentence or null>", "note": "<short note on what you changed or null>", "severity_score": <integer 1-5 or null>, "semantic_effect": "<how the asserted meaning changes or null>", "skip": false, "reason": null}}
+or, if no major/critical error is possible: {{"edited_sentence": null, "note": null, "severity_score": null, "semantic_effect": null, "skip": true, "reason": "<why>"}}"""
     return f"""{context_text}Target sentence ({lang_name(tgt_lang)}): "{target_sentence}"
 
 Requested error to introduce: {op} — {spec['description']}.
@@ -687,8 +938,34 @@ Return JSON object: {{"edited_sentence": "<full edited sentence or null>", "note
 or, if inapplicable: {{"edited_sentence": null, "note": null, "skip": true, "reason": "<why>"}}"""
 
 
-def build_perturb_verify_system_prompt(tgt_lang: str | None = None) -> str:
+def build_perturb_verify_system_prompt(
+    tgt_lang: str | None = None, prompt_version: str = PERTURB_VERIFY_PROMPT_VERSION,
+) -> str:
     lang_txt = f" in {lang_name(tgt_lang)}" if tgt_lang else ""
+    if is_v2_verify_prompt_version(prompt_version) or is_v2_prompt_version(prompt_version):
+        return (
+            "You are an independent professional linguist and language-quality verifier for SEVERE SEMANTIC "
+            f"PERTURBATION (prompt v2), checking one original sentence{lang_txt}, the requested single-edit "
+            "operation, optional surrounding context, and the edited sentence. Judge independently and strictly:\n"
+            "- type_ok: exactly ONE minimal contiguous edit was made with no unrelated drift; the requested "
+            "operation was actually introduced (v2 definitions: e.g. plausible_insert must add a substantive "
+            "false condition/claim, never a negation/polarity/restrictive particle or neutral filler; "
+            "mask_infill must clearly change meaning, not an antonym/weak synonym; omit_ne must delete a real "
+            "named entity, not a common word or pro-drop subject; antonym/negation/num_swap/unit_substitution/"
+            "modality_change must produce the requested semantic change).\n"
+            "- severity_ok: the edit is a MAJOR or CRITICAL meaning-changing error: critical (score 5) reverses "
+            "truth/polarity, changes a number/unit/date/entity, or introduces a false claim; major (score 4) is "
+            "a substantive proposition/relation/scope error. Reject punctuation-only, grammar/style/register/"
+            "near-synonym edits and any weak edit scored 1-3. Critical ops require severity_score 5; major ops "
+            "require severity_score 4 or 5.\n"
+            "- naturalness_ok: the edited sentence is natural, grammatical and idiomatic in the target language, "
+            "single line, with no English gloss, markup, brackets, placeholders or explanation; the context was "
+            "not edited; names/numbers/units are preserved unless the operation explicitly targets them.\n"
+            "Set valid=true ONLY if type_ok, severity_ok and naturalness_ok are ALL true; otherwise valid=false. "
+            "You MUST provide a concise non-empty reason for BOTH valid=true and valid=false (explain what "
+            "passed or which check failed). Return a single JSON object only with keys valid, reason, type_ok, "
+            "severity_ok, naturalness_ok, severity_score; no text outside it."
+        )
     return (
         "You are an independent professional linguist and language-quality verifier. "
         f"You receive one original sentence{lang_txt}, the requested single-edit perturbation "
@@ -704,9 +981,36 @@ def build_perturb_verify_system_prompt(tgt_lang: str | None = None) -> str:
 
 def build_perturb_verify_user_prompt(
     op: str, original_sentence: str, edited_sentence: str, tgt_lang: str, *, context: Any = None,
+    prompt_version: str = PERTURB_VERIFY_PROMPT_VERSION,
 ) -> str:
     spec = LLM_OPS[op]
     context_text = _context_block(tgt_lang, context)
+    if is_v2_verify_prompt_version(prompt_version) or is_v2_prompt_version(prompt_version):
+        if op not in LLM_V2_OPS:
+            raise ValueError(f"prompt version {PERTURB_VERIFY_PROMPT_VERSION_V2!r} has no v2 instructions for op {op!r}")
+        guidance = _v2_op_guidance_lines(op, tgt_lang)
+        return f"""{context_text}Target language: {lang_name(tgt_lang)}
+{guidance}
+
+Original sentence ({lang_name(tgt_lang)}): "{original_sentence}"
+Edited sentence ({lang_name(tgt_lang)}): "{edited_sentence}"
+
+Verify independently:
+- type_ok: exactly ONE minimal contiguous edit, no other drift; the requested op is genuinely introduced per
+  its prompt-v2 instruction and avoid-list (not punctuation-only, not pro-drop subject deletion, not a
+  near-synonym/register/style swap, not a neutral/polarity/restrictive plausible_insert, not a weak/unrelated
+  mask_infill, omit_ne deletes a real named entity).
+- severity_ok: major/critical meaning change (smallest accepted severity_score 5 for critical ops, 4 for major
+  ops; scores 1-3 are weak and MUST be rejected); the sentence's asserted meaning must become false or
+  substantively different, not merely more awkward or stylistically different.
+- naturalness_ok: edited sentence is natural, grammatical, idiomatic {lang_name(tgt_lang)}, single line, no
+  English gloss/markup/brackets/placeholders/explanation; the context is context only; names/numbers/units are
+  preserved unless the operation explicitly targets them.
+
+Set valid=true only if type_ok AND severity_ok AND naturalness_ok are all true; otherwise valid=false. Always
+write a concise non-empty reason (for valid=true AND valid=false). Return JSON object:
+{{"valid": true, "reason": "<why it passes>", "type_ok": true, "severity_ok": true, "naturalness_ok": true, "severity_score": 5}}
+or: {{"valid": false, "reason": "<which check failed and why>", "type_ok": false, "severity_ok": false, "naturalness_ok": true, "severity_score": 2}}"""
     return f"""{context_text}Target language: {lang_name(tgt_lang)}
 Requested edit: {op} — {spec['description']}.
 Instruction: {spec['instruction']}
@@ -758,20 +1062,54 @@ def select_op_sentences(
     return {op: order[i % len(order)].text for i, op in enumerate(ops)}
 
 
+def _validate_v2_severity_evidence(op: str, payload: dict[str, Any]) -> tuple[bool, list[str], dict[str, Any]]:
+    """Validate prompt-v2 structured severity evidence (score 1-5 + semantic_effect)."""
+    problems: list[str] = []
+    score = payload.get("severity_score")
+    if not isinstance(score, int) or isinstance(score, bool) or not (1 <= score <= 5):
+        problems.append(f"v2 requires integer severity_score 1-5, got {score!r}")
+        score = None
+    else:
+        min_score = min_severity_score_for_op(op)
+        if score < min_score:
+            problems.append(
+                f"v2 rejects weak/minor edit for {op}: severity_score {score} < required {min_score} "
+                f"({LLM_OPS[op]['severity']} minimum; 1-3 style/grammar-only edits are not allowed)"
+            )
+    effect = payload.get("semantic_effect")
+    if not isinstance(effect, str) or not effect.strip():
+        problems.append("v2 requires a non-empty semantic_effect describing how the meaning changes")
+        effect_norm = ""
+    else:
+        effect_norm = effect.strip()[:500]
+    out: dict[str, Any] = {}
+    if score is not None:
+        out["severity_score"] = int(score)
+    if effect_norm:
+        out["semantic_effect"] = effect_norm
+    return len(problems) == 0, problems, out
+
+
 def validate_llm_perturb_payload(
     op: str, orig_sentence: str, payload: dict[str, Any], *, enforce_qc: bool = True,
+    prompt_version: str = PERTURB_PROMPT_VERSION_V1,
 ) -> tuple[bool, Any, dict[str, Any]]:
     """Validate a perturber JSON payload. For backend validators use (ok, problems).
 
     Returns QC metadata in `info` (`similarity`, `levenshtein_ratio`, `max_levenshtein_ratio`,
     `sentence_words`, `edit_shape`, `qc_checks`, ...). `enforce_qc=False` is only for legacy replay of
     rows created before the MetaDocEval-inspired shape/threshold/single-hunk QC existed (classic/anchored
-    archived replay compatibility); the triplet tier always enforces it.
+    archived replay compatibility); the triplet tier always enforces it. For prompt v2
+    (`prompt_version=perturb-v2-severe`) the payload must additionally carry a major/critical
+    `severity_score` and a non-empty `semantic_effect`; prompt v1 behavior is unchanged.
     """
     if op not in LLM_OPS:
         return False, [f"unknown op {op!r}"], {}
     if not isinstance(payload, dict):
         return False, ["payload is not a JSON object"], {}
+    v2 = is_v2_prompt_version(prompt_version)
+    if v2 and op not in LLM_V2_OPS:
+        return False, [f"prompt version {PERTURB_PROMPT_VERSION_V2!r} does not support op {op!r}"], {}
     if payload.get("skip") is True:
         reason = str(payload.get("reason") or "").strip()
         if not reason:
@@ -787,11 +1125,26 @@ def validate_llm_perturb_payload(
     out = dict(info or {})
     out.update({"skip": False, "edited_sentence": str(payload.get("edited_sentence")).strip(),
                 "note": str(payload.get("note") or "")[:500]})
+    if v2:
+        ok_sev, sev_problems, sev_info = _validate_v2_severity_evidence(op, payload)
+        if not ok_sev:
+            return False, sev_problems, {"skip": False}
+        out.update(sev_info)
     return True, [], out
 
 
-def validate_perturb_verify_payload(payload: Any) -> tuple[bool, Any, dict[str, Any]]:
-    """Validate the second-pass verifier JSON payload: {"valid": bool, "reason": str}."""
+def validate_perturb_verify_payload(
+    payload: Any, *, prompt_version: str = PERTURB_VERIFY_PROMPT_VERSION, op: str | None = None,
+) -> tuple[bool, Any, dict[str, Any]]:
+    """Validate the second-pass verifier JSON payload.
+
+    v1 (`perturb-verify-v1`): {"valid": bool, "reason": str|null}; valid=false requires a non-empty
+    reason (legacy compatibility). v2 (`perturb-verify-v2`): requires a NON-EMPTY reason for BOTH
+    valid=true and valid=false, plus structured type_ok/severity_ok/naturalness_ok/severity_score
+    verdicts; valid=true is only accepted when all three checks pass and the score meets the op's
+    major/critical minimum, so type/severity/naturalness failures reject the candidate.
+    """
+    v2 = is_v2_verify_prompt_version(prompt_version) or is_v2_prompt_version(prompt_version)
     if not isinstance(payload, dict):
         return False, ["verifier payload is not a JSON object"], {}
     valid = payload.get("valid")
@@ -804,6 +1157,49 @@ def validate_perturb_verify_payload(payload: Any) -> tuple[bool, Any, dict[str, 
         reason = ""
     if not isinstance(reason, str):
         return False, ["verifier reason must be a string or null"], {}
+    if v2:
+        problems: list[str] = []
+        if not reason.strip():
+            problems.append("verifier v2 requires a non-empty reason for both valid=true and valid=false")
+        flags: dict[str, bool] = {}
+        for key in ("type_ok", "severity_ok", "naturalness_ok"):
+            val = payload.get(key)
+            if not isinstance(val, bool):
+                problems.append(f"verifier v2 requires boolean {key}, got {val!r}")
+            else:
+                flags[key] = val
+        score = payload.get("severity_score")
+        if not isinstance(score, int) or isinstance(score, bool) or not (1 <= score <= 5):
+            problems.append(f"verifier v2 requires integer severity_score 1-5, got {score!r}")
+            score = None
+        if problems:
+            return False, problems, {}
+        assert score is not None
+        min_score = min_severity_score_for_op(op) if op in LLM_OPS else 4
+        all_ok = all(flags.values())
+        if valid:
+            if not all_ok:
+                problems.append(
+                    "verifier v2 valid=true inconsistent with failed check(s): "
+                    + ", ".join(k for k, v in flags.items() if not v)
+                )
+            if score < min_score:
+                problems.append(
+                    f"verifier v2 rejects valid=true with severity_score {score} < required {min_score}"
+                )
+            if problems:
+                return False, problems, {}
+        else:
+            if all_ok and score >= min_score:
+                problems.append(
+                    "verifier v2 valid=false inconsistent with all checks true and sufficient severity_score"
+                )
+                return False, problems, {}
+        return True, [], {
+            "valid": valid, "reason": reason.strip()[:500],
+            "type_ok": flags["type_ok"], "severity_ok": flags["severity_ok"],
+            "naturalness_ok": flags["naturalness_ok"], "severity_score": int(score),
+        }
     if not valid and not reason.strip():
         return False, ["verifier valid=false requires a non-empty reason"], {}
     return True, [], {"valid": valid, "reason": reason[:500]}

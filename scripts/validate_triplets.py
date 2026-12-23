@@ -72,10 +72,18 @@ from synth_mqm.improve import is_eligible_better_row  # noqa: E402
 from synth_mqm.llm import load_env  # noqa: E402
 from synth_mqm.llm_perturb import (  # noqa: E402
     LLM_OPS,
+    LLM_V2_OPS,
+    PERTURB_PROMPT_VERSION_V1,
+    PERTURB_PROMPT_VERSION_V2,
     PERTURB_QC_VERSION,
     PERTURB_VERIFY_PROMPT_VERSION,
+    PERTURB_VERIFY_PROMPT_VERSION_V2,
+    is_v2_prompt_version,
     llm_edit_region,
+    min_severity_score_for_op,
     validate_llm_perturb_payload,
+    validate_perturb_verify_payload,
+    verify_prompt_version_for,
 )
 from synth_mqm.llm_perturb import levenshtein_ratio as llm_levenshtein_ratio  # noqa: E402
 from synth_mqm.perturb import (  # noqa: E402
@@ -91,7 +99,6 @@ from synth_mqm.perturb import (  # noqa: E402
     strict_ne_swap_problems,
     word_count,
 )
-from synth_mqm.pipeline import PERTURB_PROMPT_VERSION  # noqa: E402
 from synth_mqm.rtt_perturb import (  # noqa: E402
     RTT_ALLOWED_HOPS,
     RTT_TYPES,
@@ -1204,6 +1211,7 @@ def _check_llm_row_replay(
         return [f"{rid}: annotations.llm missing"]
     if not pv_perturb or llm.get("prompt_version") != pv_perturb:
         problems.append(f"{rid}: annotations.llm.prompt_version {llm.get('prompt_version')!r} != {pv_perturb!r}")
+    is_v2 = is_v2_prompt_version(pv_perturb)
     edits = llm.get("edits")
     if not isinstance(edits, list):
         return problems + [f"{rid}: annotations.llm.edits missing"]
@@ -1256,13 +1264,16 @@ def _check_llm_row_replay(
             "note": edit.get("note") if isinstance(edit.get("note"), str) else None,
             "skip": False, "reason": None,
         }
+        if is_v2:
+            payload["severity_score"] = edit.get("severity_score")
+            payload["semantic_effect"] = edit.get("semantic_effect")
         qc_edit = edit.get("qc")
         verifier_edit = edit.get("verifier")
         # Legacy prior-task rows (config `verify` key absent) may omit the new QC/verifier metadata.
         # Explicit `verify: false` still requires all QC fields/metadata but forbids verifier fields/calls.
         legacy_no_qc = (not verify_explicit) and qc_edit is None and verifier_edit is None
         ok, probs, info = validate_llm_perturb_payload(
-            raw_op, orig_sent, payload, enforce_qc=not legacy_no_qc,
+            raw_op, orig_sent, payload, enforce_qc=not legacy_no_qc, prompt_version=pv_perturb or PERTURB_PROMPT_VERSION_V1,
         )
         if not ok:
             problems.append(f"{rid}: LLM edit[{i}] is not a valid single-edit payload: {probs}")
@@ -1271,6 +1282,20 @@ def _check_llm_row_replay(
             problems.append(f"{rid}: LLM edit[{i}] edited_sentence is not normalized/stripped")
         if edit.get("similarity") != info.get("similarity"):
             problems.append(f"{rid}: LLM edit[{i}].similarity {edit.get('similarity')!r} != {info.get('similarity')!r}")
+        if is_v2:
+            if edit.get("severity_score") != info.get("severity_score"):
+                problems.append(
+                    f"{rid}: LLM edit[{i}].severity_score {edit.get('severity_score')!r} != "
+                    f"recomputed {info.get('severity_score')!r}"
+                )
+            if edit.get("semantic_effect") != info.get("semantic_effect"):
+                problems.append(f"{rid}: LLM edit[{i}].semantic_effect != recomputed/normalized value")
+            err_note = str((errors[i] or {}).get("note") or "") if i < len(errors) and isinstance(errors[i], dict) else ""
+            sev_note = f"severity {info.get('severity_score')}/5"
+            if sev_note not in err_note or "| effect:" not in err_note:
+                problems.append(
+                    f"{rid}: LLM error[{i}].note missing v2 severity/effect evidence ({sev_note!r} / '| effect:')"
+                )
         if qc_edit is not None or verify_explicit:
             if not isinstance(qc_edit, dict):
                 problems.append(f"{rid}: LLM edit[{i}].qc missing/invalid")
@@ -1301,6 +1326,8 @@ def _check_llm_row_replay(
                 problems.append(f"{rid}: LLM edit[{i}].verifier missing when verify=true")
             else:
                 exp_vkeys = {"provider", "model", "request_id", "cached", "valid", "reason"}
+                if is_v2:
+                    exp_vkeys |= {"type_ok", "severity_ok", "naturalness_ok", "severity_score"}
                 if set(verifier_edit) != exp_vkeys:
                     problems.append(
                         f"{rid}: LLM edit[{i}].verifier keys {sorted(verifier_edit)} != expected {sorted(exp_vkeys)}"
@@ -1316,6 +1343,33 @@ def _check_llm_row_replay(
                     problems.append(f"{rid}: LLM edit[{i}].verifier.cached must be boolean")
                 if not isinstance(verifier_edit.get("reason"), str):
                     problems.append(f"{rid}: LLM edit[{i}].verifier.reason must be a string")
+                if is_v2:
+                    if not str(verifier_edit.get("reason") or "").strip():
+                        problems.append(
+                            f"{rid}: LLM edit[{i}].verifier.reason must be non-empty for v2 (valid=true)"
+                        )
+                    for fk in ("type_ok", "severity_ok", "naturalness_ok", "severity_score"):
+                        if fk not in verifier_edit:
+                            problems.append(f"{rid}: LLM edit[{i}].verifier.{fk} missing")
+                    vok_chk, vprobs_chk, _ = validate_perturb_verify_payload(
+                        {
+                            "valid": verifier_edit.get("valid"),
+                            "reason": verifier_edit.get("reason"),
+                            "type_ok": verifier_edit.get("type_ok"),
+                            "severity_ok": verifier_edit.get("severity_ok"),
+                            "naturalness_ok": verifier_edit.get("naturalness_ok"),
+                            "severity_score": verifier_edit.get("severity_score"),
+                        },
+                        prompt_version=PERTURB_VERIFY_PROMPT_VERSION_V2, op=raw_op,
+                    )
+                    if not vok_chk:
+                        problems.append(f"{rid}: LLM edit[{i}].verifier failed v2 checks: {vprobs_chk}")
+                    vs = verifier_edit.get("severity_score")
+                    if not isinstance(vs, int) or isinstance(vs, bool) or vs < min_severity_score_for_op(raw_op):
+                        problems.append(
+                            f"{rid}: LLM edit[{i}].verifier.severity_score must be >= "
+                            f"{min_severity_score_for_op(raw_op)} for {raw_op}"
+                        )
                 gen_rid_exp = str((edit.get("provenance") or {}).get("request_id") or "")
                 if verifier_edit.get("request_id") != f"{gen_rid_exp}:verify":
                     problems.append(
@@ -1429,12 +1483,14 @@ def _check_llm_row_replay(
             exp_shapes = {o: str(LLM_OPS[o].get("edit_shape") or "any") for o in raw_ops}
             if qc_summary.get("edit_shapes") != exp_shapes:
                 problems.append(f"{rid}: quality_control.edit_shapes != per-op LLM_OPS edit shapes")
-            exp_pv = pv_perturb or PERTURB_PROMPT_VERSION
+            exp_pv = pv_perturb or PERTURB_PROMPT_VERSION_V1
             if qc_summary.get("prompt_version") != exp_pv:
                 problems.append(
                     f"{rid}: quality_control.prompt_version {qc_summary.get('prompt_version')!r} != {exp_pv!r}"
                 )
-            exp_pv_verify = (pv_perturb_verify or PERTURB_VERIFY_PROMPT_VERSION) if llm_verify else None
+            exp_pv_verify = (
+                pv_perturb_verify or verify_prompt_version_for(exp_pv)
+            ) if llm_verify else None
             if qc_summary.get("verify_prompt_version") != exp_pv_verify:
                 problems.append(f"{rid}: quality_control.verify_prompt_version mismatch")
             if llm.get("verify_prompt_version") != exp_pv_verify:
@@ -2157,14 +2213,27 @@ def validate(dataset_dir: Path) -> list[str]:
     llm_strength_cfg: dict[str, dict[str, Any]] | None = None
     llm_base_tier = "better"
     llm_base_tier_explicit = False
+    llm_prompt_version_id = "v1"
     if lcfg is not None:
         if not isinstance(lcfg, dict):
             errors.append("manifest config.llm_perturbation must be an object")
             lcfg = {}
         else:
-            bad_lkeys = sorted(set(lcfg) - {"enabled", "counts", "strength_tiers", "ops", "seed", "verify", "base_tier"})
+            bad_lkeys = sorted(
+                set(lcfg) - {"enabled", "counts", "strength_tiers", "ops", "seed", "verify", "base_tier",
+                             "prompt_version"}
+            )
             if bad_lkeys:
                 errors.append(f"manifest config.llm_perturbation has unknown key(s): {bad_lkeys}")
+            if "prompt_version" in lcfg:
+                pv_raw = lcfg.get("prompt_version")
+                if pv_raw not in ("v1", "v2"):
+                    errors.append(
+                        f"manifest config.llm_perturbation.prompt_version invalid: {pv_raw!r} "
+                        "(allowed: 'v1', 'v2')"
+                    )
+                else:
+                    llm_prompt_version_id = str(pv_raw)
             llm_base_tier_explicit = "base_tier" in lcfg
             if llm_base_tier_explicit:
                 bt_raw = lcfg.get("base_tier")
@@ -2204,6 +2273,14 @@ def validate(dataset_dir: Path) -> list[str]:
                     for op in llm_ops_cfg:
                         if op not in LLM_OPS:
                             errors.append(f"manifest config.llm_perturbation.ops unknown LLM op {op!r}")
+                    if llm_prompt_version_id == "v2":
+                        bad_v2 = [op for op in llm_ops_cfg if op not in LLM_V2_OPS]
+                        if bad_v2:
+                            errors.append(
+                                "manifest config.llm_perturbation.ops uses prompt_version 'v2' "
+                                f"({PERTURB_PROMPT_VERSION_V2}) with unsupported op(s): {bad_v2}; "
+                                f"allowed: {list(LLM_V2_OPS)}"
+                            )
             if lcfg.get("seed") is not None and (
                 not isinstance(lcfg.get("seed"), int) or isinstance(lcfg.get("seed"), bool)
             ):
@@ -2421,21 +2498,40 @@ def validate(dataset_dir: Path) -> list[str]:
     pv_cfg = manifest.get("prompt_versions") or {}
     pv_perturb = str(pv_cfg.get("perturb") or "")
     pv_perturb_verify = str(pv_cfg.get("perturb_verify") or "")
+    expected_pv_perturb = (
+        PERTURB_PROMPT_VERSION_V2 if llm_prompt_version_id == "v2" else PERTURB_PROMPT_VERSION_V1
+    )
+    expected_pv_perturb_verify = (
+        PERTURB_VERIFY_PROMPT_VERSION_V2 if expected_pv_perturb == PERTURB_PROMPT_VERSION_V2
+        else PERTURB_VERIFY_PROMPT_VERSION
+    )
+    allowed_pv_perturb = (PERTURB_PROMPT_VERSION_V1, PERTURB_PROMPT_VERSION_V2)
     if new_llm_schema:
-        if pv_perturb != PERTURB_PROMPT_VERSION:
+        if pv_perturb != expected_pv_perturb:
             errors.append(
-                f"manifest prompt_versions.perturb {pv_perturb!r} != {PERTURB_PROMPT_VERSION!r}"
+                f"manifest prompt_versions.perturb {pv_perturb!r} != {expected_pv_perturb!r} "
+                f"(config.llm_perturbation.prompt_version={llm_prompt_version_id!r})"
             )
-    elif pv_perturb and pv_perturb != PERTURB_PROMPT_VERSION:
-        errors.append(f"manifest prompt_versions.perturb {pv_perturb!r} != {PERTURB_PROMPT_VERSION!r}")
-    if llm_verify_explicit:
-        if pv_perturb_verify != PERTURB_VERIFY_PROMPT_VERSION:
-            errors.append(
-                f"manifest prompt_versions.perturb_verify {pv_perturb_verify!r} != {PERTURB_VERIFY_PROMPT_VERSION!r}"
-            )
-    elif pv_perturb_verify and pv_perturb_verify != PERTURB_VERIFY_PROMPT_VERSION:
+    elif pv_perturb and pv_perturb not in allowed_pv_perturb:
         errors.append(
-            f"manifest prompt_versions.perturb_verify {pv_perturb_verify!r} != {PERTURB_VERIFY_PROMPT_VERSION!r}"
+            f"manifest prompt_versions.perturb {pv_perturb!r} not in allowed {sorted(allowed_pv_perturb)}"
+        )
+    if llm_verify_explicit:
+        if pv_perturb_verify != expected_pv_perturb_verify:
+            errors.append(
+                f"manifest prompt_versions.perturb_verify {pv_perturb_verify!r} != "
+                f"{expected_pv_perturb_verify!r}"
+            )
+    elif pv_perturb_verify and pv_perturb_verify != verify_prompt_version_for(pv_perturb or expected_pv_perturb):
+        errors.append(
+            f"manifest prompt_versions.perturb_verify {pv_perturb_verify!r} != "
+            f"{verify_prompt_version_for(pv_perturb or expected_pv_perturb)!r}"
+        )
+    if pv_perturb == PERTURB_PROMPT_VERSION_V2 and pv_perturb_verify not in (
+        "", PERTURB_VERIFY_PROMPT_VERSION_V2
+    ):
+        errors.append(
+            "manifest prompt_versions: perturb-v2-severe requires perturb_verify='perturb-verify-v2'"
         )
     ecfg = cfg.get("evaluation")
     if ecfg is not None:
