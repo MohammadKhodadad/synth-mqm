@@ -219,7 +219,7 @@ synth-mqm/
 │  ├─ cx.py            # CX corpus download/reconstruct helpers (acquisition)
 │  ├─ reader.py        # HTML reader for dataset folders and legacy pilot folders
 │  └─ render.py        # draft "score at the end" rendering
-├── configs/                                      # pipeline configs (anchored-en.json; triplets-8lang.json = v2 typed RTT: types/hops/low_resource/max_attempts_per_row; triplets-8lang-5docs-v1.json = v1 snapshot; pilot100.json = 100-anchor x 8-language base-corpus seed pool; triplets-8lang-pilot100.json = master pilot triplet config)
+├── configs/                                      # pipeline configs (anchored-en.json; triplets-8lang.json = v2 typed RTT: types/hops/low_resource/max_attempts_per_row; triplets-8lang-5docs-v1.json = v1 snapshot; pilot100.json = 100-anchor x 8-language base-corpus seed pool; pilot1000.json = 1,000-anchor x 8-language (8,000-doc) base-corpus seed pool; triplets-8lang-pilot100.json = master pilot triplet config)
 ├─ scripts/
 │  ├─ run_pilot.py             # acquire/filter CX docs (stage 1; pilot)
 │  ├─ run_pilot_base.py        # base-corpus pilot runner/resume (Wikipedia-only, no LLM calls; flushed progress + JSONL heartbeat logs)
@@ -239,6 +239,16 @@ synth-mqm/
 ├─ research/                   # 01-06 research notes + reviews/ (agent reviews) + build report
 ├── tests/                      # pytest suite (validators, llm/cache/cost, topics golden, e2e replay, triplets, groups/subsets, typed RTT single/multi-hop/low-resource/composite, counts-mode negatives, strength tiers, build checkpoint/progress, LLM perturbations, sampled triplet + direct RTT-type + perturbation-tier evaluation, judged-pairs export; 194 tests)
 └─ data/                       # git-ignored: raw dumps, pilot artifacts, caches, datasets/
+```
+
+**Base-corpus pilot configs:** `configs/pilot100.json` (100 anchors × 8 languages = 800 docs; 10 topics × 20 candidates) and `configs/pilot1000.json` (1,000 anchors × 8 languages = 8,000 docs; 10 topics × 150 curated, API-validated English Wikipedia candidate titles = 1,500; 100 anchors/topic). Acquisition uses the Wikipedia MediaWiki API only (zero LLM/paid calls); resume-safe raw cache + checkpoints. Server run (from the repo root; same command resumes after interruption):
+
+```powershell
+$env:PYTHONUNBUFFERED = "1"
+uv run python scripts/run_pilot_base.py --config configs/pilot1000.json --run-id pilot1000-server-1
+# output: data/base_corpus/pilot1000  |  logs: data/cache/pilot1000/logs/{progress.jsonl,console.log,stages/}
+# checkpoints: data/cache/pilot1000/checkpoints  |  raw cache (shared): data/raw/wikipedia_pages
+# overrides: --out-dir, --log-dir, --progress-file, --console-log, --checkpoint-dir, --raw-cache-dir, --heartbeat-sec, --offline
 ```
 
 ## Research & reviews
