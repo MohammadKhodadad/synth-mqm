@@ -19,7 +19,14 @@
   Lock SHA256 `92ca6af0afb67fc82bba66c789ba6afd190529a1f928ede9e6a24511761ed020`.
 
 ## Independent review (quality-controller)
-- Pending.
+- QC VERDICT: APPROVED for `245f188`. No P0/P1/P2 findings. Offline Argos
+  and pilot runner checks: 39 passed. Ruff on changed Python, lock, CLI help,
+  digest coverage, ignore rules and diff checks passed.
 
 ## Final verification
-- Pending.
+- Fresh `git clone --no-local` at `245f188f495a4fc7789571cab4fd02c42ac68b59`,
+  no data or secrets. Copied template only; `git check-ignore .env`,
+  `uv sync --locked` and both help commands passed. With UV_OFFLINE=1,
+  `uv run pytest -q --tb=short --basetemp=.test-tmp -o faulthandler_timeout=90`:
+  261 passed, 1 skipped (git-ignored local replay/pilot fixture), 255.39 s.
+  No production dataset or paid API run. Final implementation QC approved.
