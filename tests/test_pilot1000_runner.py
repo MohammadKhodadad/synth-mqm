@@ -1,4 +1,4 @@
-"""Offline tests for the generic config-driven pipeline orchestrator (``scripts/run_pipeline.py``).
+"""Offline tests for the generic config-driven pipeline orchestrator (``main.py``).
 
 No network / live OpenAI / live Argos calls: a fake MediaWiki session feeds the real base-corpus
 stage, a fake prompt-v2 LLM backend (optionally with a response cache + per-call cost) feeds the
@@ -390,7 +390,7 @@ def test_orchestrator_config_validation_rejects_unsupported_settings(tmp_path):
 
 def test_help_lists_generic_options():
     proc = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "scripts" / "run_pipeline.py"), "--help"],
+        [sys.executable, str(REPO_ROOT / "main.py"), "--help"],
         capture_output=True, text=True, timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
@@ -761,7 +761,32 @@ def test_count_change_extension_semantics_and_output_protection(tmp_path):
     assert orchestrator.validate_pilot_output(out_d) == []
 
 
-def test_cli_offline_run_with_preseeded_base_reuses_base_and_skips_better(tmp_path):
+@pytest.mark.parametrize("launcher", [[REPO_ROOT / "main.py", "base"], [REPO_ROOT / "scripts" / "run_pilot_base.py"]])
+def test_base_cli_offline_from_other_directory(tmp_path, launcher):
+    cfg_path = _write_config(tmp_path, _tiny_raw_config())
+    cfg = orchestrator.load_orchestrator_config(cfg_path, repo_root=tmp_path)["base_cfg"]
+    _write_config(tmp_path, cfg, "base.json")
+    seed = base_corpus.run_base_corpus(
+        cfg, root=tmp_path, raw_cache_dir=tmp_path / "raw", session=_make_base_session(),
+        echo=False, start_ticker=False, run_id="preseed",
+    )
+    assert seed["complete"]
+    cmd = [sys.executable, *launcher, "--offline", "--quiet", "--config"]
+    bad = subprocess.run([*cmd, "absent.json"], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert bad.returncode == 2 and "[pilot100] ERROR:" in bad.stderr
+    proc = subprocess.run(
+        [*cmd, "base.json", "--raw-cache-dir", "raw", "--out-dir", "cached", "--log-dir", "cached-logs",
+         "--checkpoint-dir", "cached-checkpoints", "--run-id", "cached-run"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "[pilot100] FINAL status=complete" in proc.stdout
+    assert "cost_usd=0.0 llm_calls=0" in proc.stdout
+    assert (tmp_path / "cached" / "documents.jsonl").read_bytes() == (Path(seed["output_dir"]) / "documents.jsonl").read_bytes()
+
+
+@pytest.mark.parametrize("launcher", [REPO_ROOT / "main.py", REPO_ROOT / "scripts" / "run_pipeline.py"])
+def test_cli_offline_run_with_preseeded_base_reuses_base_and_skips_better(tmp_path, launcher):
     """Exercise the single CLI command end-to-end offline: base reused, LLM/RTT skipped, deterministic+finalize run."""
     raw = _tiny_raw_config()
     raw["rtt_perturbation"]["enabled"] = False
@@ -774,7 +799,7 @@ def test_cli_offline_run_with_preseeded_base_reuses_base_and_skips_better(tmp_pa
     )
     assert base_res["complete"] and base_res["validation"]["ok"]
     args = [
-        sys.executable, str(REPO_ROOT / "scripts" / "run_pipeline.py"),
+        sys.executable, str(launcher),
         "--config", str(cfg_path), "--run-id", "cli-run", "--no-llm",
         "--out-dir", str(tmp_path / "out_cli"), "--base-out-dir", str(tmp_path / "base"),
         "--raw-cache-dir", str(tmp_path / "raw"), "--log-dir", str(tmp_path / "logs_cli"),
@@ -785,7 +810,7 @@ def test_cli_offline_run_with_preseeded_base_reuses_base_and_skips_better(tmp_pa
         "--argos-packages-dir", str(tmp_path / "argos"), "--export-dir", str(tmp_path / "exports_cli"),
         "--offline", "--quiet", "--progress-tick-seconds", "0", "--heartbeat-sec", "0.25",
     ]
-    proc = subprocess.run(args, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=180)
+    proc = subprocess.run(args, cwd=tmp_path, capture_output=True, text=True, timeout=180)
     assert proc.returncode == 0, proc.stderr[-2000:]
     assert "[pipeline] FINAL status=completed" in proc.stdout
     out = tmp_path / "out_cli"
@@ -1329,7 +1354,7 @@ def test_cli_unknown_model_rejected_preflight_before_stages(tmp_path):
     raw = _tiny_raw_config()
     cfg_path = _write_config(tmp_path, raw, "cli_bad_model.json")
     args = [
-        sys.executable, str(REPO_ROOT / "scripts" / "run_pipeline.py"),
+        sys.executable, str(REPO_ROOT / "main.py"),
         "--config", str(cfg_path), "--run-id", "cli-bad-model", "--model", "definitely-unpriced-model",
         "--out-dir", str(tmp_path / "out_bad"), "--base-out-dir", str(tmp_path / "base_bad"),
         "--log-dir", str(tmp_path / "logs_bad"), "--run-dir", str(tmp_path / "runs_bad"),

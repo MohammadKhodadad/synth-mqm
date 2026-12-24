@@ -5,6 +5,8 @@ description = "Synthetic long-text translation dataset builder from Wikipedia Co
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "argostranslate==1.11.0",
+    "minisbd==0.9.5",
     "openai>=1.60",
     "python-dotenv>=1.0",
     "requests>=2.31",

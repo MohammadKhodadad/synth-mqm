@@ -9,7 +9,7 @@ deterministic filters/rejections, and emits a pending-audit negative row whose e
 replayable from ``base_text`` via ``segment_start``/``segment_end`` and
 ``back_translated_sentence``.
 
-Argos Translate is an optional runtime dependency: it is imported lazily only when the tier is
+Argos Translate is imported lazily only when the tier is
 enabled with a positive count and no translator is injected (tests use a fake translator). No
 network calls happen here once the models are installed; translations are cached on disk under
 ``data/cache/rtt`` keyed by provider/direction/text/installed model versions.
@@ -1061,28 +1061,32 @@ class RttTranslationCache:
 class ArgosTranslator:
     """Lazy local Argos Translate adapter.
 
-    ``argostranslate`` is imported only when this class is instantiated. The default package
-    directory is the repository-local cache ``data/cache/argos/packages`` unless
-    ``ARGOS_PACKAGES_DIR`` is already set in the environment.
+    ``argostranslate`` is imported only when this class is instantiated. An explicit package
+    directory takes precedence over Argos's process-wide settings.
     """
 
     provider = RTT_PROVIDER
 
     def __init__(self, *, packages_dir: Path | str | None = None):
-        if packages_dir is not None:
-            os.environ.setdefault("ARGOS_PACKAGES_DIR", str(packages_dir))
         # Argos 1.9 packages ship legacy Stanza tokenizers that current PyTorch releases refuse to
-        # unpickle with weights_only=True; MiniSBD is a lightweight ONNX sentence splitter that works.
-        os.environ.setdefault("ARGOS_CHUNK_TYPE", "MINISBD")
+        # unpickle. Set MiniSBD before importing translate: spaCy mode downloads models on import.
         try:
             from argostranslate import package as argos_package
+            from argostranslate import settings
+
+            settings.chunk_type = settings.ChunkType.MINISBD
+            settings.model_provider = settings.ModelProvider.OPENNMT
+            if packages_dir is not None:
+                directory = Path(packages_dir).resolve()
+                directory.mkdir(parents=True, exist_ok=True)
+                settings.package_dirs = [directory]
             from argostranslate import translate as argos_translate
+
+            argos_translate.get_installed_languages.cache_clear()
+            argos_translate.installed_translates.clear()
         except Exception as exc:  # noqa: BLE001
             raise RttProviderError(
-                "rtt_perturbation provider 'argos' requires the optional local 'argostranslate' package. "
-                "Run the build with `uv run --with argostranslate synth-mqm build-triplets ...` (or install "
-                "argostranslate in the environment) and install the required en<->xx Argos language packs "
-                "(packages are read from ARGOS_PACKAGES_DIR, default data/cache/argos/packages)."
+                f"Cannot initialize local Argos Translate; run `uv sync --locked`: {exc}"
             ) from exc
         self._package = argos_package
         self._translate = argos_translate
@@ -1090,6 +1094,19 @@ class ArgosTranslator:
         self._versions: dict[str, str] | None = None
         self._recent_packages: dict[str, None] = {}
         self.max_loaded_models = ARGOS_MAX_LOADED_MODELS
+
+    def prepare(self, packages: Path, languages: set[str], *, offline: bool) -> None:
+        from .argos_models import ensure_packs, ensure_splitter
+
+        ensure_packs(packages, languages, offline=offline)
+        self._translate.get_installed_languages()
+        # Give MiniSBD absolute filenames instead of language codes so even a later cache
+        # deletion cannot trigger a network download inside lazy_detector().
+        for tr in self._installed_package_translations().values():
+            if tr.pkg.from_code in languages and tr.pkg.to_code in languages:
+                splitter = tr.sentencizer
+                if not Path(splitter.lang).is_absolute():
+                    splitter.lang = str(ensure_splitter(packages.parent / "minisbd", splitter.lang, offline=offline))
 
     def installed_versions(self) -> dict[str, str]:
         if self._versions is None:

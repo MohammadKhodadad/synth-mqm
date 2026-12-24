@@ -6,14 +6,15 @@ generic and not named after any particular corpus size).
 ## Files
 
 - `synth_mqm/base_corpus.py` — small hook to accept the orchestrator's injected `RunProgress` (single ticker/writer) and skip closing it.
-- `scripts/run_pipeline.py` — single CLI entry point (`--config <master.json> [--run-id ...]`, `--help`).
+- repo-root `main.py` — delegates to `synth_mqm/pipeline_cli.py` for full runs (`--config <master.json> [--run-id ...]`) or acquisition only (`base --config configs/pilot100.json`). The legacy `scripts/run_pipeline.py` and `scripts/run_pilot_base.py` launch the same respective commands.
 - `synth_mqm/orchestrator.py` — config validation, stage runners, shared progress wrapper,
-  hashed unit checkpoints, per-doc RTT journal, human-only finalizer and offline validator.
+  hashed unit checkpoints, per-doc RTT journal and human-only finalizer.
+- `synth_mqm/pilot_validation.py` — offline `validate_pilot_output` (also exposed through `orchestrator`), sharing metadata and file checks via `pilot_contract.py`. Row checks use the packaged `synth_mqm/validate_triplets.py`; `scripts/validate_triplets.py` remains a compatibility launcher for stock datasets.
 - `synth_mqm/budget.py` — shared `BudgetGuard` (moved out of `scripts/rerun_llm_perturb.py`,
   which now imports it).
 - `configs/triplets-8lang-pilot1000.json` — self-contained example master config (base acquisition
-  fields + `paths`/`logging`/`pilot` orchestration fields); `configs/pilot1000.json` and all other
-  configs remain unchanged and valid.
+  fields + `paths`/`logging`/`pilot` orchestration fields); `configs/pilot1000.json` remains as the
+  seed/reference base-corpus config and all other configs remain unchanged and valid.
 - `tests/test_pilot1000_runner.py` — offline mocked tiny-config tests (base acquisition with a fake
   MediaWiki session, fake prompt-v2 LLM backend with response cache/cost, shared fake Argos
   translator; no network, no paid calls, no real Argos run).
@@ -21,7 +22,7 @@ generic and not named after any particular corpus size).
 ## One command
 
 ```bash
-uv run python scripts/run_pipeline.py --config configs/triplets-8lang-pilot1000.json --run-id pilot1000-server-1
+uv run python main.py --config configs/triplets-8lang-pilot1000.json --run-id pilot1000-server-1
 ```
 
 All counts/tiers/ops/prompt version/verify flags/budgets/time cap/output paths/run id come from the
@@ -83,8 +84,13 @@ Stage order: `base` -> `convert` -> `better` -> `deterministic` -> `llm` -> `rtt
   finalization still produces a valid dataset with recorded shortfall. Checkpoint key includes LLM
   stage config + base/deterministic row fingerprints (+ replay fixture hash) and backend/model;
   LLM response cache (content-addressed by request id) is reused across runs/config changes.
-- **rtt**: `build_rtt_rows` is invoked per document (selection/typed/legacy configs) with one shared
-  lazy translator (local Argos or injected fake) and per-document atomic checkpoints under
+- **rtt**: For active local RTT, `uv sync` provides Argos; before acquisition the orchestrator
+  prepares the configured languages and enabled pivots in `argos_packages_dir` (both English relay
+  directions) plus MiniSBD splitters in the sibling `minisbd` cache. `synth_mqm/argos_models.py`
+  pins official downloads by SHA-256. `--offline` requires cached assets and disallows a live LLM
+  backend (use replay or `--no-llm`). Injected RTT providers bypass setup.
+  `build_rtt_rows` is invoked per document (selection/typed/legacy configs) with one shared
+  translator (lazy native models or injected fake) and per-document atomic checkpoints under
   `<stage_checkpoint_dir>/<build_key>/rtt-<deps>/`. Builder progress records every doc/slot/attempt/
   translate-leg; orchestrator logs `doc_work_start`/`doc_done`/`checkpoint_hit` and a wall-time cap
   check before each document. Cap reached: logs `time_cap_reached`, `doc_skipped_time_cap`,

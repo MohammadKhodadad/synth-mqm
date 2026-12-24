@@ -1,18 +1,17 @@
 {
   "name": "triplets-8lang-pilot1000",
-  "description": "Master end-to-end config for the 1,000-anchor x 8-language (8,000-doc) pilot, driven by scripts/run_pipeline.py: self-contained base acquisition (target_anchors=1000, per_topic=100, 1,500 titles/topics, paths/logging), deterministic strength tiers (80,000 target: sparse 50,000 + medium 20,000 + heavy 10,000), LLM prompt-v2 sparse-only perturbations on human bases (2,500 target, hard $8 budget cap), typed local-Argos RTT on human bases (multi_hop + low_resource, no single_round, 24 attempts max, 20h wall-time cap), and human-only triplets/evaluation with BETTER skipped.",
+  "description": "Master end-to-end config for the 1,000-anchor x 8-language (8,000-doc) pilot, driven by main.py: self-contained base acquisition (target_anchors=1000, per_topic=100, 1,500 titles/topics, paths/logging), deterministic strength tiers (80,000 target: sparse 50,000 + medium 20,000 + heavy 10,000), LLM prompt-v2 sparse-only perturbations on human bases (2,500 target, hard $8 budget cap), typed local-Argos RTT on human bases (multi_hop + low_resource, no single_round, 24 attempts max, 20h wall-time cap), and human-only triplets/evaluation with BETTER skipped.",
   "pilot": {
     "target_anchors": 1000,
     "per_topic": 100,
     "candidate_titles": 1500,
     "topics": 10,
     "base_corpus_config": "configs/pilot1000.json",
-    "base_corpus_runner": "scripts/run_pilot_base.py",
     "base_corpus_output_dir": "data/base_corpus/pilot1000",
     "llm_perturbation_budget_cap_usd_target": 8.0,
     "better_deferred": true,
     "notes": [
-      "Master config is self-contained for the unified orchestrator scripts/run_pipeline.py: acquisition.target_anchors/per_topic/titles/topics plus acquisition.seed_source define the base corpus; paths/logging and pilot.* budgets/caps/out_dir/run_id drive all stages.",
+      "Master config is self-contained for the unified orchestrator main.py: acquisition.target_anchors/per_topic/titles/topics plus acquisition.seed_source define the base corpus; paths/logging and pilot.* budgets/caps/out_dir/run_id drive all stages.",
       "The orchestrator derives the base-corpus config from the acquisition block (or an optional pilot.base_corpus_config fallback), acquires 1,000 anchors x 8 languages = 8,000 docs, converts them to human base rows, and intentionally skips BETTER (no improve calls/rows; triplets human-only).",
       "Deterministic 80,000 rows (50k sparse [1,2], 20k medium [3,4], 10k heavy [5,5]) and LLM prompt-v2 2,500 sparse rows (1,250 n=1 + 1,250 n=2; hard $8 cap via pilot.llm_max_cost_usd) are read from multi_perturbation / llm_perturbation; RTT multi_hop + low_resource (no single_round; max 24 attempts) is read from rtt_perturbation with a 20h per-invocation wall-time cap via pilot.rtt_wall_time_cap_hours.",
       "Counts/tiers/ops/prompt version/verify/budgets/time cap/out dir/run id are all config-driven (CLI overrides allowed). Changing a stage config keys that stage's checkpoints differently (no silent mixing of old/new rows); old final artifacts are only replaced for the same run-id + config signature or with explicit --overwrite.",
