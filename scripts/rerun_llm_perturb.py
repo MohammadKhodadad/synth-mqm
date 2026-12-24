@@ -32,7 +32,6 @@ import sys
 import threading
 import time
 from collections import Counter
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +40,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from synth_mqm import __version__  # noqa: E402
+from synth_mqm.budget import BudgetGuard  # noqa: E402
 from synth_mqm.build_progress import (  # noqa: E402
     BuildProgress,
     StageCheckpoint,
@@ -49,10 +49,6 @@ from synth_mqm.build_progress import (  # noqa: E402
     utc_now,
 )
 from synth_mqm.llm import (  # noqa: E402
-    CACHE_WRITE_MULTIPLIER,
-    MODEL_PRICES_PER_MTOK,
-    LLMBudgetExceeded,
-    LLMError,
     OpenAIJSONBackend,
     ReplayBackend,
     load_env,
@@ -131,156 +127,6 @@ def load_source_dataset(source_dir: Path) -> dict[str, Any]:
         "candidates_file_sha256": cand_meta.get("sha256") or _sha256_file(candidates_path),
         "candidates_bytes": candidates_path.stat().st_size,
     }
-
-
-class BudgetGuard:
-    """Hard cost-cap guard around an LLM backend.
-
-    Before every live call it reserves a conservative worst-case upper bound (all input chars
-    as tokens at the prompt-cache-write rate, max_output_tokens per semantic attempt for up to
-    `max_semantic_retries + 1` attempts). A call is refused with `LLMBudgetExceeded` BEFORE any
-    API request if `spent + reserved_in_flight + estimate` would exceed the cap. Actual billed
-    cost is accumulated when calls finish (including LLMValidationError usage), and cumulative
-    state is persisted for resume.
-    """
-
-    def __init__(
-        self,
-        backend: Any,
-        *,
-        max_cost_usd: float | None,
-        state_path: Path | None = None,
-        max_semantic_retries: int = 2,
-        max_output_tokens: int = 1024,
-        resume: bool = False,
-    ):
-        self.backend = backend
-        self.name = str(getattr(backend, "name", "openai"))
-        self.model = str(getattr(backend, "model", "openai"))
-        self.max_cost_usd = float(max_cost_usd) if max_cost_usd is not None and max_cost_usd >= 0 else None
-        self.state_path = Path(state_path) if state_path is not None else None
-        self.max_semantic_retries = max(0, int(max_semantic_retries))
-        self.max_output_tokens = int(max_output_tokens)
-        self._lock = threading.RLock()
-        self._spent = 0.0
-        self._reserved = 0.0
-        self.denied_calls = 0
-        self.stopped = False
-        self.stop_reason: str | None = None
-        self.calls_made = 0
-        self.cached_hits = 0
-        self.call_log: list[dict[str, Any]] = []
-        if resume and self.state_path is not None and self.state_path.exists():
-            try:
-                state = json.loads(self.state_path.read_text(encoding="utf-8"))
-                self._spent = float(state.get("spent_usd") or 0.0)
-                self.calls_made = int(state.get("calls_made") or 0)
-                self.cached_hits = int(state.get("cached_hits") or 0)
-            except Exception:  # noqa: BLE001 - corrupted budget state is treated as zero
-                self._spent = 0.0
-        self._persist()
-
-    @property
-    def spent_usd(self) -> float:
-        with self._lock:
-            return round(self._spent, 8)
-
-    @property
-    def reserved_usd(self) -> float:
-        with self._lock:
-            return round(self._reserved, 8)
-
-    def remaining_usd(self) -> float | None:
-        with self._lock:
-            if self.max_cost_usd is None:
-                return None
-            return round(max(0.0, self.max_cost_usd - self._spent - self._reserved), 8)
-
-    def _persist(self) -> None:
-        if self.state_path is None:
-            return
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "updated_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "max_cost_usd": self.max_cost_usd,
-            "spent_usd": round(self._spent, 8),
-            "reserved_inflight_usd": round(self._reserved, 8),
-            "calls_made": self.calls_made,
-            "cached_hits": self.cached_hits,
-            "denied_calls": self.denied_calls,
-            "stopped": self.stopped,
-            "stop_reason": self.stop_reason,
-        }
-        tmp = self.state_path.with_name(self.state_path.name + f".tmp-{threading.get_ident()}")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(self.state_path)
-
-    def _call_upper_bound(
-        self, system: str, user: str, schema: dict[str, Any], max_output_tokens: int | None, retries: int,
-    ) -> float:
-        price = MODEL_PRICES_PER_MTOK.get(self.model)
-        if not price:
-            return 0.0
-        attempts = max(1, int(retries) + 1)
-        out_tokens = max(1, int(max_output_tokens or self.max_output_tokens))
-        # Conservative token upper bounds: 2 tokens per character for prompt/schema/feedback
-        # (covers CJK/rare-script byte-level BPE tokenization) and max_output_tokens per attempt
-        # (includes reasoning tokens under max_completion_tokens).
-        base_chars = len(system) + len(user) + len(json.dumps(schema, ensure_ascii=False)) + 512
-        input_tokens = 2 * base_chars * attempts + 1000 * (attempts - 1)
-        cost_in = input_tokens * price["input"] * CACHE_WRITE_MULTIPLIER / 1e6
-        cost_out = out_tokens * attempts * price["output"] / 1e6
-        return float(cost_in + cost_out)
-
-    def complete_json(
-        self, request_id: str, system: str, user: str, *, schema_name: str, schema: dict[str, Any],
-        validator: Any = None, max_semantic_retries: int | None = None,
-        max_output_tokens: int | None = None,
-    ) -> Any:
-        retries = self.max_semantic_retries if max_semantic_retries is None else int(max_semantic_retries)
-        est = self._call_upper_bound(system, user, schema, max_output_tokens, retries)
-        with self._lock:
-            projected = self._spent + self._reserved + est
-            if self.max_cost_usd is not None and projected > self.max_cost_usd + 1e-12:
-                self.stopped = True
-                self.denied_calls += 1
-                self.stop_reason = (
-                    f"projected live spend ${projected:.6f} (spent ${self._spent:.6f} + reserved "
-                    f"${self._reserved:.6f} + call upper bound ${est:.6f}) would exceed cap "
-                    f"${self.max_cost_usd:.2f}"
-                )
-                self._persist()
-                raise LLMBudgetExceeded(self.stop_reason)
-            self._reserved += est
-        cost: float | None = None
-        cached = False
-        try:
-            resp = self.backend.complete_json(
-                request_id, system, user, schema_name=schema_name, schema=schema,
-                validator=validator, max_semantic_retries=max_semantic_retries,
-                max_output_tokens=max_output_tokens,
-            )
-            cost = float(getattr(resp, "cost_usd", 0.0) or 0.0)
-            cached = bool(getattr(resp, "cached", False))
-            return resp
-        except LLMError as exc:
-            cost = float(getattr(exc, "cost_usd", None) or 0.0)
-            raise
-        finally:
-            with self._lock:
-                self._reserved = max(0.0, self._reserved - est)
-                if cost is not None:
-                    self._spent += cost
-                    self.calls_made += 1
-                    if cached:
-                        self.cached_hits += 1
-                    self.call_log.append({
-                        "request_id": request_id,
-                        "cost_usd": round(cost, 8),
-                        "cached": cached,
-                        "spent_after_usd": round(self._spent, 8),
-                    })
-                self._persist()
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

@@ -1,6 +1,6 @@
 {
   "name": "triplets-8lang-pilot1000",
-  "description": "Master perturbation/full-pipeline config for the 1,000-anchor x 8-language (8,000-doc) pilot: deterministic strength tiers (80,000 target: sparse 50,000 + medium 20,000 + heavy 10,000), LLM prompt-v2 severe semantic perturbations on human bases (sparse only, 2,500 target), typed local-Argos RTT on human bases (multi_hop + low_resource, no single_round; selection P=3 density plans), human-only triplets/evaluation. Base-corpus acquisition is run separately with configs/pilot1000.json + scripts/run_pilot_base.py; see README pilot1000 notes.",
+  "description": "Master end-to-end config for the 1,000-anchor x 8-language (8,000-doc) pilot, driven by scripts/run_pipeline.py: self-contained base acquisition (target_anchors=1000, per_topic=100, 1,500 titles/topics, paths/logging), deterministic strength tiers (80,000 target: sparse 50,000 + medium 20,000 + heavy 10,000), LLM prompt-v2 sparse-only perturbations on human bases (2,500 target, hard $8 budget cap), typed local-Argos RTT on human bases (multi_hop + low_resource, no single_round, 24 attempts max, 20h wall-time cap), and human-only triplets/evaluation with BETTER skipped.",
   "pilot": {
     "target_anchors": 1000,
     "per_topic": 100,
@@ -12,12 +12,36 @@
     "llm_perturbation_budget_cap_usd_target": 8.0,
     "better_deferred": true,
     "notes": [
-      "Base-corpus acquisition is run with configs/pilot1000.json + scripts/run_pilot_base.py; this master config carries the full 1,500-title pool only as the acquisition seed list and is the perturbation/full-pipeline config.",
-      "Stock build-triplets acquires every acquisition.titles entry (1,500 anchors, not 1,000) and runs BETTER unless --no-llm; --no-llm also disables LLM perturbations. The pilot stage runner must select the 1,000 anchors and skip BETTER (do not run 7,000 BETTER calls).",
-      "LLM sparse-only strength_tiers omits medium/heavy (no zero-count placeholders needed; configured tiers are iterated only).",
-      "RTT 20h execution cap/logging and the ~$8 LLM hard cost cap are enforced by the stage runner, not by this config.",
-      "Title pool refreshed 2026-12-24 (identical to configs/pilot1000.json): read-only Wikipedia API audit of all 1,500 titles found 1308/1,500 with langlinks in all 7 non-English languages; 192 missing-langlink titles were replaced in place with same-topic Vital-Articles-Level-4 titles, giving 1500/1,500 valid in all 8 languages (10 topics x 150 unique titles); settings/limits unchanged."
-    ]
+      "Master config is self-contained for the unified orchestrator scripts/run_pipeline.py: acquisition.target_anchors/per_topic/titles/topics plus acquisition.seed_source define the base corpus; paths/logging and pilot.* budgets/caps/out_dir/run_id drive all stages.",
+      "The orchestrator derives the base-corpus config from the acquisition block (or an optional pilot.base_corpus_config fallback), acquires 1,000 anchors x 8 languages = 8,000 docs, converts them to human base rows, and intentionally skips BETTER (no improve calls/rows; triplets human-only).",
+      "Deterministic 80,000 rows (50k sparse [1,2], 20k medium [3,4], 10k heavy [5,5]) and LLM prompt-v2 2,500 sparse rows (1,250 n=1 + 1,250 n=2; hard $8 cap via pilot.llm_max_cost_usd) are read from multi_perturbation / llm_perturbation; RTT multi_hop + low_resource (no single_round; max 24 attempts) is read from rtt_perturbation with a 20h per-invocation wall-time cap via pilot.rtt_wall_time_cap_hours.",
+      "Counts/tiers/ops/prompt version/verify/budgets/time cap/out dir/run id are all config-driven (CLI overrides allowed). Changing a stage config keys that stage's checkpoints differently (no silent mixing of old/new rows); old final artifacts are only replaced for the same run-id + config signature or with explicit --overwrite.",
+      "Title pool refreshed 2026-12-24 (identical to configs/pilot1000.json): 1,500/1,500 titles valid in all 8 languages (10 topics x 150 unique titles); settings/limits unchanged."
+    ],
+    "run_id": null,
+    "out_dir": "data/datasets/triplets-8lang-pilot1000",
+    "base_corpus_name": "pilot1000",
+    "llm_max_cost_usd": 8.0,
+    "rtt_wall_time_cap_hours": 20.0,
+    "llm_max_output_tokens": 1024,
+    "skip_better": true,
+    "export_enabled": true,
+    "evaluation_hook": {
+      "enabled": false,
+      "sample_triplets": null,
+      "sample_direct_pairs": null,
+      "sample_seed": 13,
+      "stratify_by": [
+        "source_role",
+        "positive_tier",
+        "negative_complexity",
+        "target_lang",
+        "perturbation_tier",
+        "rtt_type",
+        "rtt_density_tier"
+      ],
+      "note": "Optional sampled-evaluation hook: enable with pilot.evaluation_hook.enabled=true or --eval-hook; finalization writes eval_plan.json and logs eval_hook_prepared, never starting network/paid calls."
+    }
   },
   "languages": [
     "en",
@@ -3041,7 +3065,54 @@
     "min_interval_sec": 1.0,
     "min_words": 100,
     "max_words": 26000,
-    "user_agent": "synth-mqm-pilot1000/0.1 (research dataset builder; polite rate-limited client)"
+    "user_agent": "synth-mqm-pilot1000/0.1 (research dataset builder; polite rate-limited client)",
+    "target_anchors": 1000,
+    "per_topic": 100,
+    "seed_source": {
+      "type": "curated_topic_balanced_pool",
+      "reference": "Wikipedia:Vital Articles Level 4 sublists (https://en.wikipedia.org/wiki/Wikipedia:Vital_Articles/Level/4: History, Geography, Arts, Everyday life, Philosophy and religion, Society and social sciences, Biology and health sciences, Physical sciences, Mathematics, Technology) plus the checked-in pilot100.json titles; validated read-only against the English Wikipedia API (existence, non-disambiguation, langlinks in fr/de/pt/es/zh/ja/ru) on 2026-12-24; curated and checked in for exact reproducibility",
+      "note": "10 topics x 150 candidate titles = 1,500 unique English Wikipedia titles for 1,000 anchors (100 per topic), giving ~1.5x over-acquisition headroom for short / too-long / disambiguation pages in any of the 8 languages. Existing 20 titles per topic from pilot100.json are kept first. All 1,500 titles were audited read-only against the English Wikipedia API on 2026-12-24: 1,500/1,500 exist as English non-disambiguation articles, and 1308/1,500 had langlinks/pages in all 7 non-English target languages (fr, de, pt, es, zh, ja, ru). On 2026-12-24, 192 titles missing one or more target-language langlinks were replaced in place (same topic/position) with topic-appropriate English Wikipedia titles drawn from Wikipedia:Vital articles/Level/4 sublists (History; Geography; Arts [Literature sections for Literature & writing, non-Literature sections for Arts & music]; Everyday life; Philosophy and religion + Society and social sciences; Biology and health sciences [Health, medicine and disease sections]; Physical sciences; Mathematics; Technology), screened for list/disambiguation/sensitive titles and validated read-only against the English Wikipedia API for existence, non-disambiguation and langlinks in all 7 target languages. All previously valid titles were preserved in order; final pool has 1500/1,500 titles valid in all 8 languages, 10 topics x 150 unique titles, and no pending fallback titles. Titles are configured English Wikipedia titles; per-language titles are resolved via langlinks at acquisition time.",
+      "curated_utc": "2026-12-24",
+      "audit_utc": "2026-12-24",
+      "audit_before": {
+        "all8_valid": 1308,
+        "total": 1500,
+        "per_topic_valid": {
+          "History": 116,
+          "Geography & places": 145,
+          "Science": 136,
+          "Technology": 130,
+          "Mathematics": 138,
+          "Medicine & health": 130,
+          "Literature & writing": 135,
+          "Arts & music": 125,
+          "Society & philosophy": 127,
+          "Everyday life & culture": 126
+        }
+      },
+      "audit_after": {
+        "all8_valid": 1500,
+        "total": 1500,
+        "per_topic_valid": {
+          "History": 150,
+          "Geography & places": 150,
+          "Science": 150,
+          "Technology": 150,
+          "Mathematics": 150,
+          "Medicine & health": 150,
+          "Literature & writing": 150,
+          "Arts & music": 150,
+          "Society & philosophy": 150,
+          "Everyday life & culture": 150
+        }
+      },
+      "replacements": {
+        "count": 192,
+        "method": "in-place same-topic replacement; existing valid titles preserved in order; leftover invalid titles (if any) moved to topic end as fallback",
+        "validation": "read-only English Wikipedia API: exists, non-disambiguation, non-redirect, langlinks present for fr,de,pt,es,zh,ja,ru"
+      }
+    },
+    "batched_langlinks": true
   },
   "multi_perturbation": {
     "enabled": true,
@@ -3247,5 +3318,21 @@
   },
   "output": {
     "out_dir": "data/datasets/triplets-8lang-pilot1000"
+  },
+  "paths": {
+    "output_dir": "data/base_corpus/pilot1000",
+    "base_corpus_output_dir": "data/base_corpus/pilot1000",
+    "raw_cache_dir": "data/raw/wikipedia_pages",
+    "log_dir": "data/cache/pilot1000/logs",
+    "checkpoint_dir": "data/cache/pilot1000/checkpoints",
+    "stage_checkpoint_dir": "data/cache/pilot1000/checkpoints/pipeline",
+    "runs_dir": "data/cache/pilot1000/runs",
+    "rtt_cache_dir": "data/cache/rtt",
+    "argos_packages_dir": "data/cache/argos/packages",
+    "llm_cache_dir": "data/cache/llm",
+    "exports_dir": "data/exports"
+  },
+  "logging": {
+    "heartbeat_sec": 15.0
   }
 }

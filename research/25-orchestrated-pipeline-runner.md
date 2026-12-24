@@ -1,0 +1,161 @@
+# 25 — Generic config-driven pipeline orchestrator
+
+Task record: `research/reviews/tasks/pilot1000-runner.md` (filename retained; the implementation is
+generic and not named after any particular corpus size).
+
+## Files
+
+- `scripts/run_pipeline.py` — single CLI entry point (`--config <master.json> [--run-id ...]`, `--help`).
+- `synth_mqm/orchestrator.py` — config validation, stage runners, shared progress wrapper,
+  hashed unit checkpoints, per-doc RTT journal, human-only finalizer and offline validator.
+- `synth_mqm/budget.py` — shared `BudgetGuard` (moved out of `scripts/rerun_llm_perturb.py`,
+  which now imports it).
+- `configs/triplets-8lang-pilot1000.json` — self-contained example master config (base acquisition
+  fields + `paths`/`logging`/`pilot` orchestration fields); `configs/pilot1000.json` and all other
+  configs remain unchanged and valid.
+- `tests/test_pilot1000_runner.py` — offline mocked tiny-config tests (base acquisition with a fake
+  MediaWiki session, fake prompt-v2 LLM backend with response cache/cost, shared fake Argos
+  translator; no network, no paid calls, no real Argos run).
+
+## One command
+
+```bash
+uv run python scripts/run_pipeline.py --config configs/triplets-8lang-pilot1000.json --run-id pilot1000-server-1
+```
+
+All counts/tiers/ops/prompt version/verify flags/budgets/time cap/output paths/run id come from the
+config; CLI flags override individual values (`--out-dir`, `--base-out-dir`, `--log-dir`,
+`--run-log-dir`, `--run-dir`, `--checkpoint-dir`, `--stage-checkpoint-dir`, `--max-cost-usd`,
+`--rtt-max-hours`, `--llm-cache-dir`, `--rtt-cache-dir`, `--backend`, `--replay-file`, `--model`,
+`--reasoning-effort`, `--concurrency`, `--no-llm`, `--overwrite`, `--no-export`, `--eval-hook`,
+`--refresh-pages`, `--offline`, `--quiet`, `--heartbeat-sec`). The code contains no hardcoded
+anchor/row counts, language lists, USD cap, hour cap or config names.
+
+## Config fields used by the orchestrator
+
+- `pilot` (optional object):
+  - `out_dir` (fallback `output.out_dir`), `base_corpus_output_dir`/`raw_cache_dir`/`log_dir`/
+    `checkpoint_dir`/`stage_checkpoint_dir`/`runs_dir`/`rtt_cache_dir`/`argos_packages_dir`/
+    `llm_cache_dir`/`exports_dir` (fallbacks: top-level `paths`, then repo-root-relative defaults);
+  - `llm_max_cost_usd` (legacy `llm_perturbation_budget_cap_usd_target` also accepted; CLI
+    `--max-cost-usd`); required when the LLM stage is active — the orchestrator refuses to run
+    uncapped live LLM generation;
+  - `rtt_wall_time_cap_hours` (CLI `--rtt-max-hours`; optional, `null` = no cap);
+  - `llm_max_output_tokens`, `run_id` (optional default), `skip_better` (must be true),
+    `export_enabled`, `export_name`, `evaluation_hook`;
+  - legacy/self-contained base fields: `target_anchors`, `per_topic`, `base_corpus_name`,
+    `base_corpus_config` (optional fallback when the acquisition block lacks inline settings).
+- `acquisition`: `titles` + title->topic `topics` (or topic->titles lists) + optional
+  `target_anchors`, `per_topic`, `seed_source`, `batched_langlinks`, filters/rate limit/user agent.
+  The base-corpus config is derived + validated with `base_corpus.validate_base_config`.
+- `multi_perturbation.strength_tiers` (required when deterministic enabled), `llm_perturbation.
+  strength_tiers` + `ops`/`prompt_version`/`verify`/`base_tier`, `rtt_perturbation` (types,
+  selection, `max_attempts_per_row`, base_tier), `triplets` (`source_roles`/`positive_tiers` must be
+  `["human"]`, pairs/negatives quotas/ops), `evaluation`, `llm`.
+- `paths`/`logging`: base paths + `heartbeat_sec` (validated 0 < x <= 30 s).
+
+## Stages, logs and checkpoints
+
+Stage order: `base` -> `convert` -> `better` -> `deterministic` -> `llm` -> `rtt` -> `finalize`.
+
+- **base**: `base_corpus.run_base_corpus` with the `logging` heartbeat, shared progress/console
+  files and base candidate checkpoints/raw cache. An existing complete base corpus matching the
+  config's derived base config (pool hash, languages, filters, target anchors) is reused; an
+  incompatible existing base dir is only replaced with explicit `--overwrite` or another
+  `--base-out-dir`.
+- **convert**: reads base `anchors.jsonl`/`documents.jsonl`, builds the builder anchor/doc dicts,
+  and creates human rows via `build_human_rows` (English anchors `anchor_reference`, non-English
+  `clean_seed_assumed`).
+- **better**: logged `stage_skipped`, zero improve calls/rows; final manifest records
+  `better.skipped=true`, `expected/accepted/rows=0`, `subset_written=false`.
+- **deterministic**: `build_strength_tier_negative_rows` with `_triplet_pools` built once and a
+  per-unit hashed checkpoint (`<stage_checkpoint_dir>/<build_key>/deterministic-<deps>/`). Rows are
+  returned by the builder (checkpoint hits restore completed `tier-n` units); stage/unit progress,
+  attempts, shortfall and rows/sec are logged. Sequential (no cross-tier sharding/workers); resume
+  is unit-level. Deterministic stage checkpoint keys include the deterministic stage config
+  (tiers/counts/ops/seed) + base-row fingerprint.
+- **llm**: `build_llm_strength_tier_rows` behind `BudgetGuard` (`max_cost_usd` hard cap,
+  conservative pre-call upper-bound reservation, cumulative `budget_state.json` per run-id). Uses
+  the configured prompt version/verify flag (`v2` in the example), human bases only. Partial
+  budget stop is graceful: builder returns generated rows + shortfall, stage status is
+  `partial_budget_stop`, manifest records `budget_stopped`/`stop_reason`/spent/denied calls, and
+  finalization still produces a valid dataset with recorded shortfall. Checkpoint key includes LLM
+  stage config + base/deterministic row fingerprints (+ replay fixture hash) and backend/model;
+  LLM response cache (content-addressed by request id) is reused across runs/config changes.
+- **rtt**: `build_rtt_rows` is invoked per document (selection/typed/legacy configs) with one shared
+  lazy translator (local Argos or injected fake) and per-document atomic checkpoints under
+  `<stage_checkpoint_dir>/<build_key>/rtt-<deps>/`. Builder progress records every doc/slot/attempt/
+  translate-leg; orchestrator logs `doc_work_start`/`doc_done`/`checkpoint_hit` and a wall-time cap
+  check before each document. Cap reached: logs `time_cap_reached`, `doc_skipped_time_cap`,
+  `partial_stop`, preserves generated rows + completed doc checkpoints, records
+  `docs_skipped_time_cap`/`total_shortfall`/`time_cap_reached` and stage status `partial_time_cap`.
+  Cap is per invocation; resuming with the same run-id restores completed docs and gets a fresh
+  cap. RTT checkpoint key includes RTT config + base/deterministic/LLM row fingerprints; the local
+  translation cache (`rtt_cache_dir`) is reused when RTT config changes.
+- **finalize**: human-only triplets via `sample_pairs` + `build_triplets` +
+  `order_triplets_for_output` + `build_sampling_manifest`, standard artifact layout
+  (`documents.jsonl`, `anchors.jsonl`, `candidates.jsonl`, `triplets.jsonl`,
+  `subsets/<non-empty group>.jsonl`, `subsets/document_groups.jsonl`, `usage.json`,
+  `failures.jsonl`, `LICENSE-DATA.md`, `REPORT.md`, `reader.html`, `eval_plan.json`,
+  `manifest.json`), `validate_pilot_output` on staging, atomic publish and deterministic zip +
+  `.sha256` export (`export_verified`). The optional evaluation hook only writes `eval_plan.json`
+  and logs `eval_hook_prepared`.
+
+Logs per run: `<paths.log_dir>/<run-id>/progress.jsonl` (all stages, shared `BuildProgress`-style
+JSONL with `run_id`, plus base-corpus records), `console.log` (flushed human lines), and
+`stages/<stage>.jsonl` (per-stage JSONL, including `base`, `better`, `deterministic`, `llm`,
+`llm_strength`, `rtt`, `finalize`). Run work dir `<paths.runs_dir>/<run-id>/` holds
+`stage_status.json` (atomic per-stage status/counts/timing), `budget_state.json`, stage summaries,
+`final_validation.json` and `run_summary.json`.
+
+## Finalization / validation choice
+
+The stock `_write_triplet_outputs` finalizer is coupled to a BETTER/improve stage (manifest
+`llm.stages` always starts with `improve`, license always states human translations were minimally
+edited by an LLM, report/reader describe BETTER). For a human-only pilot that would misrepresent
+the dataset, so finalization is pilot-specific but reuses the stock triplet/sampling/group helpers
+and standard artifact layout. `synth_mqm.orchestrator.validate_pilot_output` checks required files,
+manifest hashes/rows/bytes, anchor/doc coverage, human-only/no-BETTER invariants, negative
+label_status/record_id/perturbation prefixes, `negative_rule_based`/`negative_llm`/`negative_rtt`
+groups, subset/document_groups exact partitions, triplet quotas/negative references and stage
+statuses, plus a secret scan when `OPENAI_API_KEY` is present. `scripts/validate_triplets.py`
+remains the stock-BETTER validator.
+
+## Resume / extension semantics (no silent mixing)
+
+- Same run-id + same config: base corpus reused, deterministic/LLM unit checkpoints hit, RTT doc
+  checkpoints hit, LLM response cache used; final output for that same run-id + signature is
+  regenerated and atomically replaced.
+- Config/count change (e.g. LLM rows 2,500 -> 5,000, deterministic tier counts, RTT plan count):
+  the changed stage's checkpoint key changes (new directory); it regenerates rows from scratch for
+  that stage, reusing the LLM response cache / RTT translation cache where request/translation
+  keys match. Unchanged stages keep checkpoints. RTT's dependency fingerprint includes deterministic
+  and LLM rows, so LLM changes invalidate RTT checkpoints (translation cache still reused).
+- Output protection: final artifacts (and export zips) are only replaced when the existing output
+  manifest has the same `run_id` + dataset `signature` (config + counts + prompt/verify + base
+  corpus identity) or `--overwrite` is passed. A changed config into an old output directory fails
+  with `OutputConflictError` and leaves old artifacts byte-identical. New run-id starts fresh budget
+  state; old run dirs/outputs are not touched. Old and new rows are never appended/mixed.
+
+## Throughput / limitations
+
+- Base acquisition inherits base_corpus rate limiting/checkpointing; deterministic pools are built
+  once per stage; deterministic generation is sequential (single process, unit checkpoint resume);
+  no worker/sharding flag is implemented.
+- LLM stage uses sync backend concurrency from `llm.concurrency`; hard cap applies to live calls
+  through the guard. Cached responses are free; partial stop leaves shortfall recorded.
+- RTT is per-document checkpointed; per-doc calls filter deterministic/LLM uniqueness rows to the
+  doc's bases to keep calls cheap. The cap is wall clock per invocation; a resumed invocation
+  resumes completed docs with a fresh cap. Argos must be installed/available for real runs (tests
+  inject a fake translator; no live RTT/network runs in this task).
+- Pilot finalization differs from the stock BETTER-enabled finalizer (documented above);
+  `scripts/validate_triplets.py` is not expected to accept the human-only pilot manifest.
+
+## Offline verification
+
+- `uv run pytest tests/test_pilot1000_runner.py -q` covers config parsing/validation (incl.
+  self-contained master config vs `configs/pilot1000.json`), full tiny offline stage run/logs/
+  resume, BETTER skip, deterministic/LLM/RTT rows, hard LLM cap partial stop + cached resume,
+  RTT wall-time cap partial stop + per-doc resume, config/count extension + output protection
+  (deterministic/LLM/RTT changes), tamper detection and one real CLI invocation with a preseeded
+  base corpus (`--no-llm`, RTT disabled, deterministic+finalize offline) plus `--help`.
