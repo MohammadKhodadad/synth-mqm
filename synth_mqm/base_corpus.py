@@ -1870,8 +1870,12 @@ def run_base_corpus(
     start_ticker: bool = True,
     clock: Callable[[], float] = time.time,
     run_id: str | None = None,
+    progress: Any | None = None,
 ) -> dict[str, Any]:
     """Acquire (or resume) the base corpus and write/validate its artifacts.
+
+    An existing progress emitter (e.g. the orchestrator's ``RunProgress``) may be injected via
+    ``progress``; it then owns the single ticker/writer and is not closed by this function.
 
     Returns a summary dict; ``status`` is ``complete`` | ``incomplete`` | ``error`` and
     ``validation`` is the :func:`validate_base_corpus` result.  Never raises for acquisition
@@ -1931,11 +1935,13 @@ def run_base_corpus(
     run_error: str | None = None
     prefetch_summary: dict[str, Any] | None = None
 
-    progress = PilotProgress(
-        jsonl_path=paths["progress_file"], console_log_path=paths["console_log"],
-        stage_dir=paths["stage_dir"], echo=echo, stream=stream, heartbeat_sec=hb,
-        start_ticker=start_ticker, clock=clock, run_id=run_id,
-    )
+    owns_progress = progress is None
+    if owns_progress:
+        progress = PilotProgress(
+            jsonl_path=paths["progress_file"], console_log_path=paths["console_log"],
+            stage_dir=paths["stage_dir"], echo=echo, stream=stream, heartbeat_sec=hb,
+            start_ticker=start_ticker, clock=clock, run_id=run_id,
+        )
     try:
         progress.emit(
             "init", "session_start",
@@ -2377,4 +2383,5 @@ def run_base_corpus(
             "error": run_error,
         }
     finally:
-        progress.close()
+        if owns_progress:
+            progress.close()

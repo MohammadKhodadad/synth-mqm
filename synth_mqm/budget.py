@@ -11,12 +11,21 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .llm import CACHE_WRITE_MULTIPLIER, MODEL_PRICES_PER_MTOK, LLMBudgetExceeded, LLMError
+from .llm import (
+    CACHE_WRITE_MULTIPLIER,
+    DEFAULT_MODEL,
+    MODEL_PRICES_PER_MTOK,
+    LLMBudgetExceeded,
+    LLMConfigError,
+    LLMError,
+    resolve_model_name,
+)
 
 
 class BudgetGuard:
@@ -43,10 +52,41 @@ class BudgetGuard:
         self.backend = backend
         self.name = str(getattr(backend, "name", "openai"))
         self.model = str(getattr(backend, "model", "openai"))
-        self.max_cost_usd = float(max_cost_usd) if max_cost_usd is not None and max_cost_usd >= 0 else None
+        if max_cost_usd is not None:
+            if (
+                isinstance(max_cost_usd, bool)
+                or not isinstance(max_cost_usd, (int, float))
+                or not math.isfinite(float(max_cost_usd))
+                or float(max_cost_usd) < 0
+            ):
+                raise ValueError("BudgetGuard max_cost_usd must be a finite number >= 0 or None")
+            self.max_cost_usd: float | None = float(max_cost_usd)
+        else:
+            self.max_cost_usd = None
         self.state_path = Path(state_path) if state_path is not None else None
-        self.max_semantic_retries = max(0, int(max_semantic_retries))
+        if isinstance(max_semantic_retries, bool) or int(max_semantic_retries) < 0:
+            raise ValueError("BudgetGuard max_semantic_retries must be an integer >= 0")
+        self.max_semantic_retries = int(max_semantic_retries)
+        if isinstance(max_output_tokens, bool) or int(max_output_tokens) < 1:
+            raise ValueError("BudgetGuard max_output_tokens must be an integer >= 1")
         self.max_output_tokens = int(max_output_tokens)
+        # Fail closed up front for any unpriced live model: never estimate a $0 upper bound.
+        # Explicit offline replay (backend.name == "replay") makes no billed calls; still reserve
+        # against the default table price so the cap and concurrency accounting stay meaningful.
+        resolved_model = resolve_model_name(self.model)
+        price = MODEL_PRICES_PER_MTOK.get(resolved_model)
+        if price is None:
+            if self.name == "replay":
+                resolved_model = DEFAULT_MODEL
+                price = MODEL_PRICES_PER_MTOK.get(resolved_model)
+            if not price:
+                raise LLMConfigError(
+                    f"BudgetGuard refuses unpriced model {self.model!r}: model must be present in "
+                    "MODEL_PRICES_PER_MTOK so a conservative pre-call cost upper bound can be reserved "
+                    "(unpriced models can never bypass the hard cap)"
+                )
+        self.price_model = resolved_model
+        self._price = dict(price)
         self._lock = threading.RLock()
         self._spent = 0.0
         self._reserved = 0.0
@@ -104,9 +144,11 @@ class BudgetGuard:
     def _call_upper_bound(
         self, system: str, user: str, schema: dict[str, Any], max_output_tokens: int | None, retries: int,
     ) -> float:
-        price = MODEL_PRICES_PER_MTOK.get(self.model)
-        if not price:
-            return 0.0
+        price = self._price
+        if not price or self.price_model not in MODEL_PRICES_PER_MTOK:
+            raise LLMConfigError(
+                f"BudgetGuard has no price for model {self.model!r}/{self.price_model!r}; refusing call"
+            )
         attempts = max(1, int(retries) + 1)
         out_tokens = max(1, int(max_output_tokens or self.max_output_tokens))
         # Conservative token upper bounds: 2 tokens per character for prompt/schema/feedback

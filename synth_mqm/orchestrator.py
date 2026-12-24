@@ -48,8 +48,11 @@ Resume / extension semantics
 from __future__ import annotations
 
 import copy
+import difflib
 import hashlib
+import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -65,13 +68,24 @@ from typing import Any
 from . import __version__, base_corpus, wikipages
 from .budget import BudgetGuard
 from .build_progress import BuildProgress, compute_build_key, hash_payload, utc_now
-from .llm import OpenAIJSONBackend, ReplayBackend, load_env
+from .llm import (
+    DEFAULT_MODEL,
+    MODEL_PRICES_PER_MTOK,
+    OpenAIJSONBackend,
+    ReplayBackend,
+    load_env,
+    resolve_model_name,
+)
 from .llm_perturb import normalize_prompt_version_id, resolve_perturb_prompt_version
-from .pipeline import PRICE_TABLE_DATE, SCHEMA_VERSION, _finalize_staging
+from .pipeline import PRICE_TABLE_DATE, SCHEMA_VERSION
 from .rtt_perturb import (
+    RTT_ALLOWED_HOPS,
+    RTT_TYPES,
     ArgosTranslator,
     _eligible_rtt_bases,
+    _language_sanity,
     build_rtt_rows,
+    compute_document_selection_plans,
     rtt_typed_requested_per_doc,
     selection_plan_defs,
 )
@@ -204,6 +218,189 @@ def _resolve_config_path(value: str | Path, root: Path) -> Path:
 
 def _resolve_cli_path(value: str | Path) -> Path:
     return Path(value).expanduser().resolve()
+
+
+def _validate_override_number(value: Any, name: str, *, minimum: float, exclusive: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite")
+    if (val <= minimum) if exclusive else (val < minimum):
+        op = ">" if exclusive else ">="
+        raise ValueError(f"{name} must be {op} {minimum}")
+    return val
+
+
+def _validate_override_int(value: Any, name: str, *, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer")
+    if int(value) < minimum:
+        raise ValueError(f"{name} must be >= {minimum}")
+    return int(value)
+
+
+def _effective_heartbeat_sec(spec: dict[str, Any], overrides: dict[str, Any]) -> float:
+    raw = overrides.get("heartbeat_sec")
+    if raw is None:
+        return float(spec["pilot"]["heartbeat_sec"])
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+        raise ValueError("--heartbeat-sec / heartbeat_sec override must be a finite number")
+    val = float(raw)
+    if not (0 < val <= MAX_HEARTBEAT_SEC):
+        raise ValueError(
+            f"heartbeat_sec override must be in (0, {MAX_HEARTBEAT_SEC}] seconds "
+            "(progress JSONL must be refreshed at least every 30 s)"
+        )
+    return val
+
+
+def _effective_rtt_cap_sec(pilot: dict[str, Any], overrides: dict[str, Any]) -> float | None:
+    if overrides.get("rtt_time_cap_sec") is not None:
+        return _validate_override_number(overrides["rtt_time_cap_sec"], "rtt_time_cap_sec", minimum=0.0)
+    if overrides.get("rtt_max_hours") is not None:
+        return _validate_override_number(overrides["rtt_max_hours"], "rtt_max_hours", minimum=0.0) * 3600.0
+    if pilot.get("rtt_cap_hours") is not None:
+        return _validate_override_number(pilot["rtt_cap_hours"], "pilot.rtt_wall_time_cap_hours", minimum=0.0) * 3600.0
+    return None
+
+
+def _effective_llm_settings(
+    spec: dict[str, Any], overrides: dict[str, Any], *, repo_root: Path,
+    llm_backend: Any = None,
+) -> dict[str, Any]:
+    """Resolve + validate effective LLM config/CLI overrides before any pipeline stage starts."""
+    cfg = spec["cfg"]
+    pilot = spec["pilot"]
+    lcfg = cfg["llm_perturbation"]
+    llm_cfg = cfg["llm"]
+    if overrides.get("no_llm") is not None and not isinstance(overrides.get("no_llm"), bool):
+        raise ValueError("--no-llm / no_llm override must be a boolean")
+    no_llm = bool(overrides.get("no_llm", False))
+    backend_raw = overrides.get("backend") if overrides.get("backend") is not None else (
+        llm_cfg.get("backend") or "openai"
+    )
+    if not isinstance(backend_raw, str) or not backend_raw.strip():
+        raise ValueError("llm backend must be a non-empty string")
+    backend_kind = backend_raw.strip()
+    if backend_kind in ("openai-batch", "batch"):
+        raise ValueError("Batch API is not supported: use 'openai' or 'replay'")
+    if backend_kind not in ("openai", "replay"):
+        raise ValueError(f"unknown LLM backend: {backend_kind!r} (expected 'openai' or 'replay')")
+    model_raw = overrides.get("model") if overrides.get("model") is not None else (
+        llm_cfg.get("model") or DEFAULT_MODEL
+    )
+    if not isinstance(model_raw, str) or not model_raw.strip():
+        raise ValueError("llm.model / --model must be a non-empty string")
+    eff_model = resolve_model_name(model_raw.strip())
+    effort_raw = overrides.get("reasoning_effort") if overrides.get("reasoning_effort") is not None else (
+        llm_cfg.get("reasoning_effort") or "low"
+    )
+    if not isinstance(effort_raw, str) or not effort_raw.strip():
+        raise ValueError("reasoning_effort must be a non-empty string")
+    eff_effort = effort_raw.strip()
+    conc_raw = overrides.get("concurrency") if overrides.get("concurrency") is not None else (
+        llm_cfg.get("concurrency") if llm_cfg.get("concurrency") is not None else 4
+    )
+    concurrency = _validate_override_int(conc_raw, "concurrency", minimum=1)
+    tok_raw = overrides.get("max_output_tokens") if overrides.get("max_output_tokens") is not None else (
+        pilot.get("llm_max_output_tokens") if pilot.get("llm_max_output_tokens") is not None else 1024
+    )
+    max_output_tokens = _validate_override_int(tok_raw, "max_output_tokens", minimum=1)
+    retries_raw = overrides.get("max_semantic_retries") if overrides.get("max_semantic_retries") is not None else (
+        llm_cfg.get("max_semantic_retries", 2)
+    )
+    max_semantic_retries = _validate_override_int(retries_raw, "max_semantic_retries", minimum=0)
+    cost_raw = overrides.get("max_cost_usd") if overrides.get("max_cost_usd") is not None else pilot.get("llm_budget_cap_usd")
+    max_cost_usd: float | None = None
+    if cost_raw is not None:
+        max_cost_usd = _validate_override_number(cost_raw, "max_cost_usd", minimum=0.0)
+    active = bool(lcfg.get("enabled")) and not no_llm
+    if active and max_cost_usd is None:
+        raise ValueError(
+            "LLM stage is enabled but no hard cost cap is configured; set pilot.llm_max_cost_usd "
+            "(or --max-cost-usd) to a finite USD amount"
+        )
+    if (active or overrides.get("model") is not None) and eff_model not in MODEL_PRICES_PER_MTOK:
+        raise ValueError(
+            f"LLM model {model_raw!r} (resolved {eff_model!r}) is not priced in MODEL_PRICES_PER_MTOK; "
+            "refusing to run an unpriced live/cap-guarded stage (unknown --model rejected preflight)"
+        )
+    replay_file = overrides.get("replay_file") if overrides.get("replay_file") is not None else llm_cfg.get("replay_file")
+    replay_provider = overrides.get("replay_provider") if overrides.get("replay_provider") is not None else (
+        llm_cfg.get("replay_provider") or "replay"
+    )
+    replay_model = overrides.get("replay_model") if overrides.get("replay_model") is not None else (
+        llm_cfg.get("replay_model") or "replay"
+    )
+    replay_sha: str | None = None
+    if active and backend_kind == "replay":
+        if not replay_file or not str(replay_file).strip():
+            if llm_backend is None:
+                raise ValueError("--backend replay requires --replay-file (or llm.replay_file in config)")
+        else:
+            rf_path = _resolve_config_path(str(replay_file), repo_root)
+            if llm_backend is None and not rf_path.is_file():
+                raise ValueError(f"replay file not found: {rf_path}")
+            if rf_path.is_file():
+                replay_sha = _sha256_file(rf_path)
+    prompt_version, verify_prompt_version, prompt_version_id = _llm_prompt_versions_from_cfg(lcfg)
+    runtime_model: str | None = None
+    if active:
+        runtime_model = eff_model
+        if llm_backend is not None:
+            bname = str(getattr(llm_backend, "name", backend_kind))
+            bmodel = getattr(llm_backend, "model", None)
+            if bmodel is not None:
+                bmodel_s = resolve_model_name(str(bmodel))
+                if bname != "replay" and bmodel_s not in MODEL_PRICES_PER_MTOK:
+                    raise ValueError(
+                        f"injected LLM backend model {bmodel!r} is not priced in MODEL_PRICES_PER_MTOK; "
+                        "refusing an unpriced budget-guarded backend"
+                    )
+                runtime_model = str(bmodel)
+        elif backend_kind == "replay":
+            runtime_model = str(replay_model)
+    return {
+        "active": active,
+        "no_llm": no_llm,
+        "config_enabled": bool(lcfg.get("enabled")),
+        "backend": backend_kind if active else "none",
+        "provider_label": backend_kind,
+        "model": runtime_model,
+        "configured_model": eff_model,
+        "reasoning_effort": eff_effort if (active and backend_kind == "openai") else None,
+        "configured_reasoning_effort": eff_effort,
+        "concurrency": concurrency,
+        "max_output_tokens": max_output_tokens,
+        "max_semantic_retries": max_semantic_retries,
+        "max_cost_usd": max_cost_usd,
+        "replay_file": str(_resolve_config_path(str(replay_file), repo_root)) if (
+            active and backend_kind == "replay" and replay_file
+        ) else None,
+        "replay_provider": str(replay_provider),
+        "replay_model": str(replay_model),
+        "replay_file_sha256": replay_sha,
+        "prompt_version": prompt_version,
+        "verify_prompt_version": verify_prompt_version,
+        "prompt_version_id": prompt_version_id,
+    }
+
+
+def _validate_effective_pipeline_options(spec: dict[str, Any], overrides: dict[str, Any], *, repo_root: Path,
+                                         llm_backend: Any = None) -> dict[str, Any]:
+    """Validate every effective stage-affecting config/CLI override up front (before any stage)."""
+    if overrides.get("export_enabled") is not None and not isinstance(overrides.get("export_enabled"), bool):
+        raise ValueError("export_enabled override must be a boolean")
+    if overrides.get("overwrite") is not None and not isinstance(overrides.get("overwrite"), bool):
+        raise ValueError("overwrite override must be a boolean")
+    for key in ("refresh_pages", "offline", "run_eval_hook"):
+        if overrides.get(key) is not None and not isinstance(overrides.get(key), bool):
+            raise ValueError(f"{key} override must be a boolean")
+    heartbeat = _effective_heartbeat_sec(spec, overrides)
+    rtt_cap_sec = _effective_rtt_cap_sec(spec["pilot"], overrides)
+    llm_eff = _effective_llm_settings(spec, overrides, repo_root=repo_root, llm_backend=llm_backend)
+    return {"heartbeat_sec": heartbeat, "rtt_cap_sec": rtt_cap_sec, "llm": llm_eff}
 
 
 def _rows_fingerprint(rows: list[dict[str, Any]]) -> str:
@@ -654,6 +851,23 @@ def load_orchestrator_config(config_path: str | Path, *, repo_root: str | Path |
     }
 
 
+_STOCK_VALIDATOR_MOD: Any = None
+
+
+def _stock_validator() -> Any:
+    """Lazily load the stock triplet validator helpers (row-level semantics/replay checks)."""
+    global _STOCK_VALIDATOR_MOD
+    if _STOCK_VALIDATOR_MOD is None:
+        path = Path(__file__).resolve().parents[1] / "scripts" / "validate_triplets.py"
+        spec = importlib.util.spec_from_file_location("synth_mqm_stock_validate_triplets", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load stock validator helpers from {path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _STOCK_VALIDATOR_MOD = mod
+    return _STOCK_VALIDATOR_MOD
+
+
 def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in pairs:
@@ -922,7 +1136,7 @@ def _stage_base(
         config_name=base_cfg["name"], target_anchors=target, target_docs=target * n_langs,
         pool_candidates=len(plan), pool_duplicates=len(duplicates), pool_hash=pool_hash,
         output_dir=str(base_out), refresh_pages=bool(refresh_pages), offline=bool(offline),
-        cost_usd=0.0, llm_calls=0,
+        heartbeat_sec=float(heartbeat_sec), cost_usd=0.0, llm_calls=0,
     )
     manifest_path = base_out / "manifest.json"
     existing: dict[str, Any] | None = None
@@ -933,9 +1147,25 @@ def _stage_base(
                 existing = obj
         except Exception:  # noqa: BLE001
             existing = None
-    if existing is not None and not refresh_pages:
+    if existing is not None:
         compatible, reasons = _base_manifest_compatibility(existing, base_cfg, pool_hash)
-        if compatible and existing.get("status") == "complete" and existing.get("complete") is True:
+        if not compatible:
+            # Conflict protection applies even with --refresh-pages: refreshing may bypass caches,
+            # never the incompatible-corpus guard (an explicit --overwrite/new dir is required).
+            if not overwrite:
+                msg = (
+                    f"existing base corpus at {base_out} is incompatible with the current config ({'; '.join(reasons[:4])}); "
+                    "pass --overwrite to replace it or choose another --base-out-dir"
+                )
+                progress.emit(stage, "stage_failed", message=msg, error="incompatible_existing_base_corpus",
+                              refresh_pages=bool(refresh_pages))
+                stage_status.finish(stage, "failed", elapsed_sec=time.time() - t0, error=msg)
+                raise OutputConflictError(msg)
+            progress.emit(
+                stage, "overwrite_existing", message="existing incompatible base corpus will be re-acquired (--overwrite)",
+                reasons=reasons[:8], refresh_pages=bool(refresh_pages),
+            )
+        elif not refresh_pages and existing.get("status") == "complete" and existing.get("complete") is True:
             val = base_corpus.validate_base_corpus(base_out, require_complete=True)
             if val["ok"]:
                 progress.emit(
@@ -943,37 +1173,27 @@ def _stage_base(
                     anchors=int((existing.get("counts") or {}).get("anchors", 0)),
                     docs=int((existing.get("counts") or {}).get("documents", 0)),
                     pool_hash=pool_hash, manifest_sha256=_sha256_file(manifest_path),
-                    cost_usd=0.0, llm_calls=0,
+                    heartbeat_sec=float(heartbeat_sec), cost_usd=0.0, llm_calls=0,
                 )
                 stage_status.finish(
                     stage, "reused", elapsed_sec=time.time() - t0, anchors=int((existing["counts"]).get("anchors", 0)),
                     docs=int((existing["counts"]).get("documents", 0)), pool_hash=pool_hash,
                     output_dir=str(base_out), manifest_sha256=_sha256_file(manifest_path), reused=True,
+                    heartbeat_sec=float(heartbeat_sec),
                 )
                 return {"manifest": existing, "manifest_sha256": _sha256_file(manifest_path), "reused": True,
                         "pool_hash": pool_hash, "base_out_dir": str(base_out)}
-        if not compatible:
-            if not overwrite:
-                msg = (
-                    f"existing base corpus at {base_out} is incompatible with the current config ({'; '.join(reasons[:4])}); "
-                    "pass --overwrite to replace it or choose another --base-out-dir"
-                )
-                progress.emit(stage, "stage_failed", message=msg, error="incompatible_existing_base_corpus")
-                stage_status.finish(stage, "failed", elapsed_sec=time.time() - t0, error=msg)
-                raise OutputConflictError(msg)
-            progress.emit(
-                stage, "overwrite_existing", message="existing incompatible base corpus will be re-acquired (--overwrite)",
-                reasons=reasons[:8],
-            )
-    elif existing is not None and refresh_pages:
-        progress.emit(stage, "refresh_existing", message="--refresh-pages: bypassing existing checkpoints/raw pages")
+        elif refresh_pages:
+            progress.emit(stage, "refresh_existing",
+                          message="--refresh-pages: bypassing existing checkpoints/raw pages for a compatible corpus",
+                          heartbeat_sec=float(heartbeat_sec))
 
     result = base_corpus.run_base_corpus(
         base_cfg, root=repo_root, output_dir=base_out, raw_cache_dir=paths["raw_cache_dir"],
         log_dir=paths["run_log_dir"], progress_file=paths["progress_file"],
         console_log=paths["console_log"], checkpoint_dir=paths["checkpoint_dir"],
         refresh=bool(refresh_pages), offline=bool(offline), heartbeat_sec=float(heartbeat_sec),
-        session=base_session, echo=echo, start_ticker=start_ticker, run_id=run_id,
+        session=base_session, echo=echo, start_ticker=False, run_id=run_id, progress=progress,
     )
     elapsed = time.time() - t0
     ok = bool(result.get("complete")) and bool((result.get("validation") or {}).get("ok"))
@@ -1052,6 +1272,7 @@ def _stage_deterministic(
     )
     if not is_strength_tiers_mode(cfg):
         info: dict[str, Any] = {
+            "enabled": False, "configured_enabled": bool(mcfg.get("enabled")),
             "mode": "strength_tiers", "ops_config": list(mcfg.get("ops") or []),
             "per_tier": {}, "per_n": {}, "total_requested": 0, "total_generated": 0,
             "total_shortfall": 0, "attempts_total": 0, "skip_counts": {},
@@ -1082,6 +1303,10 @@ def _stage_deterministic(
             progress=progress, checkpoint=ckpt,
         )
         info = copy.deepcopy(info)
+        if not enabled:
+            info = _normalize_inactive_deterministic_info(
+                info, configured_enabled=bool(mcfg.get("enabled")),
+            )
     elapsed = time.time() - t0
     requested = int(info.get("total_requested", 0) or 0)
     shortfall = int(info.get("total_shortfall", 0) or 0)
@@ -1141,6 +1366,82 @@ def _make_llm_backend(
     raise ValueError(f"unknown LLM backend: {backend_kind!r} (expected 'openai' or 'replay')")
 
 
+def _normalize_inactive_llm_info(info: dict[str, Any], *, no_llm: bool, configured_enabled: bool) -> dict[str, Any]:
+    """Normalize skipped-LLM metadata so manifest stages/negatives agree with zero calls/rows."""
+    out = copy.deepcopy(info)
+    out["enabled"] = False
+    out["configured_enabled"] = bool(configured_enabled)
+    out["no_llm"] = bool(no_llm)
+    out["total_requested"] = 0
+    out["total_shortfall"] = 0
+    out["total_generated"] = 0
+    out["total_generated_single"] = 0
+    out["total_generated_multi"] = 0
+    out["attempts_total"] = 0
+    out["verify_attempts_total"] = 0
+    for container_key in ("per_tier", "per_n"):
+        container = out.get(container_key)
+        if not isinstance(container, dict):
+            continue
+        for st in container.values():
+            if not isinstance(st, dict):
+                continue
+            st["requested"] = 0
+            st["generated"] = 0
+            st["shortfall"] = 0
+            st["exhausted"] = False
+            if "value" in st:
+                st["value"] = 0
+            for fld in ("requested_by_n", "generated_by_n", "shortfall_by_n"):
+                if isinstance(st.get(fld), dict):
+                    st[fld] = {k: 0 for k in st[fld]}
+            bn = st.get("by_n")
+            if isinstance(bn, dict):
+                for nst in bn.values():
+                    if isinstance(nst, dict):
+                        nst["requested"] = 0
+                        nst["generated"] = 0
+                        nst["shortfall"] = 0
+                        nst["exhausted"] = False
+                        if "value" in nst:
+                            nst["value"] = 0
+    return out
+
+
+def _normalize_inactive_deterministic_info(info: dict[str, Any], *, configured_enabled: bool) -> dict[str, Any]:
+    """Normalize disabled deterministic stage metadata to zero requested/generated/shortfall."""
+    out = copy.deepcopy(info)
+    out["enabled"] = False
+    out["configured_enabled"] = bool(configured_enabled)
+    out["total_requested"] = 0
+    out["total_generated"] = 0
+    out["total_generated_single"] = 0
+    out["total_generated_multi"] = 0
+    out["total_shortfall"] = 0
+    out["attempts_total"] = 0
+    per_tier = out.get("per_tier")
+    if isinstance(per_tier, dict):
+        for st in per_tier.values():
+            if not isinstance(st, dict):
+                continue
+            for fld in ("requested", "generated", "shortfall", "attempts_total"):
+                st[fld] = 0
+            st["exhausted"] = False
+            for fld in ("requested_by_n", "generated_by_n", "shortfall_by_n"):
+                if isinstance(st.get(fld), dict):
+                    st[fld] = {k: 0 for k in st[fld]}
+    per_n = out.get("per_n")
+    if isinstance(per_n, dict):
+        for st in per_n.values():
+            if not isinstance(st, dict):
+                continue
+            for fld in ("requested", "generated", "shortfall", "attempts_total"):
+                st[fld] = 0
+            if "value" in st:
+                st["value"] = 0
+    return out
+
+
 def _stage_llm(
     spec: dict[str, Any], conv: dict[str, Any], det: dict[str, Any], *, progress: RunProgress,
     stage_status: StageStatus, paths: dict[str, Path], repo_root: Path, seed: int,
@@ -1148,7 +1449,6 @@ def _stage_llm(
 ) -> dict[str, Any]:
     stage = "llm"
     cfg = spec["cfg"]
-    pilot = spec["pilot"]
     anchors = conv["anchors"]
     base_rows = conv["human_rows"]
     langs = list(cfg["languages"])
@@ -1156,17 +1456,17 @@ def _stage_llm(
     stage_status.start(stage)
     t0 = time.time()
     lcfg = cfg["llm_perturbation"]
-    llm_cfg = cfg["llm"]
-    no_llm = bool(overrides.get("no_llm"))
-    active = bool(lcfg.get("enabled")) and not no_llm
-    provider_label = str(overrides.get("backend") or llm_cfg.get("backend") or "openai")
-    if provider_label in ("openai-batch", "batch"):
-        raise ValueError("Batch API is not supported: use 'openai' or 'replay'")
-    eff_model = str(overrides.get("model") or llm_cfg.get("model") or "gpt-6-luna")
-    eff_effort = str(overrides.get("reasoning_effort") or llm_cfg.get("reasoning_effort") or "low")
-    concurrency = int(overrides.get("concurrency") or llm_cfg.get("concurrency") or 4)
-    max_tokens = int(overrides.get("max_output_tokens") or pilot["llm_max_output_tokens"])
-    max_retries = int(llm_cfg.get("max_semantic_retries", 2))
+    eff = _effective_llm_settings(
+        spec, overrides, repo_root=repo_root, llm_backend=overrides.get("llm_backend"),
+    )
+    no_llm = bool(eff["no_llm"])
+    active = bool(eff["active"])
+    provider_label = str(eff["provider_label"])
+    eff_model = str(eff["configured_model"])
+    eff_effort = str(eff["configured_reasoning_effort"])
+    concurrency = int(eff["concurrency"])
+    max_tokens = int(eff["max_output_tokens"])
+    max_retries = int(eff["max_semantic_retries"])
     prompt_version, verify_prompt_version, prompt_version_id = _llm_prompt_versions_from_cfg(lcfg)
     requested_hint = int(sum(int(t["count"]) for t in (lcfg.get("strength_tiers") or {}).values())) if is_llm_strength_tiers_mode(cfg) else 0
 
@@ -1199,6 +1499,9 @@ def _stage_llm(
                 "per_tier": {}, "per_n": {}, "budget_stopped": False,
                 "note": f"LLM perturbation skipped ({reason}); no LLM calls or rows.",
             }
+        info = _normalize_inactive_llm_info(
+            info, no_llm=no_llm, configured_enabled=bool(lcfg.get("enabled")),
+        )
         usage_summary = _usage_summary(calls, failures)
         budget = {
             "configured": False, "max_cost_usd": None, "spent_usd": 0.0, "remaining_usd": None,
@@ -1218,18 +1521,15 @@ def _stage_llm(
         stage_status.finish(stage, "skipped", elapsed_sec=elapsed, requested=0, generated=0, shortfall=0,
                             cost_usd=0.0, reason=reason)
         return {"rows": rows, "info": info, "usage": usage_summary, "budget": budget, "runtime": llm_runtime,
-                "calls": calls, "failures": failures, "summary": summary}
+                "calls": calls, "failures": failures, "summary": summary,
+                "prompt_version": prompt_version, "verify_prompt_version": verify_prompt_version}
 
-    max_cost_usd = overrides.get("max_cost_usd")
-    if max_cost_usd is None:
-        max_cost_usd = pilot.get("llm_budget_cap_usd")
+    max_cost_usd = eff["max_cost_usd"]
     if max_cost_usd is None:
         raise ValueError(
             "LLM stage is enabled but no hard cost cap is configured; set pilot.llm_max_cost_usd "
             "(or --max-cost-usd) to a finite USD amount"
         )
-    if not _is_num(max_cost_usd) or float(max_cost_usd) < 0:
-        raise ValueError("LLM max cost cap must be a number >= 0")
     max_cost_usd = float(max_cost_usd)
 
     progress.emit(
@@ -1243,8 +1543,8 @@ def _stage_llm(
 
     raw_backend = _make_llm_backend(
         spec, paths, repo_root=repo_root, backend_kind=provider_label, model=eff_model,
-        reasoning_effort=eff_effort, replay_file=overrides.get("replay_file"),
-        replay_provider=overrides.get("replay_provider"), replay_model=overrides.get("replay_model"),
+        reasoning_effort=eff_effort, replay_file=eff["replay_file"],
+        replay_provider=eff["replay_provider"], replay_model=eff["replay_model"],
         max_output_tokens=max_tokens, llm_backend=overrides.get("llm_backend"),
     )
     llm_runtime = {
@@ -1259,14 +1559,22 @@ def _stage_llm(
     progress.emit(stage, "budget_guard_ready", max_cost_usd=guard.max_cost_usd, spent_usd=guard.spent_usd,
                   remaining_usd=guard.remaining_usd(), backend=llm_runtime["backend"], model=llm_runtime["model"])
 
-    stage_cfg = {"llm_perturbation": lcfg}
-    replay_sha = None
-    if provider_label == "replay":
-        rf = overrides.get("replay_file") or llm_cfg.get("replay_file")
-        if rf:
-            rf_path = _resolve_config_path(str(rf), repo_root)
-            if rf_path.exists():
-                replay_sha = _sha256_file(rf_path)
+    stage_cfg = {
+        "llm_perturbation": lcfg,
+        "llm_runtime": {
+            "backend": provider_label,
+            "model": llm_runtime["model"],
+            "configured_model": eff_model,
+            "reasoning_effort": eff_effort,
+            "concurrency": concurrency,
+            "max_output_tokens": max_tokens,
+            "max_semantic_retries": max_retries,
+            "max_cost_usd": max_cost_usd,
+            "replay_provider": eff["replay_provider"],
+            "replay_model": eff["replay_model"],
+        },
+    }
+    replay_sha = eff["replay_file_sha256"]
     backend_name = str(getattr(raw_backend, "name", provider_label))
     build_key = _stage_build_key(
         "llm", stage_cfg, seed, backend=backend_name, model=llm_runtime["model"] or "",
@@ -1610,17 +1918,7 @@ def _stage_rtt(
     active = bool(rcfg.get("enabled")) and requested_per_doc > 0 and bool(docs_plan)
     overall_requested = requested_per_doc * len(docs_plan) if active else 0
 
-    cap_sec: float | None
-    if overrides.get("rtt_time_cap_sec") is not None:
-        cap_sec = float(overrides["rtt_time_cap_sec"])
-    elif overrides.get("rtt_max_hours") is not None:
-        cap_sec = float(overrides["rtt_max_hours"]) * 3600.0
-    elif pilot.get("rtt_cap_hours") is not None:
-        cap_sec = float(pilot["rtt_cap_hours"]) * 3600.0
-    else:
-        cap_sec = None
-    if cap_sec is not None and cap_sec < 0:
-        raise ValueError("RTT wall-time cap must be >= 0")
+    cap_sec: float | None = _effective_rtt_cap_sec(pilot, overrides)
 
     types_desc = {
         str(k): {"type": str(v.get("type")), "enabled": bool(v.get("enabled", True))}
@@ -1647,19 +1945,29 @@ def _stage_rtt(
             progress=progress,
         )
         info = copy.deepcopy(info)
-        info.setdefault("docs_total", len(docs_plan))
-        info.setdefault("docs_processed_this_run", 0)
-        info.setdefault("docs_resumed_from_checkpoint", 0)
-        info.setdefault("docs_skipped_time_cap", 0)
-        info.setdefault("time_cap_reached", False)
+        info["enabled"] = False
+        info["configured_enabled"] = bool(rcfg.get("enabled"))
+        info["docs_total"] = len(docs_plan)
+        info["docs_covered"] = 0
+        info["total_requested"] = 0
+        info["total_generated"] = 0
+        info["total_shortfall"] = 0
+        info["docs_processed_this_run"] = 0
+        info["docs_resumed_from_checkpoint"] = 0
+        info["docs_skipped_time_cap"] = 0
+        info["time_cap_reached"] = False
+        info["per_doc"] = {}
         info["wall_time_cap_sec"] = cap_sec
         info["wall_time_cap_hours"] = round(cap_sec / 3600.0, 6) if cap_sec is not None else None
         info["elapsed_sec"] = round(time.time() - t0, 3)
         elapsed = time.time() - t0
         summary = {
             "stage": stage, "active": False, "reason": reason, "requested": 0, "generated": 0,
-            "shortfall": 0, "wall_time_cap_sec": cap_sec, "time_cap_reached": False, "info": info,
-            "checkpoint_dir": None, "build_key": None,
+            "shortfall": 0, "docs_total": len(docs_plan), "docs_covered": 0,
+            "docs_processed_this_run": 0, "docs_resumed_from_checkpoint": 0,
+            "docs_skipped_time_cap": 0, "wall_time_cap_sec": cap_sec,
+            "wall_time_cap_hours": (round(cap_sec / 3600.0, 6) if cap_sec is not None else None),
+            "time_cap_reached": False, "info": info, "checkpoint_dir": None, "build_key": None,
         }
         _atomic_write_json(paths["run_dir"] / "stages" / "rtt_summary.json", summary)
         progress.emit(stage, "stage_done", message=f"RTT stage skipped ({reason})", requested=0, generated=0,
@@ -1828,10 +2136,10 @@ def _stage_rtt(
 # ------------------------------------------------------------------------------------------------
 
 
-def _dataset_signature(spec: dict[str, Any], base_info: dict[str, Any], base_cfg: dict[str, Any],
-                       llm_stage: dict[str, Any]) -> str:
-    cfg = spec["cfg"]
-    base_manifest = base_info["manifest"]
+def _signature_payload(
+    cfg: dict[str, Any], base_cfg: dict[str, Any], base_manifest: dict[str, Any],
+    llm_view: dict[str, Any],
+) -> str:
     payload = {
         "schema": "orchestrated_pipeline_signature_v1",
         "name": cfg["name"],
@@ -1846,21 +2154,56 @@ def _dataset_signature(spec: dict[str, Any], base_info: dict[str, Any], base_cfg
         },
         "multi_perturbation": cfg["multi_perturbation"],
         "llm_perturbation": cfg["llm_perturbation"],
-        "llm_runtime": {
-            "enabled": bool(llm_stage.get("runtime", {}).get("backend") not in (None, "none")),
-            "backend": llm_stage.get("runtime", {}).get("backend"),
-            "model": llm_stage.get("runtime", {}).get("model"),
-            "reasoning_effort": llm_stage.get("runtime", {}).get("reasoning_effort"),
-            "max_output_tokens": llm_stage.get("runtime", {}).get("max_output_tokens"),
-            "prompt_version": llm_stage.get("prompt_version"),
-            "verify_prompt_version": llm_stage.get("verify_prompt_version"),
-            "replay_file_sha256": (llm_stage.get("summary") or {}).get("replay_file_sha256"),
-        },
+        "llm_runtime": llm_view,
         "rtt_perturbation": cfg["rtt_perturbation"],
         "triplets": cfg["triplets"],
         "evaluation": cfg["evaluation"],
     }
     return hash_payload(payload)
+
+
+def _dataset_signature(spec: dict[str, Any], base_info: dict[str, Any], base_cfg: dict[str, Any],
+                       llm_stage: dict[str, Any]) -> str:
+    cfg = spec["cfg"]
+    runtime = llm_stage.get("runtime") or {}
+    budget = llm_stage.get("budget") or {}
+    active = bool(runtime.get("backend") not in (None, "none"))
+    llm_view = {
+        "enabled": active,
+        "backend": runtime.get("backend"),
+        "model": runtime.get("model"),
+        "reasoning_effort": runtime.get("reasoning_effort"),
+        "concurrency": runtime.get("concurrency"),
+        "max_output_tokens": runtime.get("max_output_tokens"),
+        "max_semantic_retries": runtime.get("max_semantic_retries"),
+        "max_cost_usd": budget.get("max_cost_usd") if active else None,
+        "prompt_version": llm_stage.get("prompt_version"),
+        "verify_prompt_version": llm_stage.get("verify_prompt_version"),
+        "replay_file_sha256": (llm_stage.get("summary") or {}).get("replay_file_sha256"),
+    }
+    return _signature_payload(cfg, base_cfg, base_info["manifest"], llm_view)
+
+
+def _preflight_signature(spec: dict[str, Any], eff_llm: dict[str, Any]) -> str:
+    cfg = spec["cfg"]
+    base_cfg = spec["base_cfg"]
+    plan, _dups = base_corpus.build_candidate_plan(base_cfg)
+    pool_hash = base_corpus.compute_pool_hash(base_cfg, plan)
+    active = bool(eff_llm["active"])
+    llm_view = {
+        "enabled": active,
+        "backend": eff_llm["backend"] if active else "none",
+        "model": eff_llm["model"] if active else None,
+        "reasoning_effort": eff_llm["reasoning_effort"] if active else None,
+        "concurrency": int(eff_llm["concurrency"]),
+        "max_output_tokens": int(eff_llm["max_output_tokens"]),
+        "max_semantic_retries": int(eff_llm["max_semantic_retries"]),
+        "max_cost_usd": eff_llm["max_cost_usd"] if active else None,
+        "prompt_version": eff_llm["prompt_version"],
+        "verify_prompt_version": eff_llm["verify_prompt_version"],
+        "replay_file_sha256": eff_llm["replay_file_sha256"] if active else None,
+    }
+    return _signature_payload(cfg, base_cfg, {"selection": {"pool_hash": pool_hash}}, llm_view)
 
 
 def _build_groups_block(rows: list[dict[str, Any]], docs_out: list[dict[str, Any]],
@@ -2131,32 +2474,142 @@ def _render_pilot_reader(manifest: dict[str, Any], triplets: list[dict[str, Any]
     return "\n".join(parts)
 
 
-def _export_dataset_zip(dataset_dir: Path, exports_dir: Path, stem: str) -> tuple[Path, str, list[str]]:
-    """Deterministic zip + sha256 sidecar (same format as scripts/export_dataset.py) + verification."""
+def _discard_prepared_export(prep: dict[str, Any] | None) -> None:
+    if not prep:
+        return
+    for key in ("tmp_zip", "tmp_side"):
+        p = prep.get(key)
+        if p is not None:
+            try:
+                Path(p).unlink(missing_ok=True)
+            except OSError:
+                pass
+    prep["tmp_zip"] = None
+    prep["tmp_side"] = None
+    prep["ok"] = False
+
+
+def _prepare_export_zip(dataset_dir: Path, exports_dir: Path, stem: str) -> dict[str, Any]:
+    """Build + verify a deterministic zip/sidecar in TEMP files (not yet published)."""
     exports_dir = Path(exports_dir)
     exports_dir.mkdir(parents=True, exist_ok=True)
     zip_path = exports_dir / f"{stem}.zip"
+    sidecar_path = exports_dir / f"{stem}.zip.sha256"
+    token = f"{os.getpid()}.{time.time_ns()}"
+    tmp_zip = exports_dir / f".{stem}.zip.{token}.tmp"
+    tmp_side = exports_dir / f".{stem}.zip.sha256.{token}.tmp"
     files = sorted((p for p in dataset_dir.rglob("*") if p.is_file()),
                    key=lambda p: p.relative_to(dataset_dir).as_posix())
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for p in files:
-            arcname = p.relative_to(dataset_dir).as_posix()
-            zi = zipfile.ZipInfo(arcname, date_time=_FIXED_ZIP_DT)
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            zi.external_attr = 0o644 << 16
-            zf.writestr(arcname, p.read_bytes())
-    sha = _sha256_file(zip_path)
-    (exports_dir / f"{stem}.zip.sha256").write_text(f"{sha}  {zip_path.name}\n", encoding="ascii")
-    problems: list[str] = []
-    with zipfile.ZipFile(zip_path) as zf:
-        names = sorted(zf.namelist())
-        expected = sorted(p.relative_to(dataset_dir).as_posix() for p in files)
-        if names != expected:
-            problems.append(f"zip entries {names} != dataset files {expected}")
-        for name in names:
-            if name in expected and zf.read(name) != (dataset_dir / name).read_bytes():
-                problems.append(f"zip entry differs from dataset file: {name}")
-    return zip_path, sha, problems
+    prep: dict[str, Any] = {
+        "ok": False, "problems": [], "zip_path": zip_path, "sidecar": sidecar_path,
+        "sha256": "", "bytes": 0, "tmp_zip": tmp_zip, "tmp_side": tmp_side,
+    }
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            for p in files:
+                arcname = p.relative_to(dataset_dir).as_posix()
+                zi = zipfile.ZipInfo(arcname, date_time=_FIXED_ZIP_DT)
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.external_attr = 0o644 << 16
+                zf.writestr(arcname, p.read_bytes())
+        with tmp_zip.open("r+b") as fh:
+            os.fsync(fh.fileno())
+        sha = _sha256_file(tmp_zip)
+        side_text = f"{sha}  {zip_path.name}\n"
+        with tmp_side.open("w", encoding="ascii", newline="\n") as fh:
+            fh.write(side_text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        prep["sha256"] = sha
+        prep["bytes"] = tmp_zip.stat().st_size
+        problems: list[str] = []
+        with zipfile.ZipFile(tmp_zip) as zf:
+            names = sorted(zf.namelist())
+            expected = sorted(p.relative_to(dataset_dir).as_posix() for p in files)
+            if names != expected:
+                problems.append(f"zip entries {names} != dataset files {expected}")
+            for name in names:
+                if name in expected and zf.read(name) != (dataset_dir / name).read_bytes():
+                    problems.append(f"zip entry differs from dataset file: {name}")
+        prep["problems"] = problems
+        if problems:
+            _discard_prepared_export(prep)
+            prep["ok"] = False
+            return prep
+        prep["ok"] = True
+        return prep
+    except Exception:
+        _discard_prepared_export(prep)
+        raise
+
+
+def _publish_prepared_export(prep: dict[str, Any]) -> None:
+    """Atomically replace final zip+sidecar from verified temp files, rolling back on failure."""
+    if not prep.get("ok"):
+        raise OrchestratorError(f"export archive was not successfully prepared: {prep.get('problems')}")
+    zip_path = Path(prep["zip_path"])
+    sidecar_path = Path(prep["sidecar"])
+    tmp_zip = Path(prep["tmp_zip"])
+    tmp_side = Path(prep["tmp_side"])
+    token = f"{os.getpid()}.{time.time_ns()}"
+    backups: list[tuple[Path, Path | None]] = []
+    published: list[Path] = []
+    try:
+        for target in (zip_path, sidecar_path):
+            if target.exists():
+                bak = target.with_name(f".{target.name}.bak.{token}")
+                os.replace(target, bak)
+                backups.append((target, bak))
+            else:
+                backups.append((target, None))
+        os.replace(tmp_zip, zip_path)
+        published.append(zip_path)
+        prep["tmp_zip"] = None
+        os.replace(tmp_side, sidecar_path)
+        published.append(sidecar_path)
+        prep["tmp_side"] = None
+    except Exception:
+        for target in published:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for target, bak in backups:
+            if bak is not None and bak.exists():
+                try:
+                    os.replace(bak, target)
+                except OSError:
+                    pass
+        raise
+    else:
+        for _target, bak in backups:
+            if bak is not None:
+                try:
+                    bak.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    finally:
+        _discard_prepared_export(prep)
+
+
+def _export_dataset_zip(dataset_dir: Path, exports_dir: Path, stem: str) -> tuple[Path, str, list[str]]:
+    """Deterministic zip + sha256 sidecar (same format as scripts/export_dataset.py) + verification.
+
+    Writes to temp files, verifies round-trip, then atomically replaces both final files; on a
+    verification failure nothing is replaced and no temp/partial files remain.
+    """
+    prep = _prepare_export_zip(dataset_dir, exports_dir, stem)
+    zip_path = Path(prep["zip_path"])
+    sha = str(prep["sha256"])
+    if not prep["ok"]:
+        problems = list(prep.get("problems") or [])
+        return zip_path, sha, problems
+    try:
+        _publish_prepared_export(prep)
+    except Exception:
+        _discard_prepared_export(prep)
+        raise
+    return zip_path, sha, []
 
 
 def finalize_pilot_dataset(
@@ -2164,6 +2617,7 @@ def finalize_pilot_dataset(
     rtt_stage: dict[str, Any], *, base_info: dict[str, Any], paths: dict[str, Path], run_id: str,
     stage_snapshot: list[dict[str, Any]], stage_status: StageStatus, progress: RunProgress,
     run_elapsed_sec: float, overwrite: bool, export_enabled: bool, run_eval_hook: bool,
+    heartbeat_sec: float | None = None,
 ) -> dict[str, Any]:
     stage = "finalize"
     cfg = spec["cfg"]
@@ -2468,8 +2922,7 @@ def finalize_pilot_dataset(
             "cap_sec": rtt_stage["summary"].get("wall_time_cap_sec"),
             "time_cap_reached": bool(rtt_stage["summary"].get("time_cap_reached")),
             "docs_total": int(rtt_stage["summary"].get("docs_total", 0) or 0),
-            "docs_covered": int(rtt_stage["summary"].get("docs_processed_this_run", 0) or 0)
-            + int(rtt_stage["summary"].get("docs_resumed_from_checkpoint", 0) or 0),
+            "docs_covered": int(rtt_info.get("docs_covered", 0) or 0),
             "docs_skipped_time_cap": int(rtt_stage["summary"].get("docs_skipped_time_cap", 0) or 0),
             "scope": "per invocation; resumed runs get a fresh cap and restore completed document checkpoints",
         }
@@ -2529,6 +2982,7 @@ def finalize_pilot_dataset(
                 "log_dir": str(paths["run_log_dir"]),
                 "progress_file": str(paths["progress_file"]),
                 "console_log": str(paths["console_log"]),
+                "heartbeat_sec": float(heartbeat_sec if heartbeat_sec is not None else spec["pilot"]["heartbeat_sec"]),
                 "stage_status_file": str(paths["stage_status_file"]),
                 "checkpoint_dir": str(paths["checkpoint_dir"]),
                 "stage_checkpoint_dir": str(paths["stage_checkpoint_dir"]),
@@ -2627,10 +3081,14 @@ def finalize_pilot_dataset(
                 "batch_ids": [],
                 "batch_requests": usage_summary["batch_requests"],
                 "stages": (
-                    ["llm_perturb"] if llm_rows or llm_info.get("enabled")
+                    ["llm_perturb"]
+                    if (llm_info.get("enabled") and not llm_info.get("no_llm"))
                     else []
                 ) + (
-                    ["llm_perturb_verify"] if (llm_info.get("enabled") and cfg["llm_perturbation"].get("verify", True)) else []
+                    ["llm_perturb_verify"]
+                    if (llm_info.get("enabled") and not llm_info.get("no_llm")
+                        and cfg["llm_perturbation"].get("verify", True))
+                    else []
                 ),
                 "no_improve_stage": True,
                 "llm_perturb_requests": sum(1 for c in calls if c.get("kind") == "llm_perturb"),
@@ -2762,27 +3220,66 @@ def finalize_pilot_dataset(
         progress.emit(stage, "validation_ok", message="pilot output validation passed on staging directory",
                       files=len(files_info), triplets=len(triplets), candidates=len(all_rows))
 
-        _finalize_staging(staging, out_dir)
-        staging = out_dir  # ownership moved; finally block must not delete published dir
-        manifest_sha = _sha256_file(out_dir / "manifest.json")
-
         export_info: dict[str, Any] = {"enabled": bool(export_enabled)}
+        prep: dict[str, Any] | None = None
         if export_enabled:
             export_stem = paths["export_name"]
-            zip_path, zip_sha, problems = _export_dataset_zip(out_dir, paths["exports_dir"], export_stem)
+            prep = _prepare_export_zip(staging, paths["exports_dir"], export_stem)
             export_info.update({
-                "enabled": True, "zip_path": str(zip_path), "sha256": zip_sha,
-                "sidecar": str(paths["exports_dir"] / f"{export_stem}.zip.sha256"),
-                "bytes": zip_path.stat().st_size, "verified": not problems, "problems": problems[:10],
+                "enabled": True, "zip_path": str(prep["zip_path"]), "sha256": prep["sha256"],
+                "sidecar": str(prep["sidecar"]), "bytes": int(prep.get("bytes") or 0),
+                "verified": bool(prep.get("ok")), "problems": list(prep.get("problems") or [])[:10],
             })
-            if problems:
-                msg = f"export verification failed for {zip_path}: {problems[:5]}"
+            if not prep.get("ok"):
+                problems = list(prep.get("problems") or [])
+                msg = f"export verification failed for {prep['zip_path']}: {problems[:5]}"
                 progress.emit(stage, "export_failed", message=msg, problems=problems[:10])
                 stage_status.finish(stage, "failed", elapsed_sec=time.time() - t0, error=msg,
-                                    out_dir=str(out_dir), manifest_sha256=manifest_sha, export=export_info)
+                                    out_dir=str(out_dir), export=export_info)
                 raise OrchestratorError(msg)
+
+        # Publish the dataset + export as one rollback-safe operation. The export archive has
+        # already been fully written/verified in temp files before any final artifact is replaced.
+        backup_out: Path | None = None
+        try:
+            if out_dir.exists():
+                backup_out = out_dir.with_name(f"{out_dir.name}.old-{os.getpid()}-{time.time_ns()}")
+                os.replace(out_dir, backup_out)
+            try:
+                os.replace(staging, out_dir)
+            except Exception:
+                if backup_out is not None and backup_out.exists() and not out_dir.exists():
+                    os.replace(backup_out, out_dir)
+                raise
+            if prep is not None:
+                try:
+                    _publish_prepared_export(prep)
+                except Exception as exc:
+                    shutil.rmtree(out_dir, ignore_errors=True)
+                    if backup_out is not None and backup_out.exists():
+                        os.replace(backup_out, out_dir)
+                    msg = f"export publish failed for {prep.get('zip_path')}: {type(exc).__name__}: {exc}"
+                    export_info.update({"verified": False, "problems": [str(exc)[:300]]})
+                    progress.emit(stage, "export_failed", message=msg, error=str(exc)[:300])
+                    stage_status.finish(stage, "failed", elapsed_sec=time.time() - t0, error=msg,
+                                        out_dir=str(out_dir), export=export_info)
+                    raise OrchestratorError(msg) from exc
+            if backup_out is not None:
+                shutil.rmtree(backup_out, ignore_errors=True)
+        except Exception:
+            if backup_out is not None and backup_out.exists() and out_dir.exists():
+                # Only restore the old dataset if the rollback above has not already done so.
+                pass
+            if prep is not None and prep.get("ok"):
+                _discard_prepared_export(prep)
+            raise
+        staging = out_dir  # ownership moved; finally block must not delete published dir
+        manifest_sha = _sha256_file(out_dir / "manifest.json")
+        if export_enabled:
+            zip_sha = str(export_info.get("sha256") or "")
             progress.emit(stage, "exported", message="deterministic dataset zip exported and verified",
-                          zip_path=str(zip_path), sha256=zip_sha, bytes=export_info["bytes"])
+                          zip_path=str(export_info.get("zip_path")), sha256=zip_sha,
+                          bytes=int(export_info.get("bytes") or 0))
         else:
             progress.emit(stage, "export_skipped", message="export disabled by config/CLI")
 
@@ -2835,6 +3332,201 @@ def _render_pilot_license_preview(langs: list[str]) -> str:
 # ------------------------------------------------------------------------------------------------
 # Offline pilot output validator
 # ------------------------------------------------------------------------------------------------
+
+
+def _validate_rtt_nonselection_row(
+    rid: str, r: dict[str, Any], rtt_blk: dict[str, Any], base_text: str, *, lang: str,
+    base_rid: Any, rcfg: dict[str, Any], sv: Any, errors: list[str],
+) -> None:
+    """Typed (non-selection) or legacy single-segment RTT row checks (ported from stock validator)."""
+    src_sent = rtt_blk.get("source_sentence")
+    pivot_text = rtt_blk.get("pivot_text")
+    back = rtt_blk.get("back_translated_sentence")
+    pivot = rtt_blk.get("pivot")
+    seg_s, seg_e = rtt_blk.get("segment_start"), rtt_blk.get("segment_end")
+    rtt_type_v = rtt_blk.get("rtt_type")
+    rtt_hops_v = rtt_blk.get("hops")
+    pivot_chain_v = rtt_blk.get("pivot_chain")
+    hop_dirs_v = rtt_blk.get("hop_directions")
+    hop_outputs_v = rtt_blk.get("hop_outputs")
+    rtt_types_cfg = rcfg.get("types") if isinstance(rcfg.get("types"), dict) else {}
+    rtt_typed_cfg = isinstance(rcfg.get("types"), dict)
+    rtt_pivots = [str(p) for p in (rcfg.get("pivots") or [])]
+    tier = r.get("base_tier")
+    aid = r.get("anchor_id")
+    row_typed = any(
+        k in rtt_blk for k in ("rtt_type", "hops", "pivot_chain", "hop_directions", "hop_outputs")
+    )
+    if rtt_typed_cfg and not row_typed:
+        errors.append(f"{rid}: typed RTT config requires row metadata rtt_type/hops/pivot_chain/hop_directions/hop_outputs")
+    if not isinstance(src_sent, str) or not src_sent or "\n" in src_sent or "\r" in src_sent:
+        errors.append(f"{rid}: RTT source_sentence missing/invalid")
+        src_sent = ""
+    if not isinstance(pivot_text, str) or not pivot_text or "\n" in pivot_text or "\r" in pivot_text:
+        errors.append(f"{rid}: RTT pivot_text missing/invalid")
+    if not isinstance(back, str) or not back or "\n" in back or "\r" in back:
+        errors.append(f"{rid}: RTT back_translated_sentence missing/invalid")
+        back = ""
+    exp_dirs: list[str] | None = None
+    if row_typed:
+        if not isinstance(rtt_type_v, str) or rtt_type_v not in RTT_TYPES:
+            errors.append(f"{rid}: RTT rtt_type {rtt_type_v!r} invalid (allowed: {list(RTT_TYPES)})")
+            typed_entries = []
+        else:
+            typed_entries = [
+                e for e in rtt_types_cfg.values()
+                if isinstance(e, dict) and e.get("type") == rtt_type_v and e.get("enabled", True)
+            ]
+            if not typed_entries:
+                errors.append(f"{rid}: RTT rtt_type {rtt_type_v!r} has no configured typed entry")
+        allowed_typed_pivots: list[str] = []
+        for e in typed_entries:
+            for p in e.get("pivots") or []:
+                if p not in allowed_typed_pivots:
+                    allowed_typed_pivots.append(str(p))
+        allowed_hops = RTT_ALLOWED_HOPS.get(str(rtt_type_v), ())
+        hops_ok = isinstance(rtt_hops_v, int) and not isinstance(rtt_hops_v, bool) and rtt_hops_v in allowed_hops
+        if not hops_ok:
+            errors.append(f"{rid}: RTT hops {rtt_hops_v!r} invalid for rtt_type {rtt_type_v!r}; allowed: {list(allowed_hops)}")
+        if not isinstance(pivot_chain_v, list):
+            errors.append(f"{rid}: RTT pivot_chain must be a list")
+            pivot_chain_v = []
+        if hops_ok and len(pivot_chain_v) != int(rtt_hops_v):
+            errors.append(f"{rid}: RTT pivot_chain length {len(pivot_chain_v)} != hops {rtt_hops_v}")
+        chain_ok = True
+        for p in pivot_chain_v:
+            if not isinstance(p, str) or not p:
+                errors.append(f"{rid}: RTT pivot_chain entry {p!r} invalid")
+                chain_ok = False
+            elif p == lang:
+                errors.append(f"{rid}: RTT pivot_chain contains target language {lang!r}")
+                chain_ok = False
+            elif p not in allowed_typed_pivots:
+                errors.append(f"{rid}: RTT pivot_chain pivot {p!r} not in configured pivots for {rtt_type_v!r}: {allowed_typed_pivots}")
+                chain_ok = False
+        if len(set(p for p in pivot_chain_v if isinstance(p, str))) != len(pivot_chain_v):
+            errors.append(f"{rid}: RTT pivot_chain pivots must be distinct")
+            chain_ok = False
+        if chain_ok and pivot_chain_v:
+            if pivot != pivot_chain_v[0]:
+                errors.append(f"{rid}: RTT pivot {pivot!r} != pivot_chain[0] {pivot_chain_v[0]!r}")
+            exp_dirs = (
+                [f"{lang}->{pivot_chain_v[0]}"]
+                + [f"{pivot_chain_v[k]}->{pivot_chain_v[k + 1]}" for k in range(len(pivot_chain_v) - 1)]
+                + [f"{pivot_chain_v[-1]}->{lang}"]
+            )
+            if hop_dirs_v != exp_dirs:
+                errors.append(f"{rid}: RTT hop_directions {hop_dirs_v!r} != expected {exp_dirs!r}")
+            if not isinstance(hop_outputs_v, list) or len(hop_outputs_v) != len(exp_dirs):
+                errors.append(f"{rid}: RTT hop_outputs must be a list of length {len(exp_dirs)}")
+            else:
+                if any(not isinstance(x, str) or not x or "\n" in x or "\r" in x for x in hop_outputs_v):
+                    errors.append(f"{rid}: RTT hop_outputs entries must be non-empty single-line strings")
+                else:
+                    if hop_outputs_v[0] != pivot_text:
+                        errors.append(f"{rid}: RTT pivot_text != hop_outputs[0]")
+                    if hop_outputs_v[-1] != back:
+                        errors.append(f"{rid}: RTT back_translated_sentence != hop_outputs[-1]")
+        if not rtt_typed_cfg:
+            errors.append(f"{rid}: RTT row carries typed metadata but config has no rtt_perturbation.types")
+    else:
+        if not isinstance(pivot, str) or pivot not in rtt_pivots or pivot == lang:
+            errors.append(f"{rid}: RTT pivot {pivot!r} invalid or not in configured rtt_perturbation.pivots")
+    if rtt_blk.get("provider") != "argos":
+        errors.append(f"{rid}: RTT provider must be 'argos'")
+    rtt_models = rtt_blk.get("models")
+    if not isinstance(rtt_models, dict):
+        errors.append(f"{rid}: RTT models must be an object")
+        rtt_models = {}
+    elif row_typed:
+        if exp_dirs is not None:
+            if set(rtt_models) != set(exp_dirs):
+                errors.append(f"{rid}: RTT models keys {sorted(rtt_models)} != hop_directions {sorted(exp_dirs)}")
+            for dir_key in exp_dirs:
+                if not isinstance(rtt_models.get(dir_key), str) or not rtt_models.get(dir_key):
+                    errors.append(f"{rid}: RTT models missing version for {dir_key!r}")
+    elif isinstance(pivot, str) and pivot:
+        for dir_key in (f"{lang}->{pivot}", f"{pivot}->{lang}"):
+            if not isinstance(rtt_models.get(dir_key), str) or not rtt_models.get(dir_key):
+                errors.append(f"{rid}: RTT models missing version for {dir_key!r}")
+    exp_pert = f"rtt_{pivot}" if isinstance(pivot, str) else None
+    if r.get("perturbation") != exp_pert:
+        errors.append(f"{rid}: rtt_perturbed perturbation {r.get('perturbation')!r} != {exp_pert!r}")
+    if r.get("perturbation_ops") != [exp_pert]:
+        errors.append(f"{rid}: rtt_perturbed perturbation_ops must be [{exp_pert!r}]")
+    nrid = str(rid)
+    if isinstance(pivot, str) and tier and lang:
+        prefix = f"{aid}:{lang}:{tier}:rtt_"
+        if not nrid.startswith(prefix):
+            errors.append(f"{rid}: rtt_perturbed record_id must start with {prefix!r}")
+        else:
+            seq, _, rest = nrid[len(prefix):].partition("_")
+            if not seq.isdigit() or int(seq) < 1 or rest != pivot:
+                errors.append(f"{rid}: rtt_perturbed record_id suffix must be 'rtt_<seq>_<pivot>' with pivot {pivot!r}")
+    if not (isinstance(seg_s, int) and not isinstance(seg_s, bool)
+            and isinstance(seg_e, int) and not isinstance(seg_e, bool)
+            and 0 <= seg_s < seg_e <= len(base_text)):
+        errors.append(f"{rid}: RTT bad segment_start/segment_end {seg_s}:{seg_e} for base_text len {len(base_text)}")
+    else:
+        if base_text[seg_s:seg_e] != src_sent:
+            errors.append(f"{rid}: base_text[segment_start:segment_end] != source_sentence")
+        exp_cand = base_text[:seg_s] + back + base_text[seg_e:]
+        if r.get("candidate_text") != exp_cand:
+            errors.append(f"{rid}: candidate_text != base_text[:segment_start] + back_translated_sentence + base_text[segment_end:]")
+    if src_sent:
+        if src_sent == back:
+            errors.append(f"{rid}: RTT back_translated_sentence must differ from source_sentence (no-op)")
+        if base_text.count(src_sent) != 1:
+            errors.append(f"{rid}: RTT source_sentence is not unique in base_text")
+        if not sv._is_prose_like(src_sent):
+            errors.append(f"{rid}: RTT source_sentence is not prose-like")
+        wc_src = sv.word_count(src_sent)
+        if not (10 <= wc_src <= 40):
+            errors.append(f"{rid}: RTT source_sentence word count {wc_src} not in [10, 40]")
+        if not any(ch.isalpha() for ch in back):
+            errors.append(f"{rid}: RTT back_translated_sentence has no letters")
+        if not _language_sanity(back, lang):
+            errors.append(f"{rid}: RTT back_translated_sentence fails script/length sanity")
+        rtt_min_lev = float(rcfg.get("min_levenshtein_ratio", 0.01))
+        rtt_max_lev = float(rcfg.get("max_levenshtein_ratio", 0.35))
+        rtt_min_wl = float(rcfg.get("min_word_length_ratio", 0.6))
+        rtt_max_wl = float(rcfg.get("max_word_length_ratio", 1.7))
+        ratio_exp = round(float(sv.llm_levenshtein_ratio(src_sent, back)), 6)
+        if rtt_blk.get("levenshtein_ratio") != ratio_exp:
+            errors.append(f"{rid}: RTT levenshtein_ratio {rtt_blk.get('levenshtein_ratio')!r} != recomputed {ratio_exp}")
+        if not (rtt_min_lev <= ratio_exp <= rtt_max_lev):
+            errors.append(f"{rid}: RTT levenshtein_ratio {ratio_exp} outside configured [{rtt_min_lev}, {rtt_max_lev}]")
+        sim_exp = round(difflib.SequenceMatcher(None, src_sent, back, autojunk=False).ratio(), 4)
+        if rtt_blk.get("similarity") != sim_exp:
+            errors.append(f"{rid}: RTT similarity {rtt_blk.get('similarity')!r} != recomputed {sim_exp}")
+        in_w_exp = max(1, int(sv.word_count(src_sent)))
+        out_w_exp = max(1, int(sv.word_count(back)))
+        wlr_exp = round(out_w_exp / in_w_exp, 6)
+        if rtt_blk.get("input_words") != in_w_exp or rtt_blk.get("output_words") != out_w_exp:
+            errors.append(f"{rid}: RTT input_words/output_words != recomputed {in_w_exp}/{out_w_exp}")
+        if rtt_blk.get("word_length_ratio") != wlr_exp:
+            errors.append(f"{rid}: RTT word_length_ratio {rtt_blk.get('word_length_ratio')!r} != recomputed {wlr_exp}")
+        if not (rtt_min_wl <= wlr_exp <= rtt_max_wl):
+            errors.append(f"{rid}: RTT word_length_ratio {wlr_exp} outside configured [{rtt_min_wl}, {rtt_max_wl}]")
+        if not isinstance(rtt_blk.get("attempt"), int) or isinstance(rtt_blk.get("attempt"), bool) or rtt_blk.get("attempt") < 0:
+            errors.append(f"{rid}: RTT attempt must be a non-negative integer")
+        prov_rtt = r.get("provenance") or {}
+        if not isinstance(prov_rtt, dict):
+            errors.append(f"{rid}: RTT provenance must be an object")
+            prov_rtt = {}
+        if prov_rtt.get("generator") != "rtt" or prov_rtt.get("provider") != "argos":
+            errors.append(f"{rid}: RTT provenance generator/provider must be 'rtt'/'argos'")
+        if prov_rtt.get("base_record_id") != base_rid:
+            errors.append(f"{rid}: RTT provenance.base_record_id mismatch")
+        if prov_rtt.get("models") != rtt_models:
+            errors.append(f"{rid}: RTT provenance.models != annotations.rtt.models")
+        if row_typed:
+            for field, exp_val in (
+                ("rtt_type", rtt_type_v), ("hops", rtt_hops_v), ("pivot_chain", pivot_chain_v),
+                ("pivots", pivot_chain_v), ("hop_directions", hop_dirs_v), ("hop_outputs", hop_outputs_v),
+            ):
+                if prov_rtt.get(field) != exp_val:
+                    errors.append(f"{rid}: RTT provenance.{field} != annotations.rtt.{field}")
 
 
 def validate_pilot_output(dataset_dir: str | Path) -> list[str]:
@@ -3130,6 +3822,372 @@ def validate_pilot_output(dataset_dir: str | Path) -> list[str]:
     if extra_human:
         errors.append(f"human rows for unknown doc keys: {sorted(extra_human)[:5]}")
 
+    # ---- Strong per-row semantic / replay validation (reusing stock triplet validator helpers) ----
+    sv = _stock_validator()
+    mcfg = cfgm.get("multi_perturbation") or {}
+    lcfg_m = cfgm.get("llm_perturbation") or {}
+    rcfg_m = cfgm.get("rtt_perturbation") or {}
+    m_strength_cfg = mcfg.get("strength_tiers") if isinstance(mcfg.get("strength_tiers"), dict) else {}
+    l_strength_cfg = lcfg_m.get("strength_tiers") if isinstance(lcfg_m.get("strength_tiers"), dict) else {}
+    llm_pv_expected, llm_verify_pv_expected, _llm_pv_id = _llm_prompt_versions_from_cfg(lcfg_m)
+    llm_verify_cfg = bool(lcfg_m.get("verify", True))
+    llm_verify_explicit = "verify" in lcfg_m
+    rtt_selection_expected_plans: dict[tuple[str, int], dict[str, Any]] = {}
+    if isinstance(rcfg_m.get("selection"), dict):
+        human_rows_all = [r for r in rows if r.get("candidate_kind") == "human"]
+        try:
+            for _dp in _eligible_rtt_bases(human_rows_all, str(rcfg_m.get("base_tier", "better"))):
+                _did = str(_dp["doc_id"])
+                _bases_dp = list(_dp["bases"])
+                _bids = [str(b.get("record_id")) for b in _bases_dp]
+                _btexts = {str(b.get("record_id")): str(b.get("candidate_text")) for b in _bases_dp}
+                _plans = compute_document_selection_plans(rcfg_m, _did, _btexts, _bids)
+                for _pidx, _pobj in _plans.items():
+                    rtt_selection_expected_plans[(_did, int(_pidx))] = _pobj
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"manifest config.rtt_perturbation.selection invalid: {type(exc).__name__}: {exc}")
+
+    def _stock_checks(rid_v: str, fn: Any) -> None:
+        try:
+            probs = fn()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{rid_v}: malformed payload during semantic validation ({type(exc).__name__}: {exc})")
+            return
+        for prob in probs or []:
+            errors.append(prob if str(prob).startswith(rid_v) else f"{rid_v}: {prob}")
+
+    for i, r in enumerate(rows):
+        rid = str(r.get("record_id") or f"row[{i}]")
+        kind = r.get("candidate_kind")
+        cand_text = r.get("candidate_text")
+        if not isinstance(cand_text, str) or not cand_text.strip():
+            errors.append(f"{rid}: candidate_text must be a non-empty string")
+            cand_text = cand_text if isinstance(cand_text, str) else ""
+        aid, lg = r.get("anchor_id"), r.get("lang")
+        if kind == "human":
+            doc = doc_by_id.get(str(r.get("doc_id")))
+            if doc is not None and r.get("candidate_text") != doc.get("text"):
+                errors.append(f"{rid}: human candidate_text differs from documents.jsonl text")
+            continue
+        if kind not in ("perturbed", "llm_perturbed", "rtt_perturbed"):
+            continue
+        base_rid = r.get("base_record_id")
+        base_row = row_by_id.get(str(base_rid))
+        base_text = r.get("base_text")
+        if base_row is None:
+            errors.append(f"{rid}: base_record_id {base_rid!r} not found")
+        else:
+            if base_row.get("candidate_kind") != "human":
+                errors.append(f"{rid}: base row must be the human row in human-only output")
+            if base_row.get("lang") != lg or base_row.get("anchor_id") != aid:
+                errors.append(f"{rid}: base row lang/anchor mismatch")
+            if base_row.get("candidate_text") != base_text:
+                errors.append(f"{rid}: base_text != base row candidate_text")
+        if str(base_rid) != f"{aid}:{lg}:human":
+            errors.append(f"{rid}: base_record_id must be {aid}:{lg}:human")
+        if not isinstance(base_text, str) or not base_text:
+            errors.append(f"{rid}: base_text missing/empty")
+            base_text = base_text if isinstance(base_text, str) else ""
+        if base_text and cand_text == base_text:
+            errors.append(f"{rid}: negative candidate_text is identical to base_text (no-op)")
+        ann = r.get("annotations") if isinstance(r.get("annotations"), dict) else {}
+        errs = ann.get("errors")
+        if not isinstance(errs, list):
+            errors.append(f"{rid}: annotations.errors must be a list")
+            errs = []
+
+        if kind == "perturbed":
+            ops_field = r.get("perturbation_ops")
+            complexity = r.get("complexity")
+            if not isinstance(ops_field, list) or not ops_field or any(
+                not isinstance(o, str) or o not in sv.PERTURBATIONS for o in ops_field
+            ):
+                errors.append(f"{rid}: perturbed perturbation_ops invalid: {ops_field!r}")
+                ops_field = []
+            else:
+                ops_field = list(ops_field)
+            if len(set(ops_field)) != len(ops_field):
+                errors.append(f"{rid}: perturbed perturbation_ops contains duplicates")
+            mops_cfg = mcfg.get("ops") if isinstance(mcfg.get("ops"), list) else []
+            if mops_cfg:
+                bad_ops = [o for o in ops_field if o not in mops_cfg]
+                if bad_ops:
+                    errors.append(f"{rid}: perturbed ops not in configured multi_perturbation.ops: {bad_ops}")
+                else:
+                    idxs = [mops_cfg.index(o) for o in ops_field]
+                    if idxs != sorted(idxs):
+                        errors.append(f"{rid}: perturbed perturbation_ops are not in canonical multi_perturbation.ops order")
+            if "untranslated_insert" in ops_field:
+                errors.append(f"{rid}: untranslated_insert is not allowed in the triplet negative pool")
+            k = len(ops_field)
+            n_inj = r.get("n_injected_errors")
+            if not _is_int(n_inj) or n_inj != k:
+                errors.append(f"{rid}: perturbed n_injected_errors {n_inj!r} != len(perturbation_ops) {k}")
+            if complexity not in ("single", "multi"):
+                errors.append(f"{rid}: perturbed complexity must be 'single' or 'multi', got {complexity!r}")
+            row_tier = r.get("perturbation_tier")
+            tier_def = m_strength_cfg.get(row_tier) if isinstance(row_tier, str) else None
+            if m_strength_cfg:
+                if not isinstance(row_tier, str) or not isinstance(tier_def, dict):
+                    errors.append(f"{rid}: perturbed row missing/invalid perturbation_tier {row_tier!r}")
+                    tier_def = None
+            elif row_tier is not None:
+                errors.append(f"{rid}: perturbed row carries perturbation_tier but strength_tiers is not configured")
+            if isinstance(tier_def, dict):
+                tlo, thi = int(tier_def["errors"][0]), int(tier_def["errors"][1])
+                if not (tlo <= k <= thi):
+                    errors.append(f"{rid}: perturbed row n={k} outside strength tier {row_tier!r} errors range [{tlo}, {thi}]")
+            if complexity == "single":
+                if k != 1:
+                    errors.append(f"{rid}: single perturbed row requires exactly one op, got {ops_field!r}")
+                if ops_field and r.get("perturbation") != ops_field[0]:
+                    errors.append(f"{rid}: single perturbed perturbation must equal perturbation_ops[0]")
+                exp_rid = f"{aid}:{lg}:human:neg_{ops_field[0]}" if ops_field else ""
+                if rid != exp_rid:
+                    errors.append(f"{rid}: single perturbed record_id must be {exp_rid!r}")
+            elif complexity == "multi":
+                if k < 2:
+                    errors.append(f"{rid}: multi perturbed row requires >=2 ops, got {ops_field!r}")
+                if ops_field and r.get("perturbation") != "+".join(ops_field):
+                    errors.append(f"{rid}: multi perturbed perturbation must equal '+'.join(perturbation_ops)")
+                prefix = f"{aid}:{lg}:human:multi_"
+                if ops_field and not rid.startswith(prefix):
+                    errors.append(f"{rid}: multi perturbed record_id must start with {prefix!r}")
+                elif ops_field:
+                    seq, _, rest = rid[len(prefix):].partition("_")
+                    if not seq.isdigit() or int(seq) < 1 or rest != "+".join(ops_field):
+                        errors.append(f"{rid}: multi perturbed record_id suffix must be 'multi_<seq>_<ops>'")
+            prov = r.get("provenance")
+            if not isinstance(prov, dict):
+                errors.append(f"{rid}: perturbed provenance must be an object")
+                prov = {}
+            exp_gen = "deterministic" if complexity == "single" else "deterministic_multi"
+            if prov.get("generator") != exp_gen:
+                errors.append(f"{rid}: perturbed provenance.generator {prov.get('generator')!r} != {exp_gen!r}")
+            if prov.get("base_record_id") != base_rid or prov.get("base_tier") != "human":
+                errors.append(f"{rid}: perturbed provenance base_record_id/base_tier mismatch")
+            if complexity == "multi" and prov.get("ops") != ops_field:
+                errors.append(f"{rid}: perturbed provenance.ops != perturbation_ops")
+            if complexity == "single" and ops_field and prov.get("op") != ops_field[0]:
+                errors.append(f"{rid}: perturbed provenance.op != perturbation op")
+            if m_strength_cfg and isinstance(tier_def, dict):
+                if prov.get("selection") != "strength_tiers":
+                    errors.append(f"{rid}: perturbed provenance.selection must be 'strength_tiers'")
+                if prov.get("perturbation_tier") != row_tier:
+                    errors.append(f"{rid}: perturbed provenance.perturbation_tier mismatch")
+                if prov.get("tier_errors_range") != list(tier_def["errors"]):
+                    errors.append(f"{rid}: perturbed provenance.tier_errors_range mismatch")
+                if prov.get("distinct_sentences") != bool(tier_def.get("distinct_sentences", False)):
+                    errors.append(f"{rid}: perturbed provenance.distinct_sentences mismatch")
+            if prov.get("text_policy") != sv.TEXT_STRICT_POLICY:
+                errors.append(f"{rid}: perturbed provenance.text_policy must be {sv.TEXT_STRICT_POLICY!r}")
+            if "ne_swap" in ops_field and prov.get("ne_swap_policy") != "strict_v1":
+                errors.append(f"{rid}: perturbed provenance.ne_swap_policy must be 'strict_v1' when ne_swap present")
+            if len(errs) != k:
+                errors.append(f"{rid}: perturbed row expected {k} gold errors (len(perturbation_ops)), got {len(errs)}")
+            if [e.get("perturbation") if isinstance(e, dict) else None for e in errs] != ops_field:
+                errors.append(f"{rid}: perturbed gold errors perturbations do not match perturbation_ops order/list")
+            for perr in errs:
+                if not isinstance(perr, dict):
+                    errors.append(f"{rid}: perturbed gold error is not an object")
+                    continue
+                eop = perr.get("perturbation")
+                if eop not in ops_field:
+                    errors.append(f"{rid}: perturbed error perturbation {eop!r} not in perturbation_ops")
+                    continue
+                _stock_checks(rid, lambda _e=perr, _op=str(eop), _rid=rid, _base=base_text, _cand=cand_text,
+                              _multi=(complexity == "multi"): sv._check_error_semantics(
+                    _rid, _op, _base, _cand, _e, multi=_multi
+                ))
+                if eop == "ne_swap":
+                    _stock_checks(rid, lambda _e=perr, _rid=rid, _cand=cand_text:
+                                  sv._check_ne_swap_strict(_rid, _e, _cand))
+                if not isinstance(perr.get("note"), str) or not str(perr.get("note")).strip():
+                    errors.append(f"{rid}: perturbed gold error note missing/empty")
+            _stock_checks(rid, lambda _rid=rid, _base=base_text, _cand=cand_text, _errs=errs, _ops=ops_field:
+                          sv._check_text_policy_strict(_rid, _base, _cand, _errs, _ops))
+            if complexity == "single" and len(errs) == 1 and isinstance(errs[0], dict) and ops_field:
+                e = errs[0]
+                s_off, e_off = e.get("span_start"), e.get("span_end")
+                if _is_int(s_off) and _is_int(e_off) and 0 <= s_off <= e_off <= len(cand_text):
+                    _stock_checks(rid, lambda _ops=ops_field, _base=base_text, _cand=cand_text,
+                                  _s=int(s_off), _e_off=int(e_off), _err=e: sv._check_perturbation_replay(
+                        _ops[0], _base, _cand, _s, _e_off, _err
+                    ))
+            if complexity == "multi":
+                _stock_checks(rid, lambda _rid=rid, _errs=errs:
+                              sv._check_no_overlap(_rid, [e for e in _errs if isinstance(e, dict)]))
+            if isinstance(tier_def, dict) and bool(tier_def.get("distinct_sentences", False)):
+                try:
+                    if not sv._errors_distinct_sentences_v(cand_text, [e for e in errs if isinstance(e, dict)]):
+                        errors.append(f"{rid}: strength tier {row_tier!r} distinct_sentences=true violation")
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{rid}: distinct_sentences check failed ({type(exc).__name__}: {exc})")
+            _stock_checks(rid, lambda _rid=rid, _r=r, _cand=cand_text, _errs=errs:
+                          sv._check_scores(_rid, _r, _cand, _errs))
+
+        elif kind == "llm_perturbed":
+            ops_full = r.get("perturbation_ops")
+            raw_ops: list[str] = []
+            if not isinstance(ops_full, list) or not ops_full:
+                errors.append(f"{rid}: llm_perturbed perturbation_ops invalid: {ops_full!r}")
+                ops_full = []
+            else:
+                for o in ops_full:
+                    if not isinstance(o, str) or not o.startswith("llm_") or o[4:] not in sv.LLM_OPS:
+                        errors.append(f"{rid}: llm_perturbed perturbation_ops has invalid full op id {o!r}")
+                    else:
+                        raw_ops.append(o[4:])
+                ops_full = [str(o) for o in ops_full]
+            if len(set(ops_full)) != len(ops_full):
+                errors.append(f"{rid}: llm_perturbed perturbation_ops contains duplicates")
+            k = len(raw_ops)
+            lops_cfg = lcfg_m.get("ops") if isinstance(lcfg_m.get("ops"), list) else []
+            if lops_cfg:
+                bad_ops = [o for o in raw_ops if o not in lops_cfg]
+                if bad_ops:
+                    errors.append(f"{rid}: llm_perturbed ops not in configured llm_perturbation.ops: {bad_ops}")
+                else:
+                    idxs = [lops_cfg.index(o) for o in raw_ops]
+                    if len(set(idxs)) != len(idxs) or idxs != sorted(idxs):
+                        errors.append(f"{rid}: llm_perturbed perturbation_ops are not in canonical configured ops order")
+            n_inj = r.get("n_injected_errors")
+            if not _is_int(n_inj) or n_inj != k:
+                errors.append(f"{rid}: llm_perturbed n_injected_errors {n_inj!r} != len(perturbation_ops) {k}")
+            exp_complexity = "single" if k == 1 else "multi"
+            if r.get("complexity") != exp_complexity:
+                errors.append(f"{rid}: llm_perturbed complexity must be {exp_complexity!r}, got {r.get('complexity')!r}")
+            row_tier = r.get("perturbation_tier")
+            tier_def = l_strength_cfg.get(row_tier) if isinstance(row_tier, str) else None
+            if l_strength_cfg:
+                if not isinstance(row_tier, str) or not isinstance(tier_def, dict):
+                    errors.append(f"{rid}: llm_perturbed row missing/invalid perturbation_tier {row_tier!r}")
+                    tier_def = None
+            elif row_tier is not None:
+                errors.append(f"{rid}: llm_perturbed row carries perturbation_tier but strength_tiers is not configured")
+            if isinstance(tier_def, dict):
+                elo, ehi = int(tier_def["edits"][0]), int(tier_def["edits"][1])
+                if not (elo <= k <= ehi):
+                    errors.append(f"{rid}: llm_perturbed row n={k} outside strength tier {row_tier!r} edits range [{elo}, {ehi}]")
+            if k == 1 and ops_full:
+                if r.get("perturbation") != ops_full[0]:
+                    errors.append(f"{rid}: single llm_perturbed perturbation must equal perturbation_ops[0]")
+                exp_rid = f"{aid}:{lg}:human:{ops_full[0]}"
+                if rid != exp_rid:
+                    errors.append(f"{rid}: single llm_perturbed record_id must be {exp_rid!r}")
+            elif k >= 2 and ops_full:
+                if r.get("perturbation") != "+".join(ops_full):
+                    errors.append(f"{rid}: multi llm_perturbed perturbation must equal '+'.join(perturbation_ops)")
+                prefix = f"{aid}:{lg}:human:llm_multi_"
+                if not rid.startswith(prefix):
+                    errors.append(f"{rid}: multi llm_perturbed record_id must start with {prefix!r}")
+                else:
+                    seq, _, rest = rid[len(prefix):].partition("_")
+                    if not seq.isdigit() or int(seq) < 1 or rest != "+".join(ops_full):
+                        errors.append(f"{rid}: multi llm_perturbed record_id suffix must be 'llm_multi_<seq>_<ops>'")
+            prov = r.get("provenance")
+            if not isinstance(prov, dict):
+                errors.append(f"{rid}: llm_perturbed provenance must be an object")
+                prov = {}
+            exp_gen = "llm" if k == 1 else "llm_multi"
+            if prov.get("generator") != exp_gen:
+                errors.append(f"{rid}: llm_perturbed provenance.generator {prov.get('generator')!r} != {exp_gen!r}")
+            if prov.get("base_record_id") != base_rid or prov.get("base_tier") != "human":
+                errors.append(f"{rid}: llm_perturbed provenance base_record_id/base_tier mismatch")
+            if prov.get("ops") != raw_ops or prov.get("perturbation_ops") != ops_full:
+                errors.append(f"{rid}: llm_perturbed provenance ops mismatch")
+            if prov.get("n_injected_errors") != k:
+                errors.append(f"{rid}: llm_perturbed provenance.n_injected_errors mismatch")
+            if prov.get("prompt_version") != llm_pv_expected:
+                errors.append(f"{rid}: llm_perturbed provenance.prompt_version mismatch")
+            if prov.get("verified") != llm_verify_cfg:
+                errors.append(f"{rid}: llm_perturbed provenance.verified mismatch")
+            if l_strength_cfg:
+                if prov.get("selection") != "strength_tiers":
+                    errors.append(f"{rid}: llm_perturbed provenance.selection must be 'strength_tiers'")
+                if prov.get("perturbation_tier") != row_tier:
+                    errors.append(f"{rid}: llm_perturbed provenance.perturbation_tier mismatch")
+            llm_blk = ann.get("llm")
+            if not isinstance(llm_blk, dict):
+                errors.append(f"{rid}: llm_perturbed annotations.llm missing")
+                llm_blk = {}
+            if len(errs) != k:
+                errors.append(f"{rid}: llm_perturbed row expected {k} errors (len(perturbation_ops)), got {len(errs)}")
+            if [e.get("perturbation") if isinstance(e, dict) else None for e in errs] != ops_full:
+                errors.append(f"{rid}: llm_perturbed error perturbations do not match perturbation_ops order/list")
+            for idx_e, perr in enumerate(errs):
+                if not isinstance(perr, dict):
+                    errors.append(f"{rid}: llm_perturbed error is not an object")
+                    continue
+                raw_op_i = raw_ops[idx_e] if idx_e < len(raw_ops) else str(perr.get("perturbation") or "")[4:]
+                _stock_checks(rid, lambda _e=perr, _op=raw_op_i, _rid=rid, _cand=cand_text:
+                              sv._check_llm_error_semantics(_rid, _op, _cand, _e))
+                if not isinstance(perr.get("note"), str) or not str(perr.get("note")).strip():
+                    errors.append(f"{rid}: llm_perturbed error note missing/empty")
+            _stock_checks(rid, lambda _rid=rid, _errs=errs:
+                          sv._check_no_overlap(_rid, [e for e in _errs if isinstance(e, dict)]))
+            _stock_checks(rid, lambda _rid=rid, _r=r, _cand=cand_text, _errs=errs:
+                          sv._check_scores(_rid, _r, _cand, _errs))
+            _stock_checks(rid, lambda _rid=rid, _base=base_text, _cand=cand_text, _r=r, _errs=errs,
+                          _raw=raw_ops, _pv=llm_pv_expected, _v=llm_verify_cfg, _ve=llm_verify_explicit,
+                          _vpv=llm_verify_pv_expected: sv._check_llm_row_replay(
+                _rid, _base, _cand, _r, _errs, _raw, _pv,
+                llm_verify=_v, verify_explicit=_ve, pv_perturb_verify=_vpv,
+            ))
+            qc_blk = llm_blk.get("quality_control")
+            if not isinstance(qc_blk, dict):
+                errors.append(f"{rid}: llm_perturbed annotations.llm.quality_control missing")
+            else:
+                if qc_blk.get("verified") != llm_verify_cfg or qc_blk.get("verify") != llm_verify_cfg:
+                    errors.append(f"{rid}: quality_control verified/verify mismatch config")
+                if qc_blk.get("ops") != raw_ops:
+                    errors.append(f"{rid}: quality_control.ops mismatch")
+                if qc_blk.get("prompt_version") != llm_pv_expected:
+                    errors.append(f"{rid}: quality_control.prompt_version mismatch")
+                exp_vpv = llm_verify_pv_expected if llm_verify_cfg else None
+                if qc_blk.get("verify_prompt_version") != exp_vpv:
+                    errors.append(f"{rid}: quality_control.verify_prompt_version mismatch")
+
+        elif kind == "rtt_perturbed":
+            rtt_blk = ann.get("rtt")
+            if not isinstance(rtt_blk, dict):
+                errors.append(f"{rid}: rtt_perturbed annotations.rtt missing")
+                rtt_blk = {}
+            if isinstance(rcfg_m.get("selection"), dict):
+                sel_cfg = rcfg_m.get("selection") or {}
+                try:
+                    max_att = int(rcfg_m.get("max_attempts_per_row", 12))
+                    min_lev = float(rcfg_m.get("min_levenshtein_ratio", 0.01))
+                    max_lev = float(rcfg_m.get("max_levenshtein_ratio", 0.35))
+                    min_wl = float(rcfg_m.get("min_word_length_ratio", 0.6))
+                    max_wl = float(rcfg_m.get("max_word_length_ratio", 1.7))
+                except (TypeError, ValueError):
+                    max_att, min_lev, max_lev, min_wl, max_wl = 12, 0.01, 0.35, 0.6, 1.7
+                    errors.append(f"{rid}: invalid RTT numeric config in manifest")
+                plan_idx_v = rtt_blk.get("plan_index")
+                exp_plan = rtt_selection_expected_plans.get(
+                    (str(r.get("doc_id")), int(plan_idx_v))
+                    if _is_int(plan_idx_v) else (str(r.get("doc_id")), -1)
+                )
+                try:
+                    sv._check_rtt_selection_row(
+                        rid, r, rtt_blk, base_text, lang=str(lg), base_rid=base_rid,
+                        rtt_selection_cfg=sel_cfg,
+                        rtt_types_cfg=rcfg_m.get("types") if isinstance(rcfg_m.get("types"), dict) else {},
+                        rtt_max_attempts=max_att, rtt_min_lev=min_lev, rtt_max_lev=max_lev,
+                        rtt_min_wl=min_wl, rtt_max_wl=max_wl, exp_plan=exp_plan, errors=errors,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{rid}: RTT selection validation failed ({type(exc).__name__}: {exc})")
+            else:
+                try:
+                    _validate_rtt_nonselection_row(
+                        rid, r, rtt_blk, base_text, lang=str(lg), base_rid=base_rid,
+                        rcfg=rcfg_m, sv=sv, errors=errors,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{rid}: RTT validation failed ({type(exc).__name__}: {exc})")
+
     # Subsets / groups consistency.
     groups_block = manifest.get("groups") or {}
     if groups_block.get("order") != list(CANDIDATE_GROUPS):
@@ -3220,38 +4278,160 @@ def validate_pilot_output(dataset_dir: str | Path) -> list[str]:
             errors.append(f"triplet {tid}: English source_role must be 'anchor'")
         if s_role == "human" and s_lang == ANCHOR_LANG:
             errors.append(f"triplet {tid}: English source must use anchor role")
+        aid_t = str(t.get("anchor_id"))
+        anchor_obj = anchor_by_id.get(aid_t)
+        if anchor_obj is None:
+            errors.append(f"triplet {tid}: unknown anchor_id {aid_t!r}")
+        else:
+            if t.get("topic") != anchor_obj.get("topic"):
+                errors.append(f"triplet {tid}: topic mismatch with anchor")
+        src_doc = doc_by_id.get(f"{aid_t}:{s_lang}")
+        tgt_doc = doc_by_id.get(f"{aid_t}:{t_lang}")
+        if src_doc is None or tgt_doc is None:
+            errors.append(f"triplet {tid}: missing source/target document")
+        else:
+            for prefix_t, doc_t in (("source", src_doc), ("target", tgt_doc)):
+                if t.get(f"{prefix_t}_doc_id") != str(doc_t.get("doc_id")):
+                    errors.append(f"triplet {tid}: {prefix_t}_doc_id mismatch")
+                if t.get(f"{prefix_t}_title") != doc_t.get("title"):
+                    errors.append(f"triplet {tid}: {prefix_t}_title mismatch")
+                if t.get(f"{prefix_t}_url") != doc_t.get("url"):
+                    errors.append(f"triplet {tid}: {prefix_t}_url mismatch")
+                if str(t.get(f"{prefix_t}_revision_id")) != str(doc_t.get("revision_id")):
+                    errors.append(f"triplet {tid}: {prefix_t}_revision_id mismatch")
         src_row = row_by_id.get(str(t.get("source_record_id")))
         pos_row = row_by_id.get(str(t.get("positive_record_id")))
         neg_row = row_by_id.get(str(t.get("negative_record_id")))
         if src_row is None or src_row.get("candidate_kind") != "human" or src_row.get("lang") != s_lang:
             errors.append(f"triplet {tid}: source_record_id is not a human row in source lang")
+        else:
+            if src_row.get("anchor_id") != aid_t or src_row.get("doc_id") != f"{aid_t}:{s_lang}":
+                errors.append(f"triplet {tid}: source row anchor/doc mismatch")
+            if t.get("source_text") != src_row.get("candidate_text"):
+                errors.append(f"triplet {tid}: source_text != source row candidate_text")
+            if t.get("source_record_id") != f"{aid_t}:{s_lang}:human":
+                errors.append(f"triplet {tid}: source_record_id must be {aid_t}:{s_lang}:human")
         if pos_row is None or pos_row.get("candidate_kind") != "human" or pos_row.get("lang") != t_lang:
             errors.append(f"triplet {tid}: positive_record_id is not a human row in target lang")
+        else:
+            if pos_row.get("anchor_id") != aid_t or pos_row.get("doc_id") != f"{aid_t}:{t_lang}":
+                errors.append(f"triplet {tid}: positive row anchor/doc mismatch")
+            if t.get("positive_text") != pos_row.get("candidate_text"):
+                errors.append(f"triplet {tid}: positive_text != positive row candidate_text")
+            if t.get("positive_record_id") != f"{aid_t}:{t_lang}:human":
+                errors.append(f"triplet {tid}: positive_record_id must be {aid_t}:{t_lang}:human")
         if neg_row is None:
             errors.append(f"triplet {tid}: negative_record_id unknown")
             continue
         if neg_row.get("candidate_kind") not in ("perturbed", "llm_perturbed", "rtt_perturbed"):
             errors.append(f"triplet {tid}: negative is not a negative candidate row")
+        if neg_row.get("anchor_id") != aid_t:
+            errors.append(f"triplet {tid}: negative anchor_id mismatch")
         if neg_row.get("lang") != t_lang or neg_row.get("base_tier") != p_tier:
             errors.append(f"triplet {tid}: negative lang/base_tier mismatch")
+        if neg_row.get("doc_id") != f"{aid_t}:{t_lang}":
+            errors.append(f"triplet {tid}: negative doc_id mismatch")
+        if t.get("negative_text") != neg_row.get("candidate_text"):
+            errors.append(f"triplet {tid}: negative_text != negative row candidate_text")
         if t.get("negative_group") != neg_row.get("group"):
             errors.append(f"triplet {tid}: negative_group mismatch")
-        if neg_row.get("candidate_kind") == "llm_perturbed":
-            if not isinstance(t.get("llm_negative"), dict):
-                errors.append(f"triplet {tid}: LLM negative triplet missing llm_negative payload")
+        if t.get("negative_op") != neg_row.get("perturbation"):
+            errors.append(f"triplet {tid}: negative_op != negative row perturbation")
+        if t.get("negative_ops") != neg_row.get("perturbation_ops"):
+            errors.append(f"triplet {tid}: negative_ops != negative row perturbation_ops")
+        if t.get("negative_complexity") != neg_row.get("complexity"):
+            errors.append(f"triplet {tid}: negative_complexity != negative row complexity")
+        neg_suffix = str(neg_row.get("record_id") or "").rsplit(":", 1)[-1]
+        exp_tid = f"{aid_t}:{s_lang}>{t_lang}:{s_role}>{p_tier}:{neg_suffix}"
+        if tid != exp_tid:
+            errors.append(f"triplet {tid}: triplet_id must be {exp_tid!r}")
+        nann_t = neg_row.get("annotations") or {}
+        neg_kind_t = neg_row.get("candidate_kind")
+        if neg_kind_t == "rtt_perturbed":
+            if "negative_injected_error_count" not in t or t.get("negative_injected_error_count") is not None:
+                errors.append(f"triplet {tid}: RTT triplet negative_injected_error_count must be null")
+        elif "negative_injected_error_count" in t:
+            if (t.get("negative_injected_error_count") != neg_row.get("n_injected_errors")
+                    or t.get("negative_injected_error_count") != len(neg_row.get("perturbation_ops") or [])):
+                errors.append(f"triplet {tid}: negative_injected_error_count != negative row n_injected_errors/len(negative_ops)")
+        if neg_row.get("perturbation_tier") is not None:
+            if t.get("perturbation_tier") != neg_row.get("perturbation_tier"):
+                errors.append(f"triplet {tid}: perturbation_tier != negative row perturbation_tier")
+        elif "perturbation_tier" in t:
+            errors.append(f"triplet {tid}: carries perturbation_tier but negative row has none")
+        if "gold_positive" in t:
+            errors.append(f"triplet {tid}: must not contain gold_positive")
+        if neg_kind_t == "llm_perturbed":
             if "gold_negative" in t:
                 errors.append(f"triplet {tid}: LLM negative triplet must not carry gold_negative")
-        elif neg_row.get("candidate_kind") == "rtt_perturbed":
+            ln = t.get("llm_negative")
+            if not isinstance(ln, dict) or not ln:
+                errors.append(f"triplet {tid}: LLM negative triplet missing llm_negative payload")
+                ln = {}
+            if ln.get("label_status") != "llm_generated_pending_audit":
+                errors.append(f"triplet {tid}: llm_negative.label_status must be 'llm_generated_pending_audit'")
+            if ln.get("errors") != nann_t.get("errors"):
+                errors.append(f"triplet {tid}: llm_negative.errors != negative row annotations.errors")
+            if ln.get("scores") != nann_t.get("scores"):
+                errors.append(f"triplet {tid}: llm_negative.scores != negative row annotations.scores")
+            if ln.get("error_count") != len(ln.get("errors") or []) or ln.get("error_count") != neg_row.get("n_injected_errors"):
+                errors.append(f"triplet {tid}: llm_negative.error_count mismatch")
+            if isinstance(ln.get("scores"), dict) and ln.get("penalty_total") != ln["scores"].get("penalty_total"):
+                errors.append(f"triplet {tid}: llm_negative.penalty_total mismatch")
+            if neg_row.get("perturbation_tier") is not None and ln.get("perturbation_tier") != neg_row.get("perturbation_tier"):
+                errors.append(f"triplet {tid}: llm_negative.perturbation_tier mismatch")
+        elif neg_kind_t == "rtt_perturbed":
             if not isinstance(t.get("rtt_negative"), dict):
                 errors.append(f"triplet {tid}: RTT negative triplet missing rtt_negative payload")
             for forbidden in ("gold_negative", "llm_negative"):
                 if forbidden in t:
                     errors.append(f"triplet {tid}: RTT negative triplet must not carry {forbidden}")
+            rn = t.get("rtt_negative") if isinstance(t.get("rtt_negative"), dict) else {}
+            rtt_row_blk = nann_t.get("rtt") or {}
+            if rn.get("label_status") != "rtt_generated_pending_audit":
+                errors.append(f"triplet {tid}: rtt_negative.label_status must be 'rtt_generated_pending_audit'")
+            if rn.get("errors") != nann_t.get("errors") or rn.get("errors") != []:
+                errors.append(f"triplet {tid}: rtt_negative.errors must match [] on RTT row")
+            if rn.get("scores") != nann_t.get("scores") or rn.get("scores") is not None:
+                errors.append(f"triplet {tid}: rtt_negative.scores must be null")
+            if rn.get("pivot") != rtt_row_blk.get("pivot"):
+                errors.append(f"triplet {tid}: rtt_negative.pivot mismatch")
+            if "rtt_type" in rtt_row_blk:
+                if (rn.get("rtt_type") != rtt_row_blk.get("rtt_type")
+                        or rn.get("hops") != rtt_row_blk.get("hops")
+                        or rn.get("pivot_chain") != list(rtt_row_blk.get("pivot_chain") or [])):
+                    errors.append(f"triplet {tid}: rtt_negative typed metadata mismatch")
+                if (t.get("rtt_type") != rtt_row_blk.get("rtt_type")
+                        or t.get("hops") != rtt_row_blk.get("hops")
+                        or t.get("pivot_chain") != list(rtt_row_blk.get("pivot_chain") or [])):
+                    errors.append(f"triplet {tid}: triplet typed RTT metadata mismatch")
+            if "selection_plan_id" in rtt_row_blk or "segments" in rtt_row_blk:
+                for f_r in ("density_tier", "selection_plan_id", "segment_count"):
+                    if rn.get(f_r) != rtt_row_blk.get(f_r):
+                        errors.append(f"triplet {tid}: rtt_negative.{f_r} mismatch")
+                    if t.get(f_r) != rtt_row_blk.get(f_r):
+                        errors.append(f"triplet {tid}: triplet {f_r} mismatch")
+            exp_rtt_op = f"rtt_{rtt_row_blk.get('pivot')}"
+            if t.get("negative_op") != exp_rtt_op or t.get("negative_ops") != [exp_rtt_op]:
+                errors.append(f"triplet {tid}: RTT negative_op/negative_ops must be ['{exp_rtt_op}']")
         else:
-            if not isinstance(t.get("gold_negative"), dict):
+            gn = t.get("gold_negative")
+            if not isinstance(gn, dict):
                 errors.append(f"triplet {tid}: deterministic negative triplet missing gold_negative")
-            if t.get("gold_negative", {}).get("errors") != (neg_row.get("annotations") or {}).get("errors"):
+                gn = {}
+            if gn.get("errors") != nann_t.get("errors"):
                 errors.append(f"triplet {tid}: gold_negative errors differ from negative row")
+            if gn.get("scores") != nann_t.get("scores"):
+                errors.append(f"triplet {tid}: gold_negative scores differ from negative row")
+            if gn.get("error_count") != len(gn.get("errors") or []) or gn.get("error_count") != neg_row.get("n_injected_errors"):
+                errors.append(f"triplet {tid}: gold_negative.error_count mismatch")
+            if isinstance(gn.get("scores"), dict) and gn.get("penalty_total") != gn["scores"].get("penalty_total"):
+                errors.append(f"triplet {tid}: gold_negative.penalty_total mismatch")
+            if neg_row.get("perturbation_tier") is not None and gn.get("perturbation_tier") != neg_row.get("perturbation_tier"):
+                errors.append(f"triplet {tid}: gold_negative.perturbation_tier mismatch")
+            for forbidden in ("llm_negative", "rtt_negative"):
+                if forbidden in t:
+                    errors.append(f"triplet {tid}: deterministic negative triplet must not carry {forbidden}")
     # Per-pair combo quotas.
     for p in pairs:
         aid, s_lang, t_lang = str(p.get("anchor_id")), p.get("source_lang"), p.get("target_lang")
@@ -3309,6 +4489,17 @@ def validate_pilot_output(dataset_dir: str | Path) -> list[str]:
         errors.append("manifest.counts.by_candidate_kind mismatch")
     if counts.get("by_group") != actual_counts:
         errors.append("manifest.counts.by_group mismatch")
+    for cfield, ckind in (
+        ("perturbed_total", "perturbed"),
+        ("llm_perturbed_total", "llm_perturbed"),
+        ("rtt_perturbed_total", "rtt_perturbed"),
+    ):
+        if counts.get(cfield) != sum(1 for r in rows if r.get("candidate_kind") == ckind):
+            errors.append(f"manifest.counts.{cfield} mismatch")
+    if counts.get("negatives_total") != sum(
+        1 for r in rows if r.get("candidate_kind") in ("perturbed", "llm_perturbed", "rtt_perturbed")
+    ):
+        errors.append("manifest.counts.negatives_total mismatch")
     if counts.get("by_triplet_negative_group") != dict(Counter(t.get("negative_group") for t in triplets)):
         errors.append("manifest.counts.by_triplet_negative_group mismatch")
     if "better" in (counts.get("by_candidate_kind") or {}):
@@ -3328,12 +4519,330 @@ def validate_pilot_output(dataset_dir: str | Path) -> list[str]:
     if isinstance(usage, dict) and isinstance(usage.get("failures"), list):
         if len(failures_file) != len(usage["failures"]):
             errors.append("failures.jsonl rows != usage.failures")
-    llm_info = negs.get("llm_perturbation") or {}
-    if llm_info.get("no_llm") and (
-        int(llm_info.get("total_generated", 0) or 0) != 0
-        or any(r.get("candidate_kind") == "llm_perturbed" for r in rows)
+    def _alloc_range(lo: int, hi: int, count: int) -> dict[str, int]:
+        ns = list(range(int(lo), int(hi) + 1))
+        if not ns:
+            return {}
+        base, rem = divmod(int(count), len(ns))
+        return {str(n): base + (1 if idx < rem else 0) for idx, n in enumerate(ns)}
+
+    det_rows_actual = [r for r in rows if r.get("candidate_kind") == "perturbed"]
+    llm_rows_actual = [r for r in rows if r.get("candidate_kind") == "llm_perturbed"]
+    rtt_rows_actual = [r for r in rows if r.get("candidate_kind") == "rtt_perturbed"]
+    det_info = negs.get("multi_perturbation") if isinstance(negs.get("multi_perturbation"), dict) else {}
+    llm_info = negs.get("llm_perturbation") if isinstance(negs.get("llm_perturbation"), dict) else {}
+    rtt_info = negs.get("rtt_perturbation") if isinstance(negs.get("rtt_perturbation"), dict) else {}
+    mcfg_c = cfgm.get("multi_perturbation") if isinstance(cfgm.get("multi_perturbation"), dict) else {}
+    lcfg_c = cfgm.get("llm_perturbation") if isinstance(cfgm.get("llm_perturbation"), dict) else {}
+    rcfg_c = cfgm.get("rtt_perturbation") if isinstance(cfgm.get("rtt_perturbation"), dict) else {}
+    m_strength_c = mcfg_c.get("strength_tiers") if isinstance(mcfg_c.get("strength_tiers"), dict) else {}
+    l_strength_c = lcfg_c.get("strength_tiers") if isinstance(lcfg_c.get("strength_tiers"), dict) else {}
+    stages_info = manifest.get("stages") if isinstance(manifest.get("stages"), dict) else {}
+    det_enabled_c = bool(mcfg_c.get("enabled"))
+    det_expected_req = (
+        sum(int(t.get("count", 0) or 0) for t in m_strength_c.values() if isinstance(t, dict))
+        if det_enabled_c else 0
+    )
+    det_expected_gen = len(det_rows_actual)
+    det_expected_short = max(0, det_expected_req - det_expected_gen)
+    if det_info.get("mode") != "strength_tiers":
+        errors.append(f"negatives.multi_perturbation.mode must be 'strength_tiers', got {det_info.get('mode')!r}")
+    if det_info.get("ops_config") != list(mcfg_c.get("ops") or []):
+        errors.append("negatives.multi_perturbation.ops_config != config multi_perturbation.ops")
+    if det_info.get("strength_tiers_config") != m_strength_c:
+        errors.append("negatives.multi_perturbation.strength_tiers_config != config strength_tiers")
+    det_nested = det_info.get("multi_perturbation") if isinstance(det_info.get("multi_perturbation"), dict) else {}
+    if bool(det_nested.get("enabled")) != det_enabled_c:
+        errors.append("negatives.multi_perturbation.multi_perturbation.enabled != config multi_perturbation.enabled")
+    if negs.get("mode") != "strength_tiers":
+        errors.append(f"negatives.mode must be 'strength_tiers', got {negs.get('mode')!r}")
+    if negs.get("ops_config") != list(cfgm.get("negative_ops") or []):
+        errors.append("negatives.ops_config != manifest config negative_ops")
+    if int(det_info.get("total_requested", -1)) != det_expected_req:
+        errors.append(
+            f"negatives.multi_perturbation.total_requested {det_info.get('total_requested')!r} != expected {det_expected_req}"
+        )
+    if int(det_info.get("total_generated", -1)) != det_expected_gen:
+        errors.append(
+            f"negatives.multi_perturbation.total_generated {det_info.get('total_generated')!r} != rows {det_expected_gen}"
+        )
+    if int(det_info.get("total_shortfall", -1)) != det_expected_short:
+        errors.append(
+            f"negatives.multi_perturbation.total_shortfall {det_info.get('total_shortfall')!r} != expected {det_expected_short}"
+        )
+    det_per_tier = det_info.get("per_tier") if isinstance(det_info.get("per_tier"), dict) else {}
+    if set(det_per_tier) != set(m_strength_c):
+        errors.append(f"negatives.multi_perturbation.per_tier keys {sorted(det_per_tier)} != config {sorted(m_strength_c)}")
+    det_tier_rows = Counter(str(r.get("perturbation_tier")) for r in det_rows_actual)
+    det_tier_n_rows = Counter((str(r.get("perturbation_tier")), int(r.get("n_injected_errors") or 0)) for r in det_rows_actual)
+    det_single_expected = sum(1 for r in det_rows_actual if r.get("complexity") == "single")
+    if int(det_info.get("total_generated_single", -1)) != det_single_expected:
+        errors.append("negatives.multi_perturbation.total_generated_single mismatch")
+    if int(det_info.get("total_generated_multi", -1)) != det_expected_gen - det_single_expected:
+        errors.append("negatives.multi_perturbation.total_generated_multi mismatch")
+    for tname, tdef in m_strength_c.items():
+        if not isinstance(tdef, dict):
+            continue
+        st = det_per_tier.get(tname)
+        if not isinstance(st, dict):
+            errors.append(f"negatives.multi_perturbation.per_tier[{tname!r}] missing/invalid")
+            continue
+        erange = [int(tdef.get("errors", [0, 0])[0]), int(tdef.get("errors", [0, 0])[1])]
+        treq = int(tdef.get("count", 0) or 0) if det_enabled_c else 0
+        tgen = int(det_tier_rows.get(tname, 0))
+        tshort = max(0, treq - tgen)
+        if st.get("errors_range") != erange or int(st.get("count", -1)) != int(tdef.get("count", -1)):
+            errors.append(f"negatives.multi_perturbation.per_tier[{tname!r}] config metadata mismatch")
+        if bool(st.get("distinct_sentences")) != bool(tdef.get("distinct_sentences", False)):
+            errors.append(f"negatives.multi_perturbation.per_tier[{tname!r}].distinct_sentences mismatch")
+        if int(st.get("requested", -1)) != treq or int(st.get("generated", -1)) != tgen \
+                or int(st.get("shortfall", -1)) != tshort:
+            errors.append(
+                f"negatives.multi_perturbation.per_tier[{tname!r}] counts requested/generated/shortfall "
+                f"{st.get('requested')}/{st.get('generated')}/{st.get('shortfall')} != {treq}/{tgen}/{tshort}"
+            )
+        targets = _alloc_range(erange[0], erange[1], int(tdef.get("count", 0) or 0)) if det_enabled_c else {
+            str(n): 0 for n in range(erange[0], erange[1] + 1)
+        }
+        actual_by_n = {str(n): int(det_tier_n_rows.get((tname, n), 0)) for n in range(erange[0], erange[1] + 1)}
+        exp_by_n_short = {str(n): max(0, targets[str(int(n))] - actual_by_n[str(int(n))])
+                          for n in range(erange[0], erange[1] + 1)}
+        if st.get("requested_by_n") != targets:
+            errors.append(f"negatives.multi_perturbation.per_tier[{tname!r}].requested_by_n mismatch")
+        if st.get("generated_by_n") != actual_by_n:
+            errors.append(f"negatives.multi_perturbation.per_tier[{tname!r}].generated_by_n mismatch")
+        if st.get("shortfall_by_n") != exp_by_n_short:
+            errors.append(f"negatives.multi_perturbation.per_tier[{tname!r}].shortfall_by_n mismatch")
+        st_by_n = st.get("by_n") if isinstance(st.get("by_n"), dict) else {}
+        if set(st_by_n) != set(actual_by_n):
+            errors.append(f"negatives.multi_perturbation.per_tier[{tname!r}].by_n keys mismatch")
+        for nkey, nst in st_by_n.items():
+            if not isinstance(nst, dict):
+                continue
+            if int(nst.get("requested", -1)) != targets.get(nkey) or int(nst.get("generated", -1)) != actual_by_n.get(nkey) \
+                    or int(nst.get("shortfall", -1)) != exp_by_n_short.get(str(nkey)):
+                errors.append(f"negatives.multi_perturbation.per_tier[{tname!r}].by_n[{nkey!r}] counts mismatch")
+    stages_det = stages_info.get("deterministic") if isinstance(stages_info.get("deterministic"), dict) else {}
+    if (stages_det.get("enabled") != det_enabled_c or stages_det.get("requested") != det_expected_req
+            or stages_det.get("generated") != det_expected_gen or stages_det.get("shortfall") != det_expected_short):
+        errors.append("manifest.stages.deterministic counts/enabled mismatch actual rows/config")
+
+    llm_enabled_eff = bool(llm_info.get("enabled"))
+    llm_no_llm_c = bool(cfgm.get("no_llm"))
+    if bool(llm_info.get("no_llm")) != llm_no_llm_c:
+        errors.append("negatives.llm_perturbation.no_llm != manifest.config.no_llm")
+    if llm_no_llm_c and llm_enabled_eff:
+        errors.append("negatives.llm_perturbation.enabled must be false for --no-llm build")
+    if llm_no_llm_c and bool(llm_info.get("configured_enabled")) is False and bool(lcfg_c.get("enabled")):
+        errors.append("negatives.llm_perturbation.config metadata inconsistent")
+    expected_llm_req = (
+        sum(int(t.get("count", 0) or 0) for t in l_strength_c.values() if isinstance(t, dict))
+        if llm_enabled_eff else 0
+    )
+    expected_llm_gen = len(llm_rows_actual)
+    expected_llm_short = max(0, expected_llm_req - expected_llm_gen) if llm_enabled_eff else 0
+    if not llm_enabled_eff and llm_rows_actual:
+        errors.append("LLM stage marked inactive/disabled but llm_perturbed rows exist")
+    if int(llm_info.get("total_requested", -1)) != expected_llm_req:
+        errors.append(
+            f"negatives.llm_perturbation.total_requested {llm_info.get('total_requested')!r} != expected {expected_llm_req}"
+        )
+    if int(llm_info.get("total_generated", -1)) != expected_llm_gen:
+        errors.append(
+            f"negatives.llm_perturbation.total_generated {llm_info.get('total_generated')!r} != rows {expected_llm_gen}"
+        )
+    if int(llm_info.get("total_shortfall", -1)) != expected_llm_short:
+        errors.append(
+            f"negatives.llm_perturbation.total_shortfall {llm_info.get('total_shortfall')!r} != expected {expected_llm_short}"
+        )
+    llm_per_tier = llm_info.get("per_tier") if isinstance(llm_info.get("per_tier"), dict) else {}
+    if llm_enabled_eff:
+        if set(llm_per_tier) != set(l_strength_c):
+            errors.append(f"negatives.llm_perturbation.per_tier keys {sorted(llm_per_tier)} != config {sorted(l_strength_c)}")
+        llm_tier_rows = Counter(str(r.get("perturbation_tier")) for r in llm_rows_actual)
+        llm_tier_n_rows = Counter((str(r.get("perturbation_tier")), int(r.get("n_injected_errors") or 0)) for r in llm_rows_actual)
+        llm_single_expected = sum(1 for r in llm_rows_actual if r.get("complexity") == "single")
+        if int(llm_info.get("total_generated_single", -1)) != llm_single_expected:
+            errors.append("negatives.llm_perturbation.total_generated_single mismatch")
+        if int(llm_info.get("total_generated_multi", -1)) != expected_llm_gen - llm_single_expected:
+            errors.append("negatives.llm_perturbation.total_generated_multi mismatch")
+        exp_llm_tier_cfg = {
+            str(k): {"edits": [int(v.get("edits", [0, 0])[0]), int(v.get("edits", [0, 0])[1])],
+                     "count": int(v.get("count", 0) or 0)}
+            for k, v in l_strength_c.items() if isinstance(v, dict)
+        }
+        if llm_info.get("strength_tiers_config") != exp_llm_tier_cfg:
+            errors.append("negatives.llm_perturbation.strength_tiers_config mismatch")
+        if llm_info.get("verify") != bool(lcfg_c.get("verify", True)):
+            errors.append("negatives.llm_perturbation.verify mismatch config")
+        if llm_info.get("base_tier") != str(lcfg_c.get("base_tier", "better")):
+            errors.append("negatives.llm_perturbation.base_tier mismatch config")
+        for tname, tdef in l_strength_c.items():
+            if not isinstance(tdef, dict):
+                continue
+            st = llm_per_tier.get(tname)
+            if not isinstance(st, dict):
+                errors.append(f"negatives.llm_perturbation.per_tier[{tname!r}] missing/invalid")
+                continue
+            elo, ehi = int(tdef.get("edits", [0, 0])[0]), int(tdef.get("edits", [0, 0])[1])
+            treq = int(tdef.get("count", 0) or 0)
+            tgen = int(llm_tier_rows.get(tname, 0))
+            tshort = max(0, treq - tgen)
+            if st.get("edits_range") != [elo, ehi] or int(st.get("count", -1)) != treq:
+                errors.append(f"negatives.llm_perturbation.per_tier[{tname!r}] config metadata mismatch")
+            if int(st.get("requested", -1)) != treq or int(st.get("generated", -1)) != tgen \
+                    or int(st.get("shortfall", -1)) != tshort:
+                errors.append(
+                    f"negatives.llm_perturbation.per_tier[{tname!r}] counts {st.get('requested')}/"
+                    f"{st.get('generated')}/{st.get('shortfall')} != {treq}/{tgen}/{tshort}"
+                )
+            targets = _alloc_range(elo, ehi, treq)
+            actual_by_n = {str(n): int(llm_tier_n_rows.get((tname, n), 0)) for n in range(elo, ehi + 1)}
+            exp_by_n_short = {str(n): max(0, targets[str(int(n))] - actual_by_n[str(int(n))])
+                              for n in range(elo, ehi + 1)}
+            if st.get("requested_by_n") != targets:
+                errors.append(f"negatives.llm_perturbation.per_tier[{tname!r}].requested_by_n mismatch")
+            if st.get("generated_by_n") != actual_by_n:
+                errors.append(f"negatives.llm_perturbation.per_tier[{tname!r}].generated_by_n mismatch")
+            if st.get("shortfall_by_n") != exp_by_n_short:
+                errors.append(f"negatives.llm_perturbation.per_tier[{tname!r}].shortfall_by_n mismatch")
+    elif llm_per_tier:
+        for tname, st in llm_per_tier.items():
+            if not isinstance(st, dict):
+                continue
+            if any(int(st.get(k, 0) or 0) != 0 for k in ("requested", "generated", "shortfall")):
+                errors.append(f"negatives.llm_perturbation.per_tier[{tname!r}] non-zero while stage skipped")
+    stages_llm = stages_info.get("llm") if isinstance(stages_info.get("llm"), dict) else {}
+    exp_budget_stopped = bool((llm_info.get("budget_stopped")) or False)
+    if (stages_llm.get("enabled") != llm_enabled_eff or stages_llm.get("no_llm") != llm_no_llm_c
+            or stages_llm.get("requested") != expected_llm_req or stages_llm.get("generated") != expected_llm_gen
+            or stages_llm.get("shortfall") != expected_llm_short
+            or bool(stages_llm.get("budget_stopped")) != exp_budget_stopped):
+        errors.append("manifest.stages.llm metadata mismatch actual rows/config")
+    exp_llm_stages_block = (
+        (["llm_perturb"] if llm_enabled_eff else [])
+        + (["llm_perturb_verify"] if (llm_enabled_eff and bool(lcfg_c.get("verify", True))) else [])
+    )
+    if (manifest.get("llm") or {}).get("stages") != exp_llm_stages_block:
+        errors.append(
+            f"manifest.llm.stages {(manifest.get('llm') or {}).get('stages')!r} != expected {exp_llm_stages_block!r}"
+        )
+    pilot_stages_map = {
+        s.get("stage"): s for s in (pilot.get("stages") or []) if isinstance(s, dict)
+    }
+    if llm_enabled_eff:
+        pass
+    elif (pilot_stages_map.get("llm") or {}).get("status") != "skipped":
+        errors.append("manifest.pilot.stages llm must be skipped when LLM stage inactive")
+
+    rtt_enabled_eff = bool(rtt_info.get("enabled"))
+    try:
+        rtt_per_doc_req = (
+            int(rtt_typed_requested_per_doc(rcfg_c)) if isinstance(rcfg_c.get("types"), dict)
+            else int(rcfg_c.get("count", 0) or 0)
+        )
+    except Exception as exc:  # noqa: BLE001
+        rtt_per_doc_req = 0
+        errors.append(f"manifest config.rtt_perturbation invalid: {type(exc).__name__}: {exc}")
+    expected_rtt_active = bool(rcfg_c.get("enabled")) and rtt_per_doc_req > 0 and len(docs) > 0
+    if rtt_enabled_eff != expected_rtt_active:
+        errors.append(
+            f"negatives.rtt_perturbation.enabled {rtt_enabled_eff} != expected active {expected_rtt_active}"
+        )
+    expected_rtt_req = rtt_per_doc_req * len(docs) if expected_rtt_active else 0
+    expected_rtt_gen = len(rtt_rows_actual) if expected_rtt_active else 0
+    expected_rtt_short = max(0, expected_rtt_req - expected_rtt_gen) if expected_rtt_active else 0
+    actual_rtt_covered = len({str(r.get("doc_id")) for r in rtt_rows_actual})
+    if not expected_rtt_active and rtt_rows_actual:
+        errors.append("RTT stage inactive/disabled but rtt_perturbed rows exist")
+    for field, exp_val in (
+        ("total_requested", expected_rtt_req), ("total_generated", expected_rtt_gen),
+        ("total_shortfall", expected_rtt_short), ("docs_total", len(docs)),
+        ("docs_covered", actual_rtt_covered),
     ):
-        errors.append("negatives.llm_perturbation.no_llm is true but LLM rows were generated")
+        if int(rtt_info.get(field, -1)) != int(exp_val):
+            errors.append(f"negatives.rtt_perturbation.{field} {rtt_info.get(field)!r} != expected {exp_val}")
+    if rtt_info.get("time_cap_reached") and expected_rtt_active:
+        # partial cap stop must record docs skipped and consistent shortfall
+        if int(rtt_info.get("docs_skipped_time_cap", 0)) <= 0:
+            errors.append("negatives.rtt_perturbation.time_cap_reached true but docs_skipped_time_cap <= 0")
+    rtt_rows_by_type = dict(Counter(
+        str(((r.get("annotations") or {}).get("rtt") or {}).get("rtt_type"))
+        for r in rtt_rows_actual if isinstance((r.get("annotations") or {}).get("rtt"), dict)
+        and "rtt_type" in ((r.get("annotations") or {}).get("rtt") or {})
+    ))
+    rtt_rows_by_hops = dict(Counter(
+        str(((r.get("annotations") or {}).get("rtt") or {}).get("hops"))
+        for r in rtt_rows_actual if isinstance((r.get("annotations") or {}).get("rtt"), dict)
+        and "hops" in ((r.get("annotations") or {}).get("rtt") or {})
+    ))
+    rtt_rows_by_density = dict(Counter(
+        str(((r.get("annotations") or {}).get("rtt") or {}).get("density_tier"))
+        for r in rtt_rows_actual if isinstance((r.get("annotations") or {}).get("rtt"), dict)
+        and "density_tier" in ((r.get("annotations") or {}).get("rtt") or {})
+    ))
+    rtt_rows_by_segments = dict(Counter(
+        str(((r.get("annotations") or {}).get("rtt") or {}).get("segment_count"))
+        for r in rtt_rows_actual if isinstance((r.get("annotations") or {}).get("rtt"), dict)
+        and "segment_count" in ((r.get("annotations") or {}).get("rtt") or {})
+    ))
+    if isinstance(rtt_info.get("by_type"), dict) and rtt_rows_by_type \
+            and rtt_info.get("by_type") != dict(sorted(rtt_rows_by_type.items())):
+        errors.append("negatives.rtt_perturbation.by_type mismatch actual rows")
+    if isinstance(rtt_info.get("by_hops"), dict) and rtt_rows_by_hops \
+            and rtt_info.get("by_hops") != dict(sorted(rtt_rows_by_hops.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0)):
+        errors.append("negatives.rtt_perturbation.by_hops mismatch actual rows")
+    if isinstance(rtt_info.get("by_density_tier"), dict) and rtt_rows_by_density \
+            and rtt_info.get("by_density_tier") != dict(sorted(rtt_rows_by_density.items())):
+        errors.append("negatives.rtt_perturbation.by_density_tier mismatch actual rows")
+    if isinstance(rtt_info.get("by_segment_count"), dict) and rtt_rows_by_segments:
+        exp_seg = {k: rtt_rows_by_segments[k] for k in sorted(
+            rtt_rows_by_segments, key=lambda x: int(x) if str(x).isdigit() else 0
+        )}
+        if rtt_info.get("by_segment_count") != exp_seg:
+            errors.append("negatives.rtt_perturbation.by_segment_count mismatch actual rows")
+    per_doc_rtt = rtt_info.get("per_doc") if isinstance(rtt_info.get("per_doc"), dict) else {}
+    if expected_rtt_active:
+        actual_by_doc = Counter(str(r.get("doc_id")) for r in rtt_rows_actual)
+        if set(per_doc_rtt) - {str(d.get("doc_id")) for d in docs}:
+            errors.append("negatives.rtt_perturbation.per_doc has unknown doc ids")
+        sum_per_doc_gen = 0
+        for did_r, st_r in per_doc_rtt.items():
+            if not isinstance(st_r, dict):
+                errors.append(f"negatives.rtt_perturbation.per_doc[{did_r!r}] invalid")
+                continue
+            g_r = int(st_r.get("generated", -1) or 0)
+            sum_per_doc_gen += max(0, g_r)
+            if g_r != int(actual_by_doc.get(str(did_r), 0)):
+                errors.append(f"negatives.rtt_perturbation.per_doc[{did_r!r}].generated != actual rows")
+            if int(st_r.get("requested", rtt_per_doc_req)) != rtt_per_doc_req:
+                errors.append(f"negatives.rtt_perturbation.per_doc[{did_r!r}].requested != {rtt_per_doc_req}")
+            if "shortfall" in st_r and int(st_r.get("shortfall", -1)) != max(0, rtt_per_doc_req - g_r):
+                errors.append(f"negatives.rtt_perturbation.per_doc[{did_r!r}].shortfall mismatch")
+        if sum_per_doc_gen != expected_rtt_gen:
+            errors.append("negatives.rtt_perturbation.per_doc generated sum != total_generated")
+        skipped_r = int(rtt_info.get("docs_skipped_time_cap", 0) or 0)
+        if len(per_doc_rtt) + skipped_r != len(docs):
+            errors.append("negatives.rtt_perturbation per_doc docs + skipped != docs_total")
+        proc_r = int(rtt_info.get("docs_processed_this_run", 0) or 0)
+        resumed_r = int(rtt_info.get("docs_resumed_from_checkpoint", 0) or 0)
+        if proc_r + resumed_r != len(per_doc_rtt):
+            errors.append("negatives.rtt_perturbation docs_processed+resumed != per_doc count")
+    rtt_cap_block = (pilot.get("rtt_time_cap") or {}) if isinstance(pilot, dict) else {}
+    if isinstance(rtt_cap_block, dict) and rtt_cap_block:
+        if int(rtt_cap_block.get("docs_total", -1)) != len(docs) or int(rtt_cap_block.get("docs_covered", -1)) != actual_rtt_covered:
+            errors.append("manifest.pilot.rtt_time_cap docs_total/docs_covered mismatch actual RTT rows")
+        if int(rtt_cap_block.get("docs_skipped_time_cap", -1)) != int(rtt_info.get("docs_skipped_time_cap", 0) or 0):
+            errors.append("manifest.pilot.rtt_time_cap docs_skipped_time_cap mismatch")
+        if bool(rtt_cap_block.get("time_cap_reached")) != bool(rtt_info.get("time_cap_reached")):
+            errors.append("manifest.pilot.rtt_time_cap time_cap_reached mismatch")
+        if rtt_info.get("wall_time_cap_sec") is not None and rtt_cap_block.get("cap_sec") != rtt_info.get("wall_time_cap_sec"):
+            errors.append("manifest.pilot.rtt_time_cap cap_sec mismatch")
+    stages_rtt = stages_info.get("rtt") if isinstance(stages_info.get("rtt"), dict) else {}
+    if (stages_rtt.get("enabled") != rtt_enabled_eff or stages_rtt.get("requested") != expected_rtt_req
+            or stages_rtt.get("generated") != expected_rtt_gen or stages_rtt.get("shortfall") != expected_rtt_short
+            or bool(stages_rtt.get("time_cap_reached")) != bool(rtt_info.get("time_cap_reached"))):
+        errors.append("manifest.stages.rtt metadata mismatch actual rows/config")
     if len(triplets) and isinstance(usage, dict):
         pass
     # No BETTER word in report/license claims? At least ensure they exist and mention skipped.
@@ -3396,21 +4905,98 @@ def run_pipeline(
     eff_run_id = str(run_id or pilot.get("default_run_id") or f"{cfg['name']}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}")
     if not _RUN_ID_RE.match(eff_run_id):
         raise ValueError(f"run_id must match {_RUN_ID_RE.pattern}: got {eff_run_id!r}")
+    # Validate all effective config + CLI overrides before creating stage dirs or running anything.
+    effective = _validate_effective_pipeline_options(
+        spec, ov, repo_root=root, llm_backend=ov.get("llm_backend"),
+    )
+    heartbeat_sec = float(effective["heartbeat_sec"])
     paths = resolve_run_paths(spec, repo_root=root, run_id=eff_run_id, overrides=ov)
-    for key in ("run_log_dir", "run_dir", "stage_dir", "stage_checkpoint_dir", "checkpoint_dir"):
+    for key in ("run_log_dir", "run_dir", "stage_dir"):
         paths[key].mkdir(parents=True, exist_ok=True)
-    tick = float(tick_interval if tick_interval is not None else 10.0)
-    if tick <= 0:
-        tick = 10.0
+    if tick_interval is not None:
+        if isinstance(tick_interval, bool) or not isinstance(tick_interval, (int, float)) or not math.isfinite(float(tick_interval)):
+            raise ValueError("tick_interval must be a finite number >= 0")
+        if float(tick_interval) < 0:
+            raise ValueError("tick_interval must be >= 0")
+        tick = float(tick_interval)
+    else:
+        tick = heartbeat_sec
+    ticker_enabled = bool(start_ticker) and tick > 0
     progress = RunProgress(
         paths["progress_file"], run_id=eff_run_id, console_log_path=paths["console_log"],
-        stage_dir=paths["stage_dir"], echo=echo, tick_interval=tick, start_ticker=start_ticker,
+        stage_dir=paths["stage_dir"], echo=echo, tick_interval=tick if tick > 0 else 1.0,
+        start_ticker=ticker_enabled,
     )
     stage_status = StageStatus(
         paths["stage_status_file"], run_id=eff_run_id, config_path=spec["config_path"],
         config_sha256=spec["config_sha256"], name=str(cfg["name"]),
     )
     t_start = time.time()
+    # ---- preflight output/export conflict protection (before any stage or paid call) ----------
+    preflight_sig = _preflight_signature(spec, effective["llm"])
+    existing_manifest: dict[str, Any] | None = None
+    existing_pilot: dict[str, Any] = {}
+    if (paths["out_dir"] / "manifest.json").exists():
+        try:
+            obj_existing = json.loads((paths["out_dir"] / "manifest.json").read_text(encoding="utf-8"))
+            if isinstance(obj_existing, dict):
+                existing_manifest = obj_existing
+                existing_pilot = obj_existing.get("pilot") or {}
+        except Exception:  # noqa: BLE001
+            existing_manifest = None
+    try:
+        out_exists_nonempty = paths["out_dir"].exists() and any(paths["out_dir"].iterdir())
+    except OSError:
+        out_exists_nonempty = paths["out_dir"].exists()
+    same_run_sig = (
+        existing_manifest is not None
+        and existing_pilot.get("signature") == preflight_sig
+        and existing_pilot.get("run_id") == eff_run_id
+    )
+    overwrite_flag = bool(ov.get("overwrite"))
+    export_enabled_eff = (
+        bool(pilot["export_enabled"]) if ov.get("export_enabled") is None else bool(ov.get("export_enabled"))
+    )
+    try:
+        if out_exists_nonempty and not same_run_sig and not overwrite_flag:
+            existing_desc = (
+                f"run_id={existing_pilot.get('run_id')!r}, signature={str(existing_pilot.get('signature'))[:16]}"
+                if existing_manifest is not None else "non-manifest/foreign directory"
+            )
+            msg = (
+                f"output directory {paths['out_dir']} already contains artifacts ({existing_desc}); current run is "
+                f"run_id={eff_run_id!r}, signature={preflight_sig[:16]}. Old artifacts are never overwritten implicitly. "
+                "Use a different --out-dir (or config output.out_dir/pilot.out_dir), or pass --overwrite explicitly."
+            )
+            progress.emit("finalize", "output_conflict", message=msg, out_dir=str(paths["out_dir"]),
+                          existing=existing_desc, signature=preflight_sig, run_id=eff_run_id,
+                          preflight=True)
+            stage_status.finish("finalize", "blocked_output_conflict", elapsed_sec=0.0, error=msg,
+                                out_dir=str(paths["out_dir"]))
+            raise OutputConflictError(msg)
+        if export_enabled_eff:
+            export_zip_guess = paths["exports_dir"] / f"{paths['export_name']}.zip"
+            if export_zip_guess.exists() and not same_run_sig and not overwrite_flag:
+                msg = (
+                    f"export archive {export_zip_guess} already exists and belongs to another run/config; choose another "
+                    "--export-dir/--export-name/output dir, pass --no-export, or pass --overwrite explicitly"
+                )
+                progress.emit("finalize", "output_conflict", message=msg,
+                              export_zip=str(export_zip_guess), preflight=True)
+                stage_status.finish("finalize", "blocked_output_conflict", elapsed_sec=0.0, error=msg,
+                                    out_dir=str(paths["out_dir"]))
+                raise OutputConflictError(msg)
+        for key in ("stage_checkpoint_dir", "checkpoint_dir"):
+            paths[key].mkdir(parents=True, exist_ok=True)
+    except Exception:
+        progress.emit("pipeline", "run_failed", message="orchestrated pipeline failed during preflight",
+                      error="preflight_failed")
+        try:
+            stage_status.finalize_run("failed")
+        except Exception:  # noqa: BLE001
+            pass
+        progress.close()
+        raise
     progress.emit(
         "pipeline", "run_start", message=f"orchestrated pipeline {cfg['name']} run_id={eff_run_id}",
         config_path=spec["config_path"], config_sha256=spec["config_sha256"], run_id=eff_run_id,
@@ -3420,17 +5006,18 @@ def run_pipeline(
         log_dir=str(paths["run_log_dir"]), progress_file=str(paths["progress_file"]),
         console_log=str(paths["console_log"]), stage_checkpoint_dir=str(paths["stage_checkpoint_dir"]),
         checkpoint_dir=str(paths["checkpoint_dir"]), llm_cache_dir=str(paths["llm_cache_dir"]),
-        rtt_cache_dir=str(paths["rtt_cache_dir"]),
-        llm_max_cost_usd=ov.get("max_cost_usd", pilot.get("llm_budget_cap_usd")),
-        rtt_wall_time_cap_hours=ov.get("rtt_max_hours", pilot.get("rtt_cap_hours")),
-        overwrite=bool(ov.get("overwrite")),
+        rtt_cache_dir=str(paths["rtt_cache_dir"]), heartbeat_sec=heartbeat_sec,
+        llm_max_cost_usd=effective["llm"]["max_cost_usd"],
+        rtt_wall_time_cap_hours=(round(effective["rtt_cap_sec"] / 3600.0, 6)
+                                 if effective["rtt_cap_sec"] is not None else None),
+        overwrite=overwrite_flag,
     )
     try:
         base_info = _stage_base(
             spec, paths, progress=progress, stage_status=stage_status, run_id=eff_run_id,
             repo_root=root, refresh_pages=bool(ov.get("refresh_pages")), offline=bool(ov.get("offline")),
-            overwrite=bool(ov.get("overwrite")), base_session=base_session, echo=echo,
-            start_ticker=start_ticker, heartbeat_sec=float(pilot["heartbeat_sec"]),
+            overwrite=overwrite_flag, base_session=base_session, echo=echo,
+            start_ticker=start_ticker, heartbeat_sec=heartbeat_sec,
         )
         conv = _stage_convert(spec, base_info, progress=progress, stage_status=stage_status)
         # BETTER is intentionally skipped.
@@ -3468,6 +5055,7 @@ def run_pipeline(
             run_id=eff_run_id, stage_snapshot=stage_snapshot, stage_status=stage_status,
             progress=progress, run_elapsed_sec=time.time() - t_start, overwrite=bool(ov.get("overwrite")),
             export_enabled=export_enabled, run_eval_hook=bool(ov.get("run_eval_hook")),
+            heartbeat_sec=heartbeat_sec,
         )
         final_run_status = "completed_with_partial_stages" if final["partial_stages"] else "completed"
         stage_status.finalize_run(final_run_status)

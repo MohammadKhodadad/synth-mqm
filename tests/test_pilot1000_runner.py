@@ -12,8 +12,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
+import threading
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -105,7 +107,7 @@ class _CachingCostedV2Backend(_V2FakeBackend):
     """
 
     name = "test-backend"
-    model = "test-model"
+    model = "gpt-6-luna"
 
     def __init__(self, *, cost_usd: float = 0.0005, response_cache: dict[str, Any] | None = None):
         super().__init__()
@@ -247,7 +249,7 @@ def _tiny_raw_config() -> dict[str, Any]:
         },
         "llm": {
             "backend": "replay",
-            "model": "test-model",
+            "model": "gpt-6-luna",
             "reasoning_effort": "low",
             "concurrency": 1,
             "replay_file": None,
@@ -540,7 +542,7 @@ def test_full_tiny_run_logs_checkpoints_better_skip_and_resume(tmp_path):
 
 def test_llm_budget_cap_partial_stop_documented_and_persisted(tmp_path):
     raw = _tiny_raw_config()
-    raw["pilot"]["llm_max_cost_usd"] = 0.0008  # allows 1 live call pair, then guard refuses
+    raw["pilot"]["llm_max_cost_usd"] = 0.008  # priced bound allows a few calls, then the guard refuses
     raw["pilot"]["rtt_wall_time_cap_hours"] = 20.0
     cfg_path = _write_config(tmp_path, raw, "budget_cap.json")
     backend = _CachingCostedV2Backend(cost_usd=0.0005)
@@ -556,11 +558,10 @@ def test_llm_budget_cap_partial_stop_documented_and_persisted(tmp_path):
     assert llm_info["total_generated"] < llm_info["total_requested"]
     assert llm_info["total_shortfall"] > 0
     budget = manifest["pilot"]["llm_budget"]
-    assert budget["max_cost_usd"] == 0.0008
+    assert budget["max_cost_usd"] == 0.008
     assert budget["budget_stopped"] is True
     assert budget["denied_calls"] >= 1 and budget["stop_reason"]
-    assert budget["spent_usd"] <= 0.0008 + 0.0005 + 1e-9
-    assert budget["spent_usd"] > 0.0008  # actual cost of the already-admitted call pair
+    assert 0.0 < budget["spent_usd"] <= budget["max_cost_usd"] + 1e-12  # pre-call cap never exceeded
     bstate = json.loads((tmp_path / "runs" / "budget-run" / "budget_state.json").read_text(encoding="utf-8"))
     assert bstate["stopped"] is True and bstate["spent_usd"] == pytest.approx(budget["spent_usd"])
     # Partial output is valid and has the generated LLM rows/shortfall recorded; finalization succeeded.
@@ -626,6 +627,10 @@ def test_rtt_time_cap_partial_stop_and_resume(tmp_path):
     assert rtt_info["total_generated"] > 0
     assert rtt_info["total_shortfall"] == 12 - rtt_info["total_generated"]
     assert rtt_info["wall_time_cap_sec"] == 1.0
+    partial_rtt_rows = [r for r in _jsonl(out / "candidates.jsonl") if r["candidate_kind"] == "rtt_perturbed"]
+    partial_rtt_docs = {r["doc_id"] for r in partial_rtt_rows}
+    assert len(partial_rtt_docs) == 1 and rtt_info["docs_covered"] == 1
+    assert manifest["pilot"]["rtt_time_cap"]["docs_covered"] == 1
     st = {s["stage"]: s for s in manifest["pilot"]["stages"]}
     assert st["rtt"]["status"] == "partial_time_cap"
     assert manifest["pilot"]["status"] == "partial"
@@ -778,7 +783,7 @@ def test_cli_offline_run_with_preseeded_base_reuses_base_and_skips_better(tmp_pa
         "--run-dir", str(tmp_path / "runs_cli" / "cli-run"),
         "--llm-cache-dir", str(tmp_path / "llm_cache"), "--rtt-cache-dir", str(tmp_path / "rtt_cache"),
         "--argos-packages-dir", str(tmp_path / "argos"), "--export-dir", str(tmp_path / "exports_cli"),
-        "--offline", "--quiet", "--progress-tick-seconds", "0",
+        "--offline", "--quiet", "--progress-tick-seconds", "0", "--heartbeat-sec", "0.25",
     ]
     proc = subprocess.run(args, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=180)
     assert proc.returncode == 0, proc.stderr[-2000:]
@@ -795,6 +800,23 @@ def test_cli_offline_run_with_preseeded_base_reuses_base_and_skips_better(tmp_pa
     assert manifest["negatives"]["llm_perturbation"]["total_generated"] == 0
     assert manifest["negatives"]["rtt_perturbation"]["total_generated"] == 0
     assert manifest["config"]["no_llm"] is True
+    assert manifest["pilot"]["heartbeat_sec"] == 0.25
+    # --no-llm metadata normalized: no llm stages/rows/requested/shortfall claims.
+    assert manifest["llm"]["stages"] == []
+    assert manifest["llm"]["requests"] == 0 and manifest["llm"]["accepted"] == 0
+    llm_stage_meta = manifest["stages"]["llm"]
+    assert llm_stage_meta["enabled"] is False and llm_stage_meta["no_llm"] is True
+    assert llm_stage_meta["requested"] == 0 and llm_stage_meta["generated"] == 0
+    assert llm_stage_meta["shortfall"] == 0
+    neg_llm = manifest["negatives"]["llm_perturbation"]
+    assert neg_llm["enabled"] is False and neg_llm["no_llm"] is True
+    assert neg_llm["total_requested"] == 0 and neg_llm["total_generated"] == 0
+    assert neg_llm["total_shortfall"] == 0
+    assert neg_llm["per_tier"]["sparse"]["requested"] == 0
+    assert neg_llm["per_tier"]["sparse"]["shortfall"] == 0
+    cli_prog = _jsonl(tmp_path / "logs_cli" / "cli-run" / "progress.jsonl")
+    cli_run_start = next(r for r in cli_prog if r["stage"] == "pipeline" and r["event"] == "run_start")
+    assert cli_run_start["heartbeat_sec"] == 0.25
     assert (tmp_path / "exports_cli" / "out_cli.zip").exists()
 
 
@@ -823,3 +845,497 @@ def test_validate_pilot_output_detects_tampering(tmp_path):
     man["files"].pop("REPORT.md")
     man_path.write_text(json.dumps(man, ensure_ascii=False, indent=2), encoding="utf-8")
     assert any("manifest.files missing entry for REPORT.md" in e for e in orchestrator.validate_pilot_output(out))
+
+
+# ------------------------------------------------------------------------------------------------
+# Corrective delta: fail-closed budget guard, strong validation, checkpoint keys, heartbeat,
+# refresh/output preflight, atomic export and normalized --no-llm metadata
+# ------------------------------------------------------------------------------------------------
+
+
+def _write_rows(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+
+
+def _update_manifest_file_entry(out: Path, rel: str) -> None:
+    man_path = out / "manifest.json"
+    man = json.loads(man_path.read_text(encoding="utf-8"))
+    entry = (man.get("files") or {}).get(rel)
+    if isinstance(entry, dict):
+        p = out / rel
+        entry["bytes"] = p.stat().st_size
+        entry["sha256"] = hashlib.sha256(p.read_bytes()).hexdigest()
+        if rel.endswith(".jsonl"):
+            entry["rows"] = sum(1 for line in p.read_text(encoding="utf-8").splitlines() if line.strip())
+    man_path.write_text(json.dumps(man, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _copy_out(tmp_path: Path, out: Path, name: str) -> Path:
+    dst = tmp_path / name
+    shutil.copytree(out, dst)
+    return dst
+
+
+def test_budget_guard_unpriced_model_fails_closed_and_concurrent_reservation(tmp_path):
+    from synth_mqm.budget import BudgetGuard
+    from synth_mqm.llm import LLMBudgetExceeded, LLMConfigError
+
+    class _UnpricedBackend:
+        name = "openai"
+        model = "unpriced-test-model"
+
+        def __init__(self):
+            self.calls = []
+
+        def complete_json(self, request_id, system, user, **kwargs):
+            self.calls.append(request_id)
+            raise AssertionError("unpriced backend must never be called")
+
+    bad = _UnpricedBackend()
+    with pytest.raises(LLMConfigError, match="unpriced"):
+        BudgetGuard(bad, max_cost_usd=1.0, max_output_tokens=16)
+    assert bad.calls == []
+
+    class _BlockingPricedBackend:
+        name = "openai"
+        model = "gpt-6-luna"
+
+        def __init__(self):
+            self.calls: list[str] = []
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.cost_usd = 0.0001
+
+        def complete_json(self, request_id, system, user, *, schema_name, schema, validator=None,
+                          max_semantic_retries=None, max_output_tokens=None):
+            self.calls.append(request_id)
+            self.entered.set()
+            assert self.release.wait(timeout=5.0)
+            return ChatResponse(
+                request_id=request_id, text="{}", parsed={"ok": True}, model=self.model,
+                usage={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                cost_usd=self.cost_usd, cached=False, attempts=1, provider="test",
+            )
+
+    backend = _BlockingPricedBackend()
+    guard = BudgetGuard(backend, max_cost_usd=100.0, max_semantic_retries=0, max_output_tokens=16)
+    est = guard._call_upper_bound("system", "user", {}, 16, 0)
+    assert est > 0
+    guard.max_cost_usd = est * 1.5  # admits one in-flight call, denies a concurrent second
+    seen: dict[str, Any] = {}
+
+    def _first():
+        try:
+            seen["resp"] = guard.complete_json(
+                "req-1", "system", "user", schema_name="s", schema={}, max_semantic_retries=0,
+                max_output_tokens=16,
+            )
+        except Exception as exc:  # noqa: BLE001
+            seen["err"] = exc
+
+    t = threading.Thread(target=_first)
+    t.start()
+    assert backend.entered.wait(timeout=2.0)
+    with pytest.raises(LLMBudgetExceeded):
+        guard.complete_json("req-2", "system", "user", schema_name="s", schema={},
+                            max_semantic_retries=0, max_output_tokens=16)
+    assert backend.calls == ["req-1"]
+    backend.release.set()
+    t.join(timeout=5.0)
+    assert "resp" in seen and "err" not in seen
+    assert guard.spent_usd <= guard.max_cost_usd + 1e-12  # actual spend never exceeds cap
+    assert guard.denied_calls >= 1
+    with pytest.raises(LLMBudgetExceeded):
+        guard.complete_json("req-3", "system", "user", schema_name="s", schema={},
+                            max_semantic_retries=0, max_output_tokens=16)
+    assert backend.calls == ["req-1"]
+
+
+def test_validate_pilot_output_rejects_semantic_manifest_and_triplet_tampering(tmp_path):
+    raw = _tiny_raw_config()
+    cfg_path = _write_config(tmp_path, raw)
+    res = _run(tmp_path, cfg_path, "tamper-strong")
+    out = Path(res["out_dir"])
+    assert orchestrator.validate_pilot_output(out) == []
+    checked = 0
+
+    def _check(name: str, mutator: Any, expected_any: list[str]) -> None:
+        nonlocal checked
+        d = _copy_out(tmp_path, out, f"t_{name}")
+        mutator(d)
+        errs = orchestrator.validate_pilot_output(d)
+        assert any(any(exp in e for exp in expected_any) for e in errs), (name, errs[:20])
+        checked += 1
+
+    def _mut_jsonl(d: Path, rel: str, fn: Any) -> None:
+        rows = _jsonl(d / rel)
+        fn(rows)
+        _write_rows(d / rel, rows)
+        _update_manifest_file_entry(d, rel)
+
+    def _mut_manifest(d: Path, fn: Any) -> None:
+        mp = d / "manifest.json"
+        man = json.loads(mp.read_text(encoding="utf-8"))
+        fn(man)
+        mp.write_text(json.dumps(man, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Deterministic row semantics: spans, n, type/severity, scores, note.
+    def det_span(rows):
+        r = next(x for x in rows if x["candidate_kind"] == "perturbed")
+        e = next(e for e in r["annotations"]["errors"] if e["span_end"] > e["span_start"])
+        e["span_text"] = str(e["span_text"]) + "X"
+    _check("det_span", lambda d: _mut_jsonl(d, "candidates.jsonl", det_span),
+           ["span text mismatch", "candidate slice", "bad span"])
+
+    def det_n(rows):
+        r = next(x for x in rows if x["candidate_kind"] == "perturbed")
+        r["n_injected_errors"] = int(r["n_injected_errors"]) + 1
+    _check("det_n", lambda d: _mut_jsonl(d, "candidates.jsonl", det_n),
+           ["n_injected_errors", "expected 1 gold errors", "expected 2 gold errors"])
+
+    def det_type(rows):
+        r = next(x for x in rows if x["candidate_kind"] == "perturbed")
+        r["annotations"]["errors"][0]["severity"] = "bogus"
+    _check("det_type", lambda d: _mut_jsonl(d, "candidates.jsonl", det_type),
+           ["error severity", "severity"])
+
+    def det_scores(rows):
+        r = next(x for x in rows if x["candidate_kind"] == "perturbed")
+        r["annotations"]["scores"]["penalty_total"] = 999.0
+    _check("det_scores", lambda d: _mut_jsonl(d, "candidates.jsonl", det_scores),
+           ["scores", "penalty_total", "score_errors"])
+
+    def det_note(rows):
+        r = next(x for x in rows if x["candidate_kind"] == "perturbed")
+        r["annotations"]["errors"][0]["note"] = ""
+    _check("det_note", lambda d: _mut_jsonl(d, "candidates.jsonl", det_note),
+           ["note missing/empty"])
+
+    # LLM row metadata/replay/verifier tampering.
+    def llm_edit(rows):
+        r = next(x for x in rows if x["candidate_kind"] == "llm_perturbed")
+        ed = r["annotations"]["llm"]["edits"][0]
+        ed["edited_sentence"] = ed["original_sentence"]
+    _check("llm_edit", lambda d: _mut_jsonl(d, "candidates.jsonl", llm_edit),
+           ["LLM edit[0]", "not a valid single-edit payload", "replaying annotations.llm.edits"])
+
+    def llm_err(rows):
+        r = next(x for x in rows if x["candidate_kind"] == "llm_perturbed")
+        r["annotations"]["errors"][0]["span_text"] = "TAMPERED"
+    _check("llm_err", lambda d: _mut_jsonl(d, "candidates.jsonl", llm_err),
+           ["LLM error span text mismatch", "LLM error"])
+
+    def llm_prompt(rows):
+        r = next(x for x in rows if x["candidate_kind"] == "llm_perturbed")
+        r["annotations"]["llm"]["prompt_version"] = "perturb-v1"
+    _check("llm_prompt", lambda d: _mut_jsonl(d, "candidates.jsonl", llm_prompt),
+           ["LLM prompt_version", "prompt_version"])
+
+    # RTT metadata/segment/replay tampering.
+    def rtt_seg(rows):
+        r = next(x for x in rows if x["candidate_kind"] == "rtt_perturbed")
+        seg = r["annotations"]["rtt"]["segments"][0]
+        seg["segment_end"] = int(seg["segment_start"]) + 1
+    _check("rtt_seg", lambda d: _mut_jsonl(d, "candidates.jsonl", rtt_seg),
+           ["RTT selection", "base_text[segment_start:segment_end]", "candidate_text"])
+
+    def rtt_prov(rows):
+        r = next(x for x in rows if x["candidate_kind"] == "rtt_perturbed")
+        r["provenance"]["selection"]["density_tier"] = "bogus"
+    _check("rtt_prov", lambda d: _mut_jsonl(d, "candidates.jsonl", rtt_prov),
+           ["RTT provenance.selection.density_tier", "RTT provenance.selection"])
+
+    def rtt_text(rows):
+        r = next(x for x in rows if x["candidate_kind"] == "rtt_perturbed")
+        r["candidate_text"] = r["candidate_text"] + " TAMPER"
+    _check("rtt_text", lambda d: _mut_jsonl(d, "candidates.jsonl", rtt_text),
+           ["candidate_text != base_text", "RTT selection candidate_text"])
+
+    # Manifest negative requested/generated/shortfall/total/per-tier tampering.
+    def man_det_total(man):
+        man["negatives"]["multi_perturbation"]["total_generated"] += 1
+    _check("man_det_total", lambda d: _mut_manifest(d, man_det_total),
+           ["multi_perturbation.total_generated"])
+
+    def man_det_tier(man):
+        man["negatives"]["multi_perturbation"]["per_tier"]["sparse"]["requested"] += 1
+    _check("man_det_tier", lambda d: _mut_manifest(d, man_det_tier),
+           ["per_tier['sparse'] counts", "requested/generated/shortfall"])
+
+    def man_llm_req(man):
+        man["negatives"]["llm_perturbation"]["total_requested"] += 1
+    _check("man_llm_req", lambda d: _mut_manifest(d, man_llm_req),
+           ["llm_perturbation.total_requested"])
+
+    def man_llm_short(man):
+        man["negatives"]["llm_perturbation"]["total_shortfall"] += 1
+    _check("man_llm_short", lambda d: _mut_manifest(d, man_llm_short),
+           ["llm_perturbation.total_shortfall"])
+
+    def man_rtt_total(man):
+        man["negatives"]["rtt_perturbation"]["total_generated"] += 1
+    _check("man_rtt_total", lambda d: _mut_manifest(d, man_rtt_total),
+           ["rtt_perturbation.total_generated"])
+
+    def man_rtt_docs(man):
+        man["negatives"]["rtt_perturbation"]["docs_covered"] += 1
+    _check("man_rtt_docs", lambda d: _mut_manifest(d, man_rtt_docs),
+           ["rtt_perturbation.docs_covered"])
+
+    def man_stage_llm(man):
+        man["stages"]["llm"]["requested"] += 1
+    _check("man_stage_llm", lambda d: _mut_manifest(d, man_stage_llm),
+           ["manifest.stages.llm"])
+
+    # Triplet text equality, document/anchor references and negative payloads.
+    def trip_source_text(rows):
+        rows[0]["source_text"] = "TAMPERED SOURCE"
+    _check("trip_source_text", lambda d: _mut_jsonl(d, "triplets.jsonl", trip_source_text),
+           ["source_text != source row candidate_text"])
+
+    def trip_positive_text(rows):
+        rows[0]["positive_text"] = "TAMPERED POSITIVE"
+    _check("trip_positive_text", lambda d: _mut_jsonl(d, "triplets.jsonl", trip_positive_text),
+           ["positive_text != positive row candidate_text"])
+
+    def trip_doc_ref(rows):
+        rows[0]["source_doc_id"] = "wrong:doc"
+    _check("trip_doc_ref", lambda d: _mut_jsonl(d, "triplets.jsonl", trip_doc_ref),
+           ["source_doc_id mismatch"])
+
+    def trip_op(rows):
+        rows[0]["negative_op"] = "bogus_op"
+    _check("trip_op", lambda d: _mut_jsonl(d, "triplets.jsonl", trip_op),
+           ["negative_op != negative row perturbation"])
+
+    def trip_gold_errors(rows):
+        t = next(x for x in rows if isinstance(x.get("gold_negative"), dict))
+        t["gold_negative"]["errors"] = []
+    _check("trip_gold_errors", lambda d: _mut_jsonl(d, "triplets.jsonl", trip_gold_errors),
+           ["gold_negative errors differ from negative row"])
+    assert checked >= 18
+
+
+def test_llm_checkpoint_key_covers_runtime_generation_options(tmp_path):
+    raw = _tiny_raw_config()
+    cfg0 = _write_config(tmp_path, raw, "ckpt0.json")
+    backend0 = _CachingCostedV2Backend()
+    backend0.name = "replay"  # keep test execution deterministic/sequential
+    res0 = _run(tmp_path, cfg0, "ckpt0", llm_backend=backend0)
+    assert res0["ok"]
+    seen = {p.resolve() for p in (tmp_path / "stage_ckpt").glob("*/llm_strength-*")}
+    assert len(seen) == 1
+    variants = [
+        ("max_tokens", lambda r: r["pilot"].__setitem__("llm_max_output_tokens", 512)),
+        ("retries", lambda r: r["llm"].__setitem__("max_semantic_retries", 1)),
+        ("concurrency", lambda r: r["llm"].__setitem__("concurrency", 2)),
+    ]
+    for name, mutate in variants:
+        r = copy.deepcopy(raw)
+        mutate(r)
+        r["pilot"]["out_dir"] = f"out_{name}"
+        r["output"]["out_dir"] = f"out_{name}"
+        cfgp = _write_config(tmp_path, r, f"ckpt_{name}.json")
+        backend = _CachingCostedV2Backend()
+        backend.name = "replay"
+        res = _run(tmp_path, cfgp, f"ckpt-{name}", llm_backend=backend)
+        assert res["ok"]
+        now = {p.resolve() for p in (tmp_path / "stage_ckpt").glob("*/llm_strength-*")}
+        new_dirs = now - seen
+        assert new_dirs, name
+        seen = now
+        prog = _progress_records(tmp_path, f"ckpt-{name}")
+        assert not any(r.get("stage") == "llm_strength" and r.get("event") == "checkpoint_hit" for r in prog), name
+
+
+def test_heartbeat_override_and_single_progress_writer(tmp_path, monkeypatch):
+    def _fail_pilot_progress(*args, **kwargs):
+        raise AssertionError("orchestrator must inject its single RunProgress (no duplicate base ticker)")
+
+    monkeypatch.setattr(base_corpus, "PilotProgress", _fail_pilot_progress)
+    raw = _tiny_raw_config()
+    cfg_path = _write_config(tmp_path, raw, "hb.json")
+    res = _run(tmp_path, cfg_path, "hb-run", heartbeat_sec=0.5)
+    assert res["ok"]
+    base_man = json.loads((tmp_path / "base" / "manifest.json").read_text(encoding="utf-8"))
+    assert base_man["run"]["heartbeat_sec"] == 0.5
+    out = Path(res["out_dir"])
+    man = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert man["pilot"]["heartbeat_sec"] == 0.5
+    prog = _progress_records(tmp_path, "hb-run")
+    run_start = next(r for r in prog if r["stage"] == "pipeline" and r["event"] == "run_start")
+    assert run_start["heartbeat_sec"] == 0.5
+    assert all(r.get("run_id") == "hb-run" for r in prog)
+    assert orchestrator.validate_pilot_output(out) == []
+
+
+def test_refresh_pages_does_not_bypass_incompatible_base_conflict(tmp_path):
+    raw = _tiny_raw_config()
+    cfg_path = _write_config(tmp_path, raw, "cfg_base20.json")
+    spec = orchestrator.load_orchestrator_config(cfg_path, repo_root=tmp_path)
+    seed_res = base_corpus.run_base_corpus(
+        spec["base_cfg"], root=tmp_path, output_dir=tmp_path / "base", raw_cache_dir=tmp_path / "raw",
+        log_dir=tmp_path / "logs_base", checkpoint_dir=tmp_path / "checkpoints",
+        session=_make_base_session(), offline=False, echo=False, start_ticker=False, run_id="seed",
+    )
+    assert seed_res["complete"]
+    before = _tree_hashes(tmp_path / "base")
+    raw2 = copy.deepcopy(raw)
+    raw2["acquisition"]["min_words"] = 21
+    cfg2 = _write_config(tmp_path, raw2, "cfg_min21.json")
+    with pytest.raises(orchestrator.OutputConflictError, match="overwrite"):
+        _run(tmp_path, cfg2, "refresh-conflict", refresh_pages=True)
+    assert _tree_hashes(tmp_path / "base") == before
+    assert not (tmp_path / "out").exists()
+    res = _run(tmp_path, cfg2, "refresh-conflict", refresh_pages=True, overwrite=True)
+    assert res["ok"]
+    bm = json.loads((tmp_path / "base" / "manifest.json").read_text(encoding="utf-8"))
+    assert bm["config"]["acquisition"]["min_words"] == 21
+    assert bm["counts"]["anchors"] == 2
+    assert orchestrator.validate_pilot_output(Path(res["out_dir"])) == []
+
+
+def test_output_conflict_preflight_before_any_stage(tmp_path):
+    raw = _tiny_raw_config()
+    cfg_path = _write_config(tmp_path, raw, "conflict.json")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "manifest.json").write_text(json.dumps({
+        "dataset_type": "triplets", "pilot": {"run_id": "foreign-run", "signature": "deadbeef"},
+    }), encoding="utf-8")
+    (out / "keep.txt").write_text("preserve", encoding="utf-8")
+    backend = _CachingCostedV2Backend()
+    translator = FakeRttTranslator(include_low_resource=True)
+    with pytest.raises(orchestrator.OutputConflictError, match="overwrite"):
+        _run(tmp_path, cfg_path, "preflight-conflict", llm_backend=backend, rtt_translator=translator)
+    assert backend.calls == [] and backend.live_calls == []
+    assert translator.calls == []
+    assert not (tmp_path / "base").exists()
+    assert not (tmp_path / "stage_ckpt").exists()
+    assert (out / "keep.txt").read_text(encoding="utf-8") == "preserve"
+    prog = _progress_records(tmp_path, "preflight-conflict")
+    assert any(r["stage"] == "finalize" and r["event"] == "output_conflict" and r.get("preflight") for r in prog)
+
+
+def test_export_zip_atomic_temp_verify_replace_and_rollback(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "a.txt").write_text("hello", encoding="utf-8")
+    (data / "sub").mkdir()
+    (data / "sub" / "b.txt").write_text("world", encoding="utf-8")
+    exports = tmp_path / "exports"
+    zip_path, sha, problems = orchestrator._export_dataset_zip(data, exports, "ds")
+    assert problems == [] and zip_path.exists()
+    sidecar = Path(str(zip_path) + ".sha256")
+    assert sidecar.read_text(encoding="ascii") == f"{sha}  ds.zip\n"
+    assert not [p for p in exports.iterdir() if p.name.startswith(".")]
+    old_zip = zip_path.read_bytes()
+    old_side = sidecar.read_bytes()
+    (data / "a.txt").write_text("changed", encoding="utf-8")
+    orig_replace = orchestrator.os.replace
+
+    def flaky_replace(src, dst):
+        if str(dst).endswith(".zip.sha256") and str(src).endswith(".tmp"):
+            raise OSError("simulated sidecar replace failure")
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(orchestrator.os, "replace", flaky_replace)
+    with pytest.raises(OSError, match="simulated"):
+        orchestrator._export_dataset_zip(data, exports, "ds")
+    assert zip_path.read_bytes() == old_zip and sidecar.read_bytes() == old_side
+    assert not [p for p in exports.iterdir() if p.name.startswith(".")]
+    exports2 = tmp_path / "exports2"
+    with pytest.raises(OSError, match="simulated"):
+        orchestrator._export_dataset_zip(data, exports2, "ds2")
+    assert not (exports2 / "ds2.zip").exists() and not (exports2 / "ds2.zip.sha256").exists()
+    assert not [p for p in exports2.iterdir() if p.name.startswith(".")]
+
+
+def test_finalize_export_failure_restores_old_output_and_export(tmp_path, monkeypatch):
+    raw = _tiny_raw_config()
+    cfg1 = _write_config(tmp_path, raw, "atomic1.json")
+    res1 = _run(tmp_path, cfg1, "atomic-run", llm_backend=_CachingCostedV2Backend())
+    out = Path(res1["out_dir"])
+    old_tree = _tree_hashes(out)
+    zip_path = Path(res1["export"]["zip_path"])
+    sidecar = Path(res1["export"]["sidecar"])
+    old_zip, old_side = zip_path.read_bytes(), sidecar.read_bytes()
+    raw2 = copy.deepcopy(raw)
+    raw2["multi_perturbation"]["strength_tiers"]["sparse"]["count"] = 13
+    cfg2 = _write_config(tmp_path, raw2, "atomic2.json")
+
+    def _boom(prep):
+        raise RuntimeError("simulated export publish failure")
+
+    monkeypatch.setattr(orchestrator, "_publish_prepared_export", _boom)
+    with pytest.raises(orchestrator.OrchestratorError, match="export publish failed"):
+        _run(tmp_path, cfg2, "atomic-run", llm_backend=_CachingCostedV2Backend(), overwrite=True)
+    assert _tree_hashes(out) == old_tree
+    assert zip_path.read_bytes() == old_zip and sidecar.read_bytes() == old_side
+    assert not [p for p in zip_path.parent.iterdir() if p.name.startswith(".")]
+    assert not list(tmp_path.glob(".out.staging-*"))
+
+
+@pytest.mark.parametrize(
+    "bad_override",
+    [
+        {"max_output_tokens": 0},
+        {"max_output_tokens": True},
+        {"concurrency": 0},
+        {"max_semantic_retries": -1},
+        {"max_cost_usd": -1},
+        {"max_cost_usd": float("nan")},
+        {"max_cost_usd": float("inf")},
+        {"rtt_max_hours": -1},
+        {"heartbeat_sec": 0},
+        {"heartbeat_sec": 31},
+        {"backend": "bogus"},
+        {"backend": "openai-batch"},
+        {"model": "definitely-unpriced-model"},
+    ],
+    ids=lambda x: next(iter(x)).replace("_", "-") + "-" + str(next(iter(x.values()))),
+)
+def test_preflight_validates_effective_overrides_before_stages(tmp_path, bad_override):
+    raw = _tiny_raw_config()
+    cfg_path = _write_config(tmp_path, raw, "bad_override.json")
+    backend = _CachingCostedV2Backend()
+    translator = FakeRttTranslator(include_low_resource=True)
+    with pytest.raises(ValueError):
+        orchestrator.run_pipeline(
+            cfg_path, run_id="bad-override", overrides={"overwrite": False, **bad_override},
+            base_session=_make_base_session(), llm_backend=backend, rtt_translator=translator,
+            repo_root=tmp_path, echo=False, start_ticker=False,
+        )
+    assert backend.calls == [] and translator.calls == []
+    assert not (tmp_path / "base").exists() and not (tmp_path / "out").exists()
+
+
+def test_preflight_replay_requires_file_before_stages(tmp_path):
+    raw = _tiny_raw_config()
+    raw["llm"]["backend"] = "replay"
+    raw["llm"]["replay_file"] = None
+    cfg_path = _write_config(tmp_path, raw, "replay_missing.json")
+    with pytest.raises(ValueError, match="replay-file"):
+        orchestrator.run_pipeline(
+            cfg_path, run_id="bad-replay", overrides={"overwrite": False},
+            base_session=_make_base_session(), llm_backend=None,
+            rtt_translator=FakeRttTranslator(include_low_resource=True),
+            repo_root=tmp_path, echo=False, start_ticker=False,
+        )
+    assert not (tmp_path / "base").exists() and not (tmp_path / "out").exists()
+
+
+def test_cli_unknown_model_rejected_preflight_before_stages(tmp_path):
+    raw = _tiny_raw_config()
+    cfg_path = _write_config(tmp_path, raw, "cli_bad_model.json")
+    args = [
+        sys.executable, str(REPO_ROOT / "scripts" / "run_pipeline.py"),
+        "--config", str(cfg_path), "--run-id", "cli-bad-model", "--model", "definitely-unpriced-model",
+        "--out-dir", str(tmp_path / "out_bad"), "--base-out-dir", str(tmp_path / "base_bad"),
+        "--log-dir", str(tmp_path / "logs_bad"), "--run-dir", str(tmp_path / "runs_bad"),
+        "--quiet",
+    ]
+    proc = subprocess.run(args, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 2, proc.stderr[-1000:]
+    assert "not priced" in proc.stderr
+    assert not (tmp_path / "base_bad").exists() and not (tmp_path / "out_bad").exists()

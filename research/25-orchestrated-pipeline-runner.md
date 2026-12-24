@@ -5,6 +5,7 @@ generic and not named after any particular corpus size).
 
 ## Files
 
+- `synth_mqm/base_corpus.py` — small hook to accept the orchestrator's injected `RunProgress` (single ticker/writer) and skip closing it.
 - `scripts/run_pipeline.py` — single CLI entry point (`--config <master.json> [--run-id ...]`, `--help`).
 - `synth_mqm/orchestrator.py` — config validation, stage runners, shared progress wrapper,
   hashed unit checkpoints, per-doc RTT journal, human-only finalizer and offline validator.
@@ -159,3 +160,18 @@ remains the stock-BETTER validator.
   RTT wall-time cap partial stop + per-doc resume, config/count extension + output protection
   (deterministic/LLM/RTT changes), tamper detection and one real CLI invocation with a preseeded
   base corpus (`--no-llm`, RTT disabled, deterministic+finalize offline) plus `--help`.
+
+
+## Corrective delta after Round 1 QC (2026-12-24)
+
+- **P1-1 fail-closed budget:** `BudgetGuard` rejects an unpriced model in `MODEL_PRICES_PER_MTOK` up front (`LLMConfigError`) and `_call_upper_bound` never returns `0.0` for unknown pricing; explicit offline `replay` labels reserve against the default table price rather than bypassing the cap. Pre-call reserve/actual cost accounting remains lock-protected for concurrent/in-flight calls; regression tests verify unknown-model rejection, concurrent denial while one call is in flight, and actual spend never exceeding the cap. The orchestrator validates effective model pricing (and rejects unknown `--model` / unpriced injected backends) in preflight before any stage.
+- **P1-2 strengthened `validate_pilot_output`:** reuses lazy-loaded row helpers from `scripts/validate_triplets.py` for deterministic error semantics/strict policies/replay/scores/notes, LLM edit replay/QC/verifier/prompt metadata, and RTT selection/typed/legacy segment replay/ratios/provenance; validates manifest negative totals/per-tier requested/generated/shortfall against actual rows/config (including partial budget/time-cap semantics and normalized `--no-llm`), stage metadata, triplet text equality/document-anchor refs/negative payloads/ids, and counts. Negative tamper tests cover deterministic spans/n/type/scores/notes, LLM edits/errors/prompt, RTT segments/provenance/text, manifest negative counts/stages, and triplet text/refs/payloads.
+- **P2-1 checkpoint keys:** LLM stage checkpoint key now includes effective `llm_max_output_tokens`, `max_semantic_retries`, `concurrency`, cost cap, runtime backend/model/effort/replay labels plus stage config/deps; tests mutate each runtime option and assert a new checkpoint directory with no stale checkpoint hit.
+- **P2-2 heartbeat/progress:** `--heartbeat-sec` is passed from the CLI into effective overrides and used for both `RunProgress` ticker and base acquisition heartbeat; the orchestrator injects its single `RunProgress` into `base_corpus.run_base_corpus` (base owns no ticker/writer when injected), eliminating duplicate/stale dual tickers. Tests pin heartbeat metadata and fail if a second `PilotProgress` is constructed.
+- **P2-3 refresh conflict:** `--refresh-pages` no longer bypasses the incompatible existing base-corpus conflict guard; replacement still requires `--overwrite` or a new base dir (tested with an incompatible min_words base config).
+- **P2-4 preflight conflicts:** output-dir and export-archive conflicts/signature checks happen before base/deterministic/LLM/RTT stages, so old artifacts and paid stages are protected even on config/count changes (tested with no backend/translator/base work performed).
+- **P2-5 atomic export:** export temp zip+sidecar are built and round-trip verified before any final replace; publish uses backups and rollback so a replace or publish failure leaves old zip/sidecar and dataset untouched with no temp/backup files; finalize prepares/verifies export before publishing the dataset and rolls back the dataset if export publish fails.
+- **P2-6 normalized skipped metadata:** `--no-llm` (and disabled stages) normalize `manifest.llm.stages=[]`, `stages.llm.enabled=false/no_llm=true/requested=0/shortfall=0`, `negatives.llm_perturbation.enabled=false/requested=0/shortfall=0/per-tier 0` and skipped stage status; RTT `docs_covered`/pilot cap block count documents with actual generated RTT rows rather than processed/resumed docs (tested for partial cap and --no-llm CLI run).
+- **P2-7 preflight validation:** effective config + CLI overrides (required/valid finite cost cap, max_output_tokens>0, concurrency>0, max_semantic_retries>=0, heartbeat range, RTT cap>=0, backend/replay-file/pricing, booleans) are validated before creating stage dirs/running any stage; parametrized tests cover bad overrides and replay-file failures with zero backend/base work.
+- **Verification (local delta):** `uv run pytest tests/test_pilot1000_runner.py -q` **32 passed**; `uv run pytest -q` **255 passed** (offline/mocked; no live network/paid calls); `uv run ruff check ...` clean on touched files. No task record edits; old artifacts/datasets untouched.
+- **Residual limitations:** same as above (deterministic sequential, per-invocation RTT cap, full 80k validation intentionally thorough/slower); no new known unresolved P1/P2 findings in the delta.

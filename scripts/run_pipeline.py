@@ -70,7 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-export", action="store_true", help="do not write the deterministic zip export")
     p.add_argument("--eval-hook", action="store_true", help="enable the optional sampled-evaluation hook plan (no automatic network/paid calls)")
     p.add_argument("--heartbeat-sec", type=float, default=None, help="progress heartbeat interval seconds (override config logging.heartbeat_sec)")
-    p.add_argument("--progress-tick-seconds", type=float, default=10.0, help="heartbeat ticker interval seconds")
+    p.add_argument("--progress-tick-seconds", type=float, default=None, help="optional explicit progress ticker interval seconds (default: effective heartbeat_sec; 0 disables ticker)")
     p.add_argument("--quiet", action="store_true", help="do not echo progress lines to stdout (JSONL/console.log still written)")
     return p
 
@@ -111,11 +111,13 @@ def main(argv: list[str] | None = None) -> int:
         "overwrite": bool(args.overwrite),
         "export_enabled": False if args.no_export else None,
         "run_eval_hook": bool(args.eval_hook),
+        "heartbeat_sec": args.heartbeat_sec,
     }
     try:
         result = orchestrator.run_pipeline(
             args.config, run_id=args.run_id, overrides=overrides, repo_root=REPO_ROOT,
-            echo=not args.quiet, tick_interval=float(args.progress_tick_seconds),
+            echo=not args.quiet,
+            tick_interval=(float(args.progress_tick_seconds) if args.progress_tick_seconds is not None else None),
         )
     except (ValueError, orchestrator.OrchestratorError) as exc:
         print(f"[pipeline] ERROR: {exc}", file=sys.stderr, flush=True)
