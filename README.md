@@ -205,6 +205,7 @@ synth-mqm/
 │  ├─ anchored.py      # anchor-based multi-language build (English anchor: perturbed English, no improve; targets: improve + anchored/local perturbations; config-driven + Wikimedia acquisition)
 │   ├── triplets.py      # 8-language all-to-all triplet pipeline (human/better rows, per-error-count negatives (counts all/N, no repetition, legacy fallback), balanced pairs, multi-negative quota/triplets.jsonl, reader/report/validator support)
 │  ├─ wikipages.py     # polite MediaWiki API acquisition (langlinks + plain-text extracts + revisions, rate limiter/429 backoff, raw cache, page validation/fallbacks)
+│  ├─ base_corpus.py   # base-corpus pilot (100 anchors x 8 languages): topic-balanced seed plan, MediaWiki acquisition via wikipages, resume checkpoints, flushed console + JSONL progress/heartbeat, artifact writers + offline validator
 │  ├─ topics.py        # Wikipedia categories/description fetch + topic classifier + diverse selection
 │  ├─ improve.py       # BETTER prompt/schema/validator/row builder
 │  ├─ llm_perturb.py   # LLM perturber op catalogue (21 DEMETR/SMAUG/MetaDocEval ops), prompts, QC/verifier, row builder
@@ -218,9 +219,11 @@ synth-mqm/
 │  ├─ cx.py            # CX corpus download/reconstruct helpers (acquisition)
 │  ├─ reader.py        # HTML reader for dataset folders and legacy pilot folders
 │  └─ render.py        # draft "score at the end" rendering
-├── configs/                                      # pipeline configs (anchored-en.json; triplets-8lang.json = v2 typed RTT: types/hops/low_resource/max_attempts_per_row; triplets-8lang-5docs-v1.json = v1 snapshot)
+├── configs/                                      # pipeline configs (anchored-en.json; triplets-8lang.json = v2 typed RTT: types/hops/low_resource/max_attempts_per_row; triplets-8lang-5docs-v1.json = v1 snapshot; pilot100.json = 100-anchor x 8-language base-corpus seed pool; triplets-8lang-pilot100.json = master pilot triplet config)
 ├─ scripts/
 │  ├─ run_pilot.py             # acquire/filter CX docs (stage 1; pilot)
+│  ├─ run_pilot_base.py        # base-corpus pilot runner/resume (Wikipedia-only, no LLM calls; flushed progress + JSONL heartbeat logs)
+│  ├─ validate_base_corpus.py  # offline validator for base-corpus artifacts (hashes/rows/bytes, 8-language coverage, filters, uniqueness, no perturbed/LLM rows)
 │  ├─ build_replay_fixture.py  # convert recorded agent outputs -> replay JSONL fixture
 │  ├─ validate_dataset.py      # dataset integrity validator (hashes, counts, spans, usage, prompt versions, batch provenance, secret scan; delegates triplets to validate_triplets.py)
 │   ├── validate_triplets.py     # triplet dataset validator (groups/subsets/document_groups, typed RTT config/chain/hops/outputs/composite-model replay + legacy v1 compatibility, RTT/LLM base_tier + replay/QC checks, quota/fallback/sampling stats, per-type/per-hop manifest stats, gold/spans, secret scan)
@@ -259,6 +262,7 @@ synth-mqm/
 - `research/21-v4-test-build-results.md` — full live v4 build (2290 candidates, 210 triplets; deterministic 1900 gold + LLM 140 pending + multi-segment RTT 175 pending; RTT shortfall 185/360; build cost $0.0814), checkpoint/progress resume and Argos LRU fix, validations/export hashes, full triplet+direct blind evaluation ($0.5756), all-RTT type evaluation ($0.1669), candidate perturbation-tier evaluation ($0.3589), gold-only vs pending-audit separation and limitations.
 - `research/22-v4-quality-audit.md` — consolidated independent read-only v4 quality audit (four auditors on `6092e0a`): scope/method/samples, per-tier P0/P1/P2 findings with counts/examples (deterministic 220/1900 residual semantic rows; LLM/BETTER P1-6 pending-audit; RTT segment-count/density/shortfall caveats; integrity/evaluation recomputation), v2→v4 comparison, post-audit fixes (`7fc222e`, `2104cb8`; dataset quality residuals not fixed), HF publication status (`f99e552…`/`e91938cc…`) and prioritized follow-ups.
 - `research/23-llm-v2-prompt-results.md` — prompt-v2 severe semantic LLM perturbations (prompt-only v2 rubric/op instructions/structured severity evidence/verifier-v2 non-empty reasons, 8-op subset incl. `num_swap`, v1 replay compatibility), new v4-llm-v2 config, LLM-only rerun script with hard budget guard/checkpoint/resume, live generation stats/costs/shortfalls/op-tier-lang distributions (140/140 rows, $0.99641425, 0 shortfall), blind perturbation-tier judge evaluation (70 rows, $0.19698085; mean penalty 13.5571 vs old LLM 10.1686, meaning 100% vs 94.29%), **independent qualitative audit of all 140 rows/360 edits** (PASS 129/PARTIAL 11/FAIL 0 vs old 66/72/2; non-PASS 52.9%→7.9%; tier/language/op breakdowns; 11 PARTIAL rows listed; judge sanity/caveats), exact old-vs-new generation/verification/judge cost comparison with cost-worth verdict (4.41× all-in, 12.24× gen+verify, 22.7% orphan waste, $0.001234→$0.007724 per PASS row), residual P2 caveats, QC P2 notes (unpriced-model BudgetGuard fail-open and resume budget-state nuance, neither triggered), limitations and pending-audit/not-gold status (old v4 artifacts unchanged).
+- `research/24-pilot100-base-corpus.md` — pilot100 base corpus: 100 topic-balanced English Wikipedia anchors × 8 languages = 800 documents (Wikipedia MediaWiki API only, zero LLM/paid calls), curated 10-topic × 20-candidate over-acquire pool + attrition, resume-safe raw cache/checkpoints, flushed console + `progress.jsonl` heartbeat logging (≤15 s), manifest/hashes/validator, server runbook, and master pilot config `configs/triplets-8lang-pilot100.json` (8,000 deterministic + 1,000 LLM-v2 rows target; RTT disabled).
 - `research/reviews/` - independent agent reviews (research/design, code, dataset, QC/guide audit) and how findings were addressed.
 
 ## Notes
