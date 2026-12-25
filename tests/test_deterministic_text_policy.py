@@ -351,6 +351,17 @@ def test_parenthetical_delete_quality_residue_and_cjk_latin_gloss():
             assert "process, changed" not in out
 
 
+@pytest.mark.parametrize("suffix", ["", "\t"])
+def test_parenthetical_delete_at_end_of_text(suffix):
+    prefix = "The expedition eventually resumed its journey"
+    parenthetical = "(had severe mountain storms finally cleared?)"
+    result = op_parenthetical_delete(f"{prefix} {parenthetical}{suffix}", random.Random("s"), {})
+    assert result is not None
+    new_text, error = result
+    assert new_text == prefix + suffix
+    assert error["removed_text"] == parenthetical
+
+
 def test_text_policy_config_v3_snapshot_and_validation(tmp_path):
     v3_raw = json.loads((REPO / "configs" / "triplets-8lang-5docs-v3.json").read_text(encoding="utf-8"))
     v2_raw = json.loads((REPO / "configs" / "triplets-8lang.json").read_text(encoding="utf-8"))

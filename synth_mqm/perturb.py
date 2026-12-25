@@ -1608,7 +1608,7 @@ def _parenthetical_deletion_candidate(text: str, ms: int, me: int) -> tuple[int,
     # matching left delimiter ("The process (which ...), changed" -> "The process, changed").
     after_l = after.lstrip(" \t")
     before_r = text[:ds].rstrip()
-    if after_l[:1] in ",;:" and not before_r.endswith(after_l[0]):
+    if after_l and after_l[0] in ",;:" and not before_r.endswith(after_l[0]):
         return None
     new_text = text[:ds] + text[me:]
     # Check local punctuation/spacing residue ONLY around the join (not the rest of the document).
