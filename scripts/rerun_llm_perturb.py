@@ -17,7 +17,7 @@ Output bundle (`--out-dir`, default `data/experiments/v4-llm-v2`):
 
 Example:
   uv run --env-file .env python scripts/rerun_llm_perturb.py \
-      --config configs/triplets-8lang-5docs-v4-llm-v2.json \
+      --config path/to/your-llm-perturbation-config.json \
       --backend openai --model gpt-6-luna --reasoning-effort low --concurrency 6 \
       --max-cost-usd 3.0 --out-dir data/experiments/v4-llm-v2
 """
@@ -133,7 +133,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         description="LLM-only rerun of LLM perturbation strength tiers (prompt v2 experiment bundle)."
     )
-    ap.add_argument("--config", required=True, help="triplets config JSON (e.g. v4-llm-v2 config)")
+    ap.add_argument("--config", required=True, help="path to your own triplets config JSON with LLM strength tiers")
     ap.add_argument(
         "--source-dataset", default=str(REPO_ROOT / "data" / "datasets" / "triplets-8lang-5docs-v4"),
         help="existing dataset providing anchors + human/better bases + rule rows (read-only)",

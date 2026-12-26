@@ -36,7 +36,7 @@ from synth_mqm.perturb import (  # noqa: E402
 )
 from synth_mqm.scoring import error_weight  # noqa: E402
 
-REPO = Path(__file__).resolve().parents[1]
+LEGACY_CONFIGS = Path(__file__).parent / "fixtures" / "legacy_configs"
 
 VALID_ENTITIES = [
     # en
@@ -298,13 +298,13 @@ def test_op_ne_swap_strict_seeded_pool_rejection_and_no_same_doc_fallback():
 
 def test_ne_swap_policy_config_validation_and_v3_snapshot(tmp_path):
     # v3 config carries explicit strict_v1; v1/v2 config snapshots do not gain the key.
-    v3_raw = json.loads((REPO / "configs" / "triplets-8lang-5docs-v3.json").read_text(encoding="utf-8"))
-    v2_raw = json.loads((REPO / "configs" / "triplets-8lang.json").read_text(encoding="utf-8"))
-    v1_raw = json.loads((REPO / "configs" / "triplets-8lang-5docs-v1.json").read_text(encoding="utf-8"))
+    v3_raw = json.loads((LEGACY_CONFIGS / "triplets-8lang-5docs-v3.json").read_text(encoding="utf-8"))
+    v2_raw = json.loads((LEGACY_CONFIGS / "triplets-8lang.json").read_text(encoding="utf-8"))
+    v1_raw = json.loads((LEGACY_CONFIGS / "triplets-8lang-5docs-v1.json").read_text(encoding="utf-8"))
     assert v3_raw["multi_perturbation"]["ne_swap_policy"] == "strict_v1"
     assert "ne_swap_policy" not in v2_raw["multi_perturbation"]
     assert "ne_swap_policy" not in v1_raw["multi_perturbation"]
-    v3 = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang-5docs-v3.json")
+    v3 = triplets.load_triplets_config(LEGACY_CONFIGS / "triplets-8lang-5docs-v3.json")
     assert v3["multi_perturbation"]["ne_swap_policy"] == "strict_v1"
     assert triplets.is_strength_tiers_mode(v3)
 

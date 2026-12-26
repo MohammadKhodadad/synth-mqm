@@ -65,7 +65,9 @@ Run commands from the repository root with `uv`:
   `uv run --env-file .env python scripts/validate_dataset.py <dataset-dir>`
 - Export dataset (deterministic zip + matching `.sha256` sidecar, verifies round-trip):
   `uv run python scripts/export_dataset.py <dataset-dir>`
-- Anchored pipeline: `uv run synth-mqm build-anchored --config configs/anchored-en.json`
+- CX training pipeline: `uv run python main.py --config configs/triplets-cx-2000.json --run-id cx-2000-01`
+  (add `base` after `main.py` for acquisition/verification only).
+- Auxiliary anchored pipeline: `uv run synth-mqm build-anchored --config <your-anchored-config.json>`
   options: `--backend {openai,openai-batch,replay}`, `--model`, `--reasoning-effort`, `--no-llm`, `--replay-file`, `--out-dir`, `--data-dir`, `--titles`, `--num-anchors`, `--fetch-missing`, `--seed`, `--llm-ops`, `--batch-*`.
 - Classic pipeline: `uv run synth-mqm build-dataset --lp en2is --name <name> ...`.
 

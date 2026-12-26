@@ -102,7 +102,7 @@ def build_parser() -> argparse.ArgumentParser:
         "build-anchored",
         help="Anchor-based multi-language build from a config (English anchor + target languages; acquires Wikimedia CX docs if missing)",
     )
-    a.add_argument("--config", required=True, help="anchored pipeline config JSON (see configs/anchored-en.json)")
+    a.add_argument("--config", required=True, help="path to your own anchored pipeline config JSON")
     a.add_argument("--out-dir", default=None, help="explicit output folder (overrides config/name default)")
     a.add_argument("--data-dir", default=None, help="data directory (default: <repo>/data)")
     a.add_argument("--backend", choices=["openai", "openai-batch", "replay"], default=None, help="override config llm.backend")
@@ -128,7 +128,7 @@ def build_parser() -> argparse.ArgumentParser:
         "build-triplets",
         help="retired linked-article training command; use main.py with a Wikimedia CX config",
     )
-    t.add_argument("--config", required=True, help="triplet pipeline config JSON (see configs/triplets-8lang.json)")
+    t.add_argument("--config", help="ignored; accepted only for compatibility with old commands")
     t.add_argument("--out-dir", default=None, help="explicit output folder (overrides config/name default)")
     t.add_argument("--data-dir", default=None, help="data directory (default: <repo>/data)")
     t.add_argument("--backend", choices=["openai", "replay"], default=None, help="override config llm.backend (sync only; no Batch API)")
@@ -196,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "build-triplets":
         print("error: build-triplets is retired: linked articles are not parallel training inputs. "
-              "Use main.py with a strict Wikimedia CX config.", file=sys.stderr)
+              "Use uv run python main.py --config configs/triplets-cx-2000.json instead.", file=sys.stderr)
         return 2
     if args.command == "render":
         from .reader import render_reader

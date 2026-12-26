@@ -6,9 +6,9 @@ deterministic strength-tier negatives -> LLM prompt-versioned strength-tier nega
 USD budget guard -> local RTT negatives with a wall-time cap and per-document checkpoints ->
 triplets/subsets/manifest/report/reader/eval-plan/export finalization.
 
-Generic usage (pilot1000 master config shown only as an example)::
+Repository training config::
 
-    uv run python main.py --config configs/triplets-cx-example.json --offline --no-llm
+    uv run python main.py --config configs/triplets-cx-2000.json --run-id cx-2000-01
 
 Any supported config is driven by its own counts/tiers/ops/prompt version/verify flag/budgets/
 time cap/output paths; CLI flags override individual values. See
@@ -24,6 +24,7 @@ from pathlib import Path
 from . import cx_training, orchestrator
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+TRAINING_CONFIG = "configs/triplets-cx-2000.json"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -50,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("--config", required=True, help="master pipeline config JSON (triplets-style + pilot/base fields)")
+    p.add_argument("--config", required=True, help=f"master CX pipeline config JSON (repository config: {TRAINING_CONFIG})")
     p.add_argument("--run-id", default=None, help="run id (default: config pilot.run_id or generated timestamp id)")
     p.add_argument("--out-dir", default=None, help="override final dataset output dir (config output.out_dir / pilot.out_dir)")
     p.add_argument("--export-dir", default=None, help="override deterministic zip export dir (use --no-export to disable export)")
@@ -156,7 +157,7 @@ def build_base_parser(*, prog: str | None = None) -> argparse.ArgumentParser:
         description="Prepare or verify the strict Wikimedia CX training base (no perturbations or paid API calls).",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("--config", required=True, help="same strict CX master config JSON used by the full runner")
+    p.add_argument("--config", required=True, help=f"same master CX config as the full runner (e.g. {TRAINING_CONFIG})")
     p.add_argument("--out-dir", "--base-out-dir", default=None, help="override the CX base output directory")
     p.add_argument("--rebuild-base", "--refresh-pages", action="store_true", help="rebuild the CX base without refreshing staged JSONLs")
     p.add_argument("--overwrite", action="store_true", help="allow replacing an incompatible CX base, never a legacy base")

@@ -108,7 +108,7 @@ def _config(tmp_path: Path, data_dir: Path, fixture: Path, **overrides):
 
 
 def test_anchored_config_validation_and_default_config(tmp_path):
-    default_cfg = anchored.load_anchored_config(Path(__file__).resolve().parents[1] / "configs" / "anchored-en.json")
+    default_cfg = anchored.load_anchored_config(Path(__file__).parent / "fixtures" / "legacy_configs" / "anchored-en.json")
     assert default_cfg["anchor_lang"] == "en"
     assert default_cfg["languages"] == ["cs", "de"]
     assert default_cfg["llm"]["improve_anchor_lang"] is False

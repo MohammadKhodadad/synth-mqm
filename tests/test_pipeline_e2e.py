@@ -510,7 +510,7 @@ def test_export_dataset_zip_sidecar_and_verification(tmp_path):
     assert exporter.verify_zip(ds, zip_path)
 
 
-def test_real_replay_fixture_builds_dataset(tmp_path):
+def test_real_replay_fixture_builds_dataset(tmp_path, monkeypatch):
     """Regression test for the documented replay rebuild (skipped if gitignored data/ is absent)."""
     repo = Path(__file__).resolve().parents[1]
     fixture = repo / "data" / "replay" / "wiki-5docs-en2is-v1.replay.jsonl"
@@ -518,6 +518,8 @@ def test_real_replay_fixture_builds_dataset(tmp_path):
     cache_dir = repo / "data" / "cache" / "wiki_meta"
     if not (fixture.exists() and pilot_docs.exists() and cache_dir.exists()):
         pytest.skip("local replay fixture/pilot data not present (gitignored data/)")
+    monkeypatch.setattr(topics.requests.Session, "get",
+                        lambda *args, **kwargs: pytest.skip("local replay metadata cache is incomplete"))
     rids = {json.loads(line)["request_id"] for line in fixture.open(encoding="utf-8") if line.strip()}
     from synth_mqm.pipeline import PERTURB_PROMPT_VERSION
 

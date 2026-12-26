@@ -209,7 +209,7 @@ def _no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_checked_in_pilot100_config_and_plan():
-    cfg = bc.load_base_config(REPO_ROOT / "configs" / "pilot100.json")
+    cfg = bc.load_base_config(Path(__file__).parent / "fixtures" / "legacy_configs" / "pilot100.json")
     assert cfg["name"] == "pilot100"
     assert cfg["languages"] == LANGS
     assert cfg["target_anchors"] == 100
@@ -500,7 +500,8 @@ def test_full_pipeline_offline_mock_outputs_and_logs(tmp_path: Path):
     report = (out / "REPORT.md").read_text(encoding="utf-8")
     readme = (out / "README.md").read_text(encoding="utf-8")
     assert "Status:** `complete`" in report and "Alpha One" in report and "missing_langlink" in report
-    assert "PYTHONUNBUFFERED=1" in readme and "progress.jsonl" in readme and "tail -f" in readme
+    assert "run_base_corpus" in readme and "progress.jsonl" in readme
+    assert "not an input to `main.py`" in readme
     assert manifest["files"]["documents.jsonl"]["sha256"] in report
 
     # progress logs + per-stage logs

@@ -1,21 +1,21 @@
 {
-  "name": "triplets-cx-1000",
-  "description": "1,000 distinct long English sources from the staged Wikimedia CX inventory, preferring wider verified target coverage. Human-only triplets; BETTER skipped.",
+  "name": "triplets-cx-2000",
+  "description": "Exactly 2,000 distinct long English sources with one or more verified targets from the Wikimedia CX inventory, preferring wider target coverage. Human-only triplets; BETTER skipped.",
   "seed": 13,
   "languages": ["en", "fr", "de", "pt", "es", "zh", "ja", "ru"],
   "acquisition": {
     "source": "wikimedia_cx",
     "cx_snapshot": "20261225",
     "cx_jsonl": {
-      "fr": "data/cx_staging/processed/cx_en2fr_docs.jsonl",
-      "de": "data/cx_staging/processed/cx_en2de_docs.jsonl",
-      "pt": "data/cx_staging/processed/cx_en2pt_docs.jsonl",
-      "es": "data/cx_staging/processed/cx_en2es_docs.jsonl",
-      "zh": "data/cx_staging/processed/cx_en2zh_docs.jsonl",
-      "ja": "data/cx_staging/processed/cx_en2ja_docs.jsonl",
-      "ru": "data/cx_staging/processed/cx_en2ru_docs.jsonl"
+      "fr": "data/cx_staging/triplets-cx-2000/processed/cx_en2fr_docs.jsonl",
+      "de": "data/cx_staging/triplets-cx-2000/processed/cx_en2de_docs.jsonl",
+      "pt": "data/cx_staging/triplets-cx-2000/processed/cx_en2pt_docs.jsonl",
+      "es": "data/cx_staging/triplets-cx-2000/processed/cx_en2es_docs.jsonl",
+      "zh": "data/cx_staging/triplets-cx-2000/processed/cx_en2zh_docs.jsonl",
+      "ja": "data/cx_staging/triplets-cx-2000/processed/cx_en2ja_docs.jsonl",
+      "ru": "data/cx_staging/triplets-cx-2000/processed/cx_en2ru_docs.jsonl"
     },
-    "target_anchors": 1000,
+    "target_anchors": 2000,
     "min_target_languages": 1,
     "min_sections": 3,
     "min_words": 200,
@@ -115,8 +115,8 @@
     "max_semantic_retries": 2
   },
   "pilot": {
-    "base_corpus_output_dir": "data/base_corpus/triplets-cx-1000",
-    "out_dir": "data/datasets/triplets-cx-1000",
+    "base_corpus_output_dir": "data/base_corpus/triplets-cx-2000",
+    "out_dir": "data/datasets/triplets-cx-2000",
     "llm_max_cost_usd": 8.0,
     "rtt_wall_time_cap_hours": 20.0,
     "llm_max_output_tokens": 1024,
@@ -124,14 +124,14 @@
     "export_enabled": true
   },
   "paths": {
-    "log_dir": "data/cache/triplets-cx-1000/logs",
-    "checkpoint_dir": "data/cache/triplets-cx-1000/checkpoints",
-    "stage_checkpoint_dir": "data/cache/triplets-cx-1000/checkpoints/pipeline",
-    "runs_dir": "data/cache/triplets-cx-1000/runs",
-    "rtt_cache_dir": "data/cache/triplets-cx-1000/rtt",
-    "llm_cache_dir": "data/cache/triplets-cx-1000/llm",
+    "log_dir": "data/cache/triplets-cx-2000/logs",
+    "checkpoint_dir": "data/cache/triplets-cx-2000/checkpoints",
+    "stage_checkpoint_dir": "data/cache/triplets-cx-2000/checkpoints/pipeline",
+    "runs_dir": "data/cache/triplets-cx-2000/runs",
+    "rtt_cache_dir": "data/cache/triplets-cx-2000/rtt",
+    "llm_cache_dir": "data/cache/triplets-cx-2000/llm",
     "argos_packages_dir": "data/cache/argos/packages",
-    "exports_dir": "data/exports/triplets-cx-1000"
+    "exports_dir": "data/exports/triplets-cx-2000"
   },
   "logging": {"heartbeat_sec": 15.0}
 }

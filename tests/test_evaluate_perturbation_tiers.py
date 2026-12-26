@@ -9,7 +9,7 @@ from synth_mqm import evaluate, triplets
 from synth_mqm import evaluate_perturbation_tiers as ept
 from synth_mqm.llm import ChatResponse, LLMError, ReplayBackend
 
-REPO = Path(__file__).resolve().parents[1]
+LEGACY_CONFIGS = Path(__file__).parent / "fixtures" / "legacy_configs"
 
 
 def _err(severity: str, type_: str = "fluency/grammar", span: str = "", note: str = "test error") -> dict:
@@ -136,8 +136,8 @@ def _replay_backend(base: Path) -> ReplayBackend:
 
 
 def test_v4_config_preserves_v3_policies_and_applies_v4_deltas():
-    v3 = json.loads((REPO / "configs" / "triplets-8lang-5docs-v3.json").read_text(encoding="utf-8"))
-    v4 = json.loads((REPO / "configs" / "triplets-8lang-5docs-v4.json").read_text(encoding="utf-8"))
+    v3 = json.loads((LEGACY_CONFIGS / "triplets-8lang-5docs-v3.json").read_text(encoding="utf-8"))
+    v4 = json.loads((LEGACY_CONFIGS / "triplets-8lang-5docs-v4.json").read_text(encoding="utf-8"))
     assert v4["name"] == "triplets-8lang-5docs-v4"
     assert v4["languages"] == v3["languages"] and v4["seed"] == 13
     assert v4["acquisition"] == v3["acquisition"]
@@ -180,7 +180,7 @@ def test_v4_config_preserves_v3_policies_and_applies_v4_deltas():
             "perturbation_tier", "rtt_type", "rtt_density_tier",
         ],
     }
-    loaded = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang-5docs-v4.json")
+    loaded = triplets.load_triplets_config(LEGACY_CONFIGS / "triplets-8lang-5docs-v4.json")
     assert loaded["name"] == "triplets-8lang-5docs-v4"
     assert loaded["llm"]["concurrency"] == 6
     assert loaded["triplets"]["exclude_noop_better"] is True

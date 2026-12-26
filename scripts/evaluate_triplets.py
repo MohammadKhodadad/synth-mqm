@@ -2,7 +2,6 @@
 
 Usage:
   uv run python scripts/evaluate_triplets.py --dataset data/datasets/triplets-8lang-5docs-v1 \
-      --config configs/triplets-8lang.json \
       --backend openai --model gpt-6-luna --reasoning-effort low --concurrency 6 \
       --out-dir data/evaluations/triplets-8lang-5docs-v1
   uv run python scripts/evaluate_triplets.py --dataset triplets-8lang-5docs-v1 --backend replay \

@@ -21,14 +21,15 @@ git check-ignore -v .env         # should report the .gitignore rule
 - `uv sync` includes Argos Translate and its native dependencies (including PyTorch). No separate model installation or `--with` flag is needed for `main.py`.
 - `data/` (raw caches, datasets, exports, checkpoints) is git-ignored and reproducible from configs.
 
-## Quick start: one command, full pipeline
+## CX training: one command, full pipeline
 
-Copy `configs/triplets-cx-example.json` and edit the inputs, explicit title/topic plan and target counts. Omit both `titles` and `topics` to discover sources from the CX inventory instead.
+`configs/triplets-cx-2000.json` is the only shipped training config. It selects **exactly 2,000** distinct English anchors, each with 1–7 verified CX targets (`fr,de,pt,es,zh,ja,ru`), for **4,000–16,000 documents** on a successful base build. It requires at least 3 paired sections and 200–26,000 word-count units on both sides. The previous perturbation tiers, $8 LLM cap and 20-hour RTT cap are unchanged. Actual capacity and achieved coverage depend on the staged inputs; the config alone is not evidence of either.
 
 ```powershell
-uv run --offline python main.py base --config configs/triplets-cx-example.json --offline
-uv run --offline python main.py --config configs/triplets-cx-example.json --run-id cx-example --offline --no-llm
+uv run python main.py --config configs/triplets-cx-2000.json --run-id cx-2000-01
 ```
+
+For missing JSONLs, this downloads official Wikimedia CX text from dump snapshot `20261225` and joins it with the current `cxpublishedtranslations` API metadata. It prefers the pair dump and tries the aggregate only if that pair dump is unavailable. It stages each complete JSONL under `data/cx_staging/triplets-cx-2000/processed/`. The first run may need substantial disk space for the compressed download and on-disk reconstruction. It does not reuse the previous runs' staged inputs, outputs, checkpoints, or LLM/RTT caches. Only the Argos model cache is shared. This command enables the paid, budgeted LLM stage and may download missing Argos models.
 
 The `base` subcommand accepts the **same master config** and runs only CX acquisition and base verification, without perturbations or model calls. `scripts/run_pipeline.py` and `scripts/run_pilot_base.py` are aliases for the full and base commands. Config paths are relative to the repo root; CLI overrides are relative to the working directory.
 
@@ -38,30 +39,20 @@ Each target must match the anchor's English revision ID **and** exact ordered so
 
 Selection greedily prefers the most verified, currently nonconflicting target languages. Ties use explicit plan order (or normalized title order in inventory mode), newer source revision ID, then source digest. An explicit plan retains its topic quotas; inventory uses one topic without arbitrary topic labels. English titles, revisions and normalized section sequences are not repeated, nor are target titles or revisions within a language. An anchor below `min_target_languages` (default 1) is ineligible. `missing_languages` lists all configured targets not selected for that anchor; document totals count actual rows and triplets sample only distinct ordered pairs of present languages. A shortfall against `target_anchors` or a topic quota blocks all downstream stages. Base reuse rechecks exact reconstruction against the hashed native inputs. The English document's timestamp comes from its first present target matching the English title, in configured order; timestamps are CX publication times.
 
-### Inventory preflight and deployment
-
-`configs/triplets-cx-1000.json` requests 1,000 distinct English anchors, with 1–7 verified targets (`fr,de,pt,es,zh,ja,ru`), at least 3 paired sections and 200–26,000 word-count units on both sides. The previous perturbation tiers and $8 LLM cap are unchanged. Actual capacity and achieved coverage depend on the staged inputs; the config alone is not evidence of either.
-
-From the repository root, run the full pipeline with one command:
-
-```powershell
-uv run python main.py --config configs/triplets-cx-1000.json
-```
-
-For missing JSONLs, this downloads official Wikimedia CX text from dump snapshot `20261225` and joins it with the current `cxpublishedtranslations` API metadata. It prefers the pair dump and tries the aggregate only if that pair dump is unavailable. It stages each complete JSONL under `data/cx_staging/processed/` before using the existing selection and triplet pipeline. The first run may need substantial disk space for the compressed download and on-disk reconstruction; existing staged files skip that work. This command enables the paid, budgeted LLM stage and may fetch missing Argos models. Add a stable `--run-id cx-1000-01` if you need to resume the same run later.
+### Inventory preflight
 
 Optionally run corpus-only capacity preflight with a separate output directory. It writes `manifest.json` and `REPORT.md` with coverage, input counts, and length statistics; these are checks on alignment, provenance fields and capacity, not a translation-quality audit. `--allow-shortfall` preserves incomplete evidence and still exits 2 on shortfall; do not deploy that base. The example below uses staged files only; omit the trailing `--offline` on the first command to allow CX preparation without running any model.
 
 ```powershell
-uv run --offline python main.py base --config configs/triplets-cx-1000.json --out-dir data/base_corpus/triplets-cx-1000-preflight --allow-shortfall --offline
-uv run --offline python scripts/validate_base_corpus.py data/base_corpus/triplets-cx-1000-preflight --allow-incomplete
+uv run --offline python main.py base --config configs/triplets-cx-2000.json --out-dir data/base_corpus/triplets-cx-2000-preflight --allow-shortfall --offline
+uv run --offline python scripts/validate_base_corpus.py data/base_corpus/triplets-cx-2000-preflight --allow-incomplete
 ```
 
 After the CX base passes validation, active RTT prepares the shared `data/cache/argos/packages` directory (override with `--argos-packages-dir`). The pipeline's `--offline` flag (after `main.py` and its optional `base` subcommand) rejects missing CX files, RTT model downloads, and live OpenAI; combine it with `--no-llm` or configured replay for a full offline run. `uv run --offline` alone affects only uv. `--no-llm` alone does not disable CX or RTT downloads.
 
 This runs `base -> convert -> better (skipped) -> deterministic -> llm -> rtt -> finalize` and writes the final dataset plus a verified zip export. Re-running the same command with the same `--run-id` resumes from checkpoints and caches. Useful overrides: `--no-llm`, `--offline`, `--no-export`, `--max-cost-usd`, `--rtt-max-hours`, `--backend replay --replay-file <fixture.jsonl>`, `--out-dir`, `--overwrite`, `--quiet` (full list: `--help`).
 
-The previous `configs/triplets-8lang-pilot1000.json` and `configs/pilot1000.json` are historical linked-article research configs, not training inputs. The old `synth-mqm build-triplets` CLI and `synth_mqm.triplets.build_triplets_dataset()` refuse to run. The training validator requires strict CX provenance and checks length bounds and anchor quotas; classic/anchored commands remain auxiliary workflows.
+Older research reports describe historical configurations, not current run instructions. The old `synth-mqm build-triplets` CLI and `synth_mqm.triplets.build_triplets_dataset()` refuse to run. The training validator requires strict CX provenance and checks length bounds and anchor quotas; classic/anchored commands remain auxiliary workflows (`build-anchored` requires your own config).
 
 ## Pipeline stages
 
@@ -79,7 +70,7 @@ The optional evaluation hook (`pilot.evaluation_hook` or `--eval-hook`) only wri
 
 ## Config-driven design
 
-All stage behavior is read from one JSON config; CLI flags override individual values. The fields below support small or large configs; determine available CX capacity before scaling up.
+All stage behavior is read from one JSON config; CLI flags override individual values. To run a separate experiment, copy the training config outside `configs/` and set your own staged input, output and state paths. Use `titles`/`topics` for an explicit plan, or omit both for inventory selection.
 
 | Config block | Key fields | Illustrative settings |
 |---|---|---|
@@ -96,17 +87,18 @@ To change counts or budgets, edit the config or pass the matching CLI override (
 
 ## Logs, artifacts, checkpoints and resume
 
-Paths for the CX example config with `--run-id cx-example` (relative to the repo root):
+Paths for the CX training config with `--run-id cx-2000-01` (relative to the repo root):
 
 | What | Path |
 |---|---|
-| Run logs | `data/cache/triplets-cx-example/logs/cx-example/`: `progress.jsonl`, `console.log`, `stages/<stage>.jsonl` |
-| Run state | `data/cache/triplets-cx-example/runs/cx-example/`: `stage_status.json`, `budget_state.json`, `final_validation.json`, `run_summary.json`, `stages/{deterministic_summary,llm_summary,rtt_summary}.json` |
-| Base corpus | `data/base_corpus/triplets-cx-example/`: `anchors.jsonl`, `documents.jsonl`, `manifest.json`, `REPORT.md`, `README.md`, `LICENSE-DATA.md` |
-| Stage checkpoints | `data/cache/triplets-cx-example/checkpoints/pipeline/` |
-| Shared caches | LLM responses `data/cache/llm/`; RTT translations `data/cache/rtt/`; Argos packs `data/cache/argos/packages/` |
-| Final dataset | `data/datasets/triplets-cx-example/`: `anchors.jsonl`, `documents.jsonl`, `candidates.jsonl`, `triplets.jsonl`, `subsets/`, `manifest.json`, `usage.json`, `failures.jsonl`, `LICENSE-DATA.md`, `REPORT.md`, `reader.html`, `eval_plan.json` |
-| Export | `data/exports/triplets-cx-example.zip` and `triplets-cx-example.zip.sha256` (change directory with `--export-dir` or disable with `--no-export`) |
+| Run logs | `data/cache/triplets-cx-2000/logs/cx-2000-01/`: `progress.jsonl`, `console.log`, `stages/<stage>.jsonl` |
+| Run state | `data/cache/triplets-cx-2000/runs/cx-2000-01/`: `stage_status.json`, `budget_state.json`, `final_validation.json`, `run_summary.json`, `stages/{deterministic_summary,llm_summary,rtt_summary}.json` |
+| Base corpus | `data/base_corpus/triplets-cx-2000/`: `anchors.jsonl`, `documents.jsonl`, `manifest.json`, `REPORT.md`, `README.md`, `LICENSE-DATA.md` |
+| Stage checkpoints | `data/cache/triplets-cx-2000/checkpoints/pipeline/` |
+| Generation caches | LLM responses `data/cache/triplets-cx-2000/llm/`; RTT translations `data/cache/triplets-cx-2000/rtt/` |
+| Shared Argos model cache | `data/cache/argos/packages/` |
+| Final dataset | `data/datasets/triplets-cx-2000/`: `anchors.jsonl`, `documents.jsonl`, `candidates.jsonl`, `triplets.jsonl`, `subsets/`, `manifest.json`, `usage.json`, `failures.jsonl`, `LICENSE-DATA.md`, `REPORT.md`, `reader.html`, `eval_plan.json` |
+| Export | `data/exports/triplets-cx-2000/triplets-cx-2000.zip` and its `.zip.sha256` sidecar (change directory with `--export-dir` or disable with `--no-export`) |
 
 Run logs default to `<log_dir>/<run-id>/` and run state to `<runs_dir>/<run-id>/`; see `--help` for path overrides.
 
@@ -136,7 +128,7 @@ uv run pytest -q                                      # full offline suite
 uv run pytest tests/test_pilot1000_runner.py -q       # orchestrator/config-change/resume tests
 uv run ruff check main.py scripts/run_pipeline.py scripts/run_pilot_base.py synth_mqm/cx_training.py synth_mqm/pipeline_cli.py synth_mqm/base_corpus.py synth_mqm/orchestrator.py synth_mqm/pilot_validation.py tests/test_pilot1000_runner.py
 
-uv run python scripts/validate_base_corpus.py data/base_corpus/triplets-cx-example
+uv run python scripts/validate_base_corpus.py data/base_corpus/triplets-cx-2000
 uv run --env-file .env python scripts/validate_triplets.py <stock-triplet-dataset-dir>
 ```
 
@@ -176,13 +168,11 @@ synth-mqm/
 │  ├─ evaluate*.py, reader.py    # judge evaluation helpers and HTML reader
 │  └─ cli.py, pipeline.py, anchored.py, topics.py, improve.py, cx.py, render.py  # stock/legacy pipelines
 ├─ configs/
-│  ├─ triplets-8lang-pilot1000.json   # self-contained master example
-│  ├─ pilot1000.json, pilot100.json   # base-corpus seed/reference configs
-│  └─ triplets-8lang*.json, anchored-en.json  # stock/legacy pipeline configs
+│  └─ triplets-cx-2000.json         # sole active training config
 ├─ tests/                         # offline pytest suite
-├─ research/                      # research notes and reports (start with research/25-orchestrated-pipeline-runner.md;
-│                                 #   also research/24-pilot100-base-corpus.md, 23-llm-v2-prompt-results.md, 21/22 v4, 15-20 tiers/RTT/ops)
+│  └─ fixtures/legacy_configs/     # historical inputs retained for tests only
+├─ research/                      # historical research notes and reports
 └─ data/                          # git-ignored raw caches, base corpora, datasets, exports, evaluations
 ```
 
-See `research/25-orchestrated-pipeline-runner.md` for orchestrator details (stages, logs, checkpoints, caps, resume/extension semantics, offline tests) and the other reports under `research/` for dataset builds, evaluations and audits.
+For historical context on the orchestrator, see `research/25-orchestrated-pipeline-runner.md`. Use this README for current commands and paths.

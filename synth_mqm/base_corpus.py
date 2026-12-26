@@ -1,11 +1,11 @@
-"""Base-corpus pilot: topic-balanced English Wikipedia anchors x 8 languages.
+"""Historical linked-article base corpus: topic-balanced English Wikipedia anchors.
 
-Builds the pilot base corpus (default ``configs/pilot100.json``: 100 English Wikipedia anchors x 8
-languages = 800 plain-text documents) using only free MediaWiki API acquisition (no LLM / paid API
-calls, no perturbations).  The module provides:
+Builds a legacy pilot base corpus from an explicit caller-supplied config using only free MediaWiki
+API acquisition (no paid calls or perturbations). These artifacts are not parallel CX training
+inputs. The module provides:
 
-* deterministic, topic-balanced seed planning from a checked-in candidate pool with ~2x
-  over-acquisition headroom and round-robin topic interleaving;
+* deterministic, topic-balanced seed planning from a candidate pool with round-robin topic
+  interleaving;
 * MediaWiki acquisition via :mod:`synth_mqm.wikipages` (shared langlinks + page raw JSON cache,
   polite rate limiter, 429/5xx backoff, per-page validation with ``min_words`` / ``max_words`` and
   disambiguation/list guards);
@@ -1173,7 +1173,7 @@ def render_readme(manifest: dict[str, Any]) -> str:
     lines.append("")
     lines.append("## Seed selection and over-acquisition")
     lines.append("")
-    lines.append("- Config: `configs/pilot100.json` (checked-in candidate pool; deterministic).")
+    lines.append("- The manifest records the supplied configuration and deterministic candidate pool.")
     lines.append(f"- Seed source type: `{src.get('type', 'curated_topic_balanced_pool')}`")
     if src.get("reference"):
         lines.append(f"- Reference: {src['reference']}")
@@ -1268,39 +1268,16 @@ def render_readme(manifest: dict[str, Any]) -> str:
         "recorded in the session start and final progress records (`manifest.llm_calls=0`, `manifest.cost_usd=0.0`)."
     )
     lines.append("")
-    lines.append("## Server runbook")
+    lines.append("## Legacy reproduction and monitoring")
     lines.append("")
-    lines.append("```bash")
-    lines.append("# from the repository root (Linux server, uv environment synced with `uv sync`)")
-    lines.append("# base acquisition is stage 1 of the unified config-driven entry point main.py")
-    lines.append("mkdir -p data/cache/pilot100/logs")
-    lines.append("PYTHONUNBUFFERED=1 nohup uv run python main.py \\")
-    lines.append("  --config configs/triplets-8lang-pilot1000.json \\")
-    lines.append("  --run-id pilot1000-server-1 \\")
-    lines.append("  > data/cache/pilot100/logs/nohup.out 2>&1 &")
-    lines.append("echo $! > data/cache/pilot100/logs/runner.pid")
+    lines.append(
+        "This corpus is a legacy linked-article artifact, not an input to `main.py`. To reproduce it, use "
+        "`synth_mqm.base_corpus.run_base_corpus` with your own config loaded by `load_base_config`. "
+        "Monitor the recorded progress and console paths below."
+    )
     lines.append("")
-    lines.append("# watch structured progress (JSONL, heartbeat every <=15 s):")
-    lines.append("tail -f data/cache/pilot1000/logs/pilot1000-server-1/progress.jsonl")
-    lines.append("# watch flushed human console log / raw stdout:")
-    lines.append("tail -f data/cache/pilot1000/logs/pilot1000-server-1/console.log")
-    lines.append("tail -f data/cache/pilot100/logs/nohup.out")
-    lines.append("# per-stage logs: data/cache/pilot1000/logs/pilot1000-server-1/stages/*.jsonl")
-    lines.append("")
-    lines.append("# or inside tmux with tee:")
-    lines.append("PYTHONUNBUFFERED=1 uv run python main.py --config configs/triplets-8lang-pilot1000.json --run-id pilot1000-server-1 \\")
-    lines.append("  2>&1 | tee data/cache/pilot100/logs/run.log")
-    lines.append("")
-    lines.append("# resume after interruption/network error (same command; reuses raw cache + checkpoints):")
-    lines.append("PYTHONUNBUFFERED=1 uv run python main.py --config configs/triplets-8lang-pilot1000.json --run-id pilot1000-server-1")
-    lines.append("")
-    lines.append("# custom log locations (run logs go to <log-dir>/<run-id>/):")
-    lines.append("PYTHONUNBUFFERED=1 uv run python main.py --config configs/triplets-8lang-pilot1000.json --run-id pilot1000-server-1 \\")
-    lines.append("  --log-dir /var/log/synth-mqm/pilot100 / --base-out-dir data/base_corpus/pilot1000")
-    lines.append("")
-    lines.append("# validate the finished corpus:")
-    lines.append("uv run python scripts/validate_base_corpus.py data/base_corpus/pilot100")
-    lines.append("```")
+    lines.append(f"- Progress: `{manifest['paths']['progress_file']}`")
+    lines.append(f"- Console: `{manifest['paths']['console_log']}`")
     lines.append("")
     lines.append("## Attribution and license")
     lines.append("")
@@ -1434,7 +1411,7 @@ def render_report(manifest: dict[str, Any]) -> str:
         for err in val["errors"]:
             lines.append(f"- ERROR: {_md_cell(err)}")
     lines.append(
-        "- Checks: manifest file hashes/bytes/rows; 100 anchors × 8 languages; all 8 languages per anchor; unique "
+        "- Checks: manifest file hashes/bytes/rows; configured anchor quota and all configured languages per anchor; unique "
         "anchor ids/titles and per-language doc titles; min/max word filters recomputed from text; attribution "
         "URL/revision/timestamp; strict document/anchor field allow-lists (no perturbed/LLM rows or files); "
         "no LLM/paid calls."
@@ -1442,10 +1419,7 @@ def render_report(manifest: dict[str, Any]) -> str:
     lines.append("")
     lines.append("## Reproduction")
     lines.append("")
-    lines.append("```bash")
-    lines.append("uv run python main.py --config configs/triplets-8lang-pilot1000.json --run-id pilot1000-server-1")
-    lines.append("uv run python scripts/validate_base_corpus.py data/base_corpus/pilot100")
-    lines.append("```")
+    lines.append("See `README.md` in this corpus for legacy API reproduction and progress paths.")
     lines.append("")
     lines.append("Seed provenance: " + str((manifest["config"].get("seed_source") or {}).get("reference", "curated list")))
     lines.append("")

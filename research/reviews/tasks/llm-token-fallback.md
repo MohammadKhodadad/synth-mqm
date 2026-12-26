@@ -24,4 +24,12 @@
   payload identity, metadata checks, and protection against overwriting.
 
 ## Final verification
-- Pending.
+- Full offline `uv run pytest -q --tb=short -o faulthandler_timeout=90`:
+  275 passed. Server `uv run --offline pytest -q tests/test_llm.py`:
+  29 passed against `20f4dde`.
+- Migrated five checkpoints covering 80,000 rows with verified SHA-256
+  payload equality; originals preserved. Same run restarted at 19:03 UTC.
+  Verified active service, base-corpus reuse, deterministic pool preparation,
+  and unchanged $2.43188193 spend under the $8 cap. The live LLM stage has
+  not yet been reached again; no completed dataset or export to validate.
+- Deployed to Hetzner, not pushed to GitHub.

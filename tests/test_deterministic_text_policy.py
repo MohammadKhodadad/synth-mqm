@@ -41,7 +41,7 @@ from synth_mqm.perturb import (  # noqa: E402
     split_sentences,
 )
 
-REPO = Path(__file__).resolve().parents[1]
+LEGACY_CONFIGS = Path(__file__).parent / "fixtures" / "legacy_configs"
 VALID_PROSE = "Researchers from Vienna explained the results during a public lecture."
 
 
@@ -363,14 +363,14 @@ def test_parenthetical_delete_at_end_of_text(suffix):
 
 
 def test_text_policy_config_v3_snapshot_and_validation(tmp_path):
-    v3_raw = json.loads((REPO / "configs" / "triplets-8lang-5docs-v3.json").read_text(encoding="utf-8"))
-    v2_raw = json.loads((REPO / "configs" / "triplets-8lang.json").read_text(encoding="utf-8"))
-    v1_raw = json.loads((REPO / "configs" / "triplets-8lang-5docs-v1.json").read_text(encoding="utf-8"))
+    v3_raw = json.loads((LEGACY_CONFIGS / "triplets-8lang-5docs-v3.json").read_text(encoding="utf-8"))
+    v2_raw = json.loads((LEGACY_CONFIGS / "triplets-8lang.json").read_text(encoding="utf-8"))
+    v1_raw = json.loads((LEGACY_CONFIGS / "triplets-8lang-5docs-v1.json").read_text(encoding="utf-8"))
     assert v3_raw["multi_perturbation"]["text_policy"] == "strict_v1"
     assert v3_raw["multi_perturbation"]["ne_swap_policy"] == "strict_v1"
     assert "text_policy" not in v2_raw["multi_perturbation"]
     assert "text_policy" not in v1_raw["multi_perturbation"]
-    v3 = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang-5docs-v3.json")
+    v3 = triplets.load_triplets_config(LEGACY_CONFIGS / "triplets-8lang-5docs-v3.json")
     assert v3["multi_perturbation"]["text_policy"] == "strict_v1"
     raw = copy.deepcopy(_base_cfg())
     raw["multi_perturbation"] = {

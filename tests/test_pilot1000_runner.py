@@ -339,15 +339,38 @@ def _progress_records(tmp_path: Path, run_id: str) -> list[dict[str, Any]]:
 # ------------------------------------------------------------------------------------------------
 
 
-def test_master_config_is_self_contained_and_loads():
-    spec = orchestrator.load_orchestrator_config(REPO_ROOT / "configs" / "triplets-cx-example.json", repo_root=REPO_ROOT)
+def test_cx_2000_config_is_self_contained_and_uses_fresh_paths(tmp_path):
+    config = REPO_ROOT / "configs" / "triplets-cx-2000.json"
+    assert list(config.parent.glob("*.json")) == [config]
+    spec = orchestrator.load_orchestrator_config(config, repo_root=tmp_path)
     cfg, base, pilot = spec["cfg"], spec["base_cfg"], spec["pilot"]
-    assert base["acquisition"]["source"] == "wikimedia_cx"
-    assert set(base["acquisition"]["cx_jsonl"]) == set(cfg["languages"]) - {"en"}
+    acquisition = base["acquisition"]
+    assert acquisition["source"] == "wikimedia_cx"
+    assert acquisition["selection_mode"] == "inventory"
+    assert base["languages"] == ["en", "fr", "de", "pt", "es", "zh", "ja", "ru"]
+    assert base["target_anchors"] == 2000
+    assert acquisition["min_target_languages"] == 1
+    assert cfg["acquisition"]["cx_snapshot"] == "20261225"
+    staging = Path("data/cx_staging/triplets-cx-2000/processed")
+    assert {lang: Path(value) for lang, value in acquisition["cx_jsonl"].items()} == {
+        lang: staging / f"cx_en2{lang}_docs.jsonl" for lang in base["languages"][1:]
+    }
     assert cfg["triplets"]["source_roles"] == ["human"] and cfg["triplets"]["positive_tiers"] == ["human"]
     assert pilot["skip_better"] is True
+    paths = orchestrator.resolve_run_paths(spec, repo_root=tmp_path, run_id="cx-2000-01")
+    assert paths["argos_packages_dir"] == tmp_path / "data" / "cache" / "argos" / "packages"
+    assert paths["export_name"] == "triplets-cx-2000"
+    assert all(
+        "triplets-cx-2000" in path.relative_to(tmp_path).parts
+        for key, path in paths.items() if key not in {"argos_packages_dir", "export_name"}
+    )
+
+
+def test_legacy_linked_article_config_is_rejected(tmp_path):
+    raw = _tiny_raw_config()
+    raw["acquisition"]["source"] = "wikipedia_pages"
     with pytest.raises(ValueError, match="linked Wikipedia articles are not CX"):
-        orchestrator.load_orchestrator_config(REPO_ROOT / "configs" / "triplets-8lang-pilot1000.json")
+        orchestrator.load_orchestrator_config(_write_config(tmp_path, raw))
 
 
 def test_orchestrator_config_validation_rejects_unsupported_settings(tmp_path):

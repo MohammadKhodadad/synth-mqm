@@ -894,8 +894,8 @@ def test_selection_e2e_triplets_manifest_report_reader_validator_and_tamper(tmp_
 def test_v3_config_and_v1_v2_snapshots_unchanged():
     from synth_mqm import triplets
 
-    repo = Path(__file__).resolve().parents[1]
-    v3 = triplets.load_triplets_config(repo / "configs" / "triplets-8lang-5docs-v3.json")
+    fixtures = Path(__file__).parent / "fixtures" / "legacy_configs"
+    v3 = triplets.load_triplets_config(fixtures / "triplets-8lang-5docs-v3.json")
     assert v3["name"] == "triplets-8lang-5docs-v3"
     rcfg = v3["rtt_perturbation"]
     assert rcfg["selection"] == {
@@ -914,8 +914,8 @@ def test_v3_config_and_v1_v2_snapshots_unchanged():
     assert rcfg["max_attempts_per_row"] == 24
     assert rtt_perturb.rtt_typed_requested_per_doc(rcfg) == 4 * 3
     # Same non-RTT kernels as v2.
-    v2 = json.loads((repo / "configs" / "triplets-8lang.json").read_text(encoding="utf-8"))
-    v3_raw = json.loads((repo / "configs" / "triplets-8lang-5docs-v3.json").read_text(encoding="utf-8"))
+    v2 = json.loads((fixtures / "triplets-8lang.json").read_text(encoding="utf-8"))
+    v3_raw = json.loads((fixtures / "triplets-8lang-5docs-v3.json").read_text(encoding="utf-8"))
     assert v2["name"] == "triplets-8lang-5docs-v2"
     assert "selection" not in v2["rtt_perturbation"]
     for key in ("languages", "seed", "acquisition", "triplets", "evaluation", "llm", "output"):
@@ -930,7 +930,7 @@ def test_v3_config_and_v1_v2_snapshots_unchanged():
     assert "strength_tiers" in v3_raw["llm_perturbation"] and "counts" not in v3_raw["llm_perturbation"]
     assert v3_raw["multi_perturbation"]["ops"] == v2["multi_perturbation"]["ops"]
     assert v3_raw["llm_perturbation"]["ops"] == v2["llm_perturbation"]["ops"]
-    v1 = json.loads((repo / "configs" / "triplets-8lang-5docs-v1.json").read_text(encoding="utf-8"))
+    v1 = json.loads((fixtures / "triplets-8lang-5docs-v1.json").read_text(encoding="utf-8"))
     assert v1["name"] == "triplets-8lang-5docs-v1"
     assert "types" not in v1["rtt_perturbation"] and "selection" not in v1["rtt_perturbation"]
     assert v1["rtt_perturbation"]["count"] == 2 and v1["rtt_perturbation"]["pivots"] == ["en", "fr"]

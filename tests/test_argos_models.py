@@ -13,16 +13,16 @@ from minisbd import models
 from synth_mqm import argos_models, orchestrator, triplets
 
 ROOT = Path(__file__).resolve().parents[1]
-PILOT = ROOT / "configs" / "triplets-8lang-pilot1000.json"
+CX_CONFIG = ROOT / "configs" / "triplets-cx-2000.json"
 
 
-def test_pilot_preflight_covers_all_pivots(tmp_path, monkeypatch):
+def test_cx_preflight_covers_all_pivots(tmp_path, monkeypatch):
     translator = Mock()
     translator.prepare.side_effect = ValueError("missing model")
     monkeypatch.setattr(orchestrator, "ArgosTranslator", Mock(return_value=translator))
     packages = tmp_path / "custom"
     with pytest.raises(orchestrator.OrchestratorError, match="missing model"):
-        orchestrator._prepare_rtt(triplets.load_triplets_config(PILOT), packages, {"offline": True}, Mock())
+        orchestrator._prepare_rtt(triplets.load_triplets_config(CX_CONFIG), packages, {"offline": True}, Mock())
     translator.prepare.assert_called_once_with(
         packages, set("en fr de es pt ja zh ru hi bn sw id".split()), offline=True,
     )

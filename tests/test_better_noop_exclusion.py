@@ -35,6 +35,7 @@ from synth_mqm.pipeline import IMPROVE_PROMPT_VERSION  # noqa: E402
 from synth_mqm.rtt_perturb import _eligible_rtt_bases  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
+LEGACY_CONFIGS = Path(__file__).parent / "fixtures" / "legacy_configs"
 
 
 def _copy(src: Path, dst: Path) -> Path:
@@ -167,15 +168,15 @@ def test_improve_noop_validator_eligibility_helper_and_config(tmp_path):
     assert is_eligible_better_row({**legacy_valid, "base_text": "BFR"}) is False
 
     # Config: default true, v3 explicit true, v1/v2 raw unchanged, false allowed, bad values rejected.
-    v3_raw = json.loads((REPO / "configs" / "triplets-8lang-5docs-v3.json").read_text(encoding="utf-8"))
-    v2_raw = json.loads((REPO / "configs" / "triplets-8lang.json").read_text(encoding="utf-8"))
-    v1_raw = json.loads((REPO / "configs" / "triplets-8lang-5docs-v1.json").read_text(encoding="utf-8"))
+    v3_raw = json.loads((LEGACY_CONFIGS / "triplets-8lang-5docs-v3.json").read_text(encoding="utf-8"))
+    v2_raw = json.loads((LEGACY_CONFIGS / "triplets-8lang.json").read_text(encoding="utf-8"))
+    v1_raw = json.loads((LEGACY_CONFIGS / "triplets-8lang-5docs-v1.json").read_text(encoding="utf-8"))
     assert v3_raw["triplets"]["exclude_noop_better"] is True
     assert "exclude_noop_better" not in v2_raw["triplets"]
     assert "exclude_noop_better" not in v1_raw["triplets"]
-    default_cfg = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang.json")
+    default_cfg = triplets.load_triplets_config(LEGACY_CONFIGS / "triplets-8lang.json")
     assert default_cfg["triplets"]["exclude_noop_better"] is True
-    v3_cfg = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang-5docs-v3.json")
+    v3_cfg = triplets.load_triplets_config(LEGACY_CONFIGS / "triplets-8lang-5docs-v3.json")
     assert v3_cfg["triplets"]["exclude_noop_better"] is True
     raw = {
         "name": "cfg", "languages": list(LANGS), "seed": 13,

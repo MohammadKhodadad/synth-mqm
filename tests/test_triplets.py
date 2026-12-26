@@ -23,6 +23,7 @@ from synth_mqm.rtt_perturb import build_rtt_rows
 from synth_mqm.scoring import error_weight
 
 REPO = Path(__file__).resolve().parents[1]
+LEGACY_CONFIGS = Path(__file__).parent / "fixtures" / "legacy_configs"
 LANGS = ["en", "fr", "de", "pt", "es", "zh", "ja", "ru"]
 ANCHOR_TITLES = ["Test Article", "Second Article", "Third Article"]
 
@@ -357,7 +358,7 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
 
 
 def test_triplets_config_file_and_validation(tmp_path):
-    cfg = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang.json")
+    cfg = triplets.load_triplets_config(LEGACY_CONFIGS / "triplets-8lang.json")
     assert cfg["name"] == "triplets-8lang-5docs-v2"
     assert cfg["languages"] == LANGS
     assert cfg["seed"] == 13
@@ -409,7 +410,7 @@ def test_triplets_config_file_and_validation(tmp_path):
         "min_word_length_ratio": 0.6, "max_word_length_ratio": 1.7, "seed": 13,
     }
     # The pre-v2 config is preserved as a legacy (top-level count/pivots) config snapshot.
-    cfg_v1 = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang-5docs-v1.json")
+    cfg_v1 = triplets.load_triplets_config(LEGACY_CONFIGS / "triplets-8lang-5docs-v1.json")
     assert cfg_v1["name"] == "triplets-8lang-5docs-v1"
     assert cfg_v1["rtt_perturbation"] == {
         "enabled": True, "count": 2, "base_tier": "better", "provider": "argos",
@@ -871,10 +872,13 @@ def test_triplets_build_e2e_replay_and_validator(tmp_path, monkeypatch):
 # --no-llm
 # ------------------------------------------------------------------------------------------------
 
-def test_legacy_triplet_training_cli_is_retired(tmp_path, capsys):
+@pytest.mark.parametrize("config_args", [[], ["--config", "unused.json"]])
+def test_legacy_triplet_training_cli_is_retired(tmp_path, capsys, config_args):
     out = tmp_path / "out"
-    assert cli.main(["build-triplets", "--config", "unused.json", "--out-dir", str(out)]) == 2
-    assert "linked articles are not parallel training inputs" in capsys.readouterr().err
+    assert cli.main(["build-triplets", *config_args, "--out-dir", str(out)]) == 2
+    error = capsys.readouterr().err
+    assert "linked articles are not parallel training inputs" in error
+    assert "configs/triplets-cx-2000.json" in error
     assert not out.exists()
 
 
@@ -1131,7 +1135,7 @@ def test_export_triplets_dataset_deterministic_and_verified(valid_toy_dataset, t
 
 
 def test_triplets_multi_and_evaluation_config_validation(tmp_path):
-    cfg = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang.json")
+    cfg = triplets.load_triplets_config(LEGACY_CONFIGS / "triplets-8lang.json")
     mp = cfg["multi_perturbation"]
     assert mp["enabled"] is True
     assert mp["counts"] == {"1": "all", "2": 1000, "3": 500, "4": 250}

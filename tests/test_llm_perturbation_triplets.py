@@ -45,7 +45,7 @@ from synth_mqm.perturb import word_count  # noqa: E402
 from synth_mqm.pipeline import IMPROVE_PROMPT_VERSION, PERTURB_PROMPT_VERSION  # noqa: E402
 from synth_mqm.scoring import error_weight, score_errors  # noqa: E402
 
-REPO = Path(__file__).resolve().parents[1]
+LEGACY_CONFIGS = Path(__file__).parent / "fixtures" / "legacy_configs"
 LLM_TEST_OPS = ["negation", "unit_substitution", "terminology_substitution", "modality_change"]
 
 
@@ -203,7 +203,7 @@ class _FakeLLMBackend:
 
 
 def test_llm_perturbation_config_and_catalogue(tmp_path):
-    cfg = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang.json")
+    cfg = triplets.load_triplets_config(LEGACY_CONFIGS / "triplets-8lang.json")
     lcfg = cfg["llm_perturbation"]
     assert lcfg["enabled"] is True
     assert lcfg["counts"] == {"1": 140, "2": 70}

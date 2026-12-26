@@ -55,7 +55,8 @@ from synth_mqm.llm_perturb import (  # noqa: E402
 from synth_mqm.pipeline import IMPROVE_PROMPT_VERSION, PERTURB_PROMPT_VERSION  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
-V2_CONFIG = REPO / "configs" / "triplets-8lang-5docs-v4-llm-v2.json"
+LEGACY_CONFIGS = Path(__file__).parent / "fixtures" / "legacy_configs"
+V2_CONFIG = LEGACY_CONFIGS / "triplets-8lang-5docs-v4-llm-v2.json"
 
 
 def _load_rerun_module():
@@ -197,11 +198,11 @@ def test_prompt_version_helpers_and_config_selection():
     assert num["max_levenshtein_ratio"] == 0.20
     assert num["instruction"] and num["v2_instruction"]
 
-    v4 = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang-5docs-v4.json")
+    v4 = triplets.load_triplets_config(LEGACY_CONFIGS / "triplets-8lang-5docs-v4.json")
     assert "prompt_version" not in v4["llm_perturbation"]
     assert len(v4["llm_perturbation"]["ops"]) == 21
     assert v4["llm_perturbation"]["strength_tiers"]["heavy"]["edits"] == [6, 8]
-    no_single = triplets.load_triplets_config(REPO / "configs" / "triplets-8lang-5docs-v4-no-single.json")
+    no_single = triplets.load_triplets_config(LEGACY_CONFIGS / "triplets-8lang-5docs-v4-no-single.json")
     assert "prompt_version" not in no_single["llm_perturbation"]
 
     cfg = triplets.load_triplets_config(V2_CONFIG)
@@ -217,7 +218,7 @@ def test_prompt_version_helpers_and_config_selection():
     }
     assert lcfg["verify"] is True and lcfg["base_tier"] == "better"
     # Same documents/setup/other stages as v4.
-    v4_raw = json.loads((REPO / "configs" / "triplets-8lang-5docs-v4.json").read_text(encoding="utf-8"))
+    v4_raw = json.loads((LEGACY_CONFIGS / "triplets-8lang-5docs-v4.json").read_text(encoding="utf-8"))
     v2_raw = json.loads(V2_CONFIG.read_text(encoding="utf-8"))
     for key in ("languages", "seed", "acquisition", "multi_perturbation", "rtt_perturbation", "triplets", "evaluation", "llm"):
         assert v2_raw[key] == v4_raw[key], key
@@ -614,8 +615,8 @@ def test_validator_accepts_v2_manifest_and_rows_and_rejects_v2_tamper(tmp_path, 
 
 def test_rerun_script_parse_args():
     mod = _load_rerun_module()
-    args = mod.parse_args(["--config", "configs/triplets-8lang-5docs-v4-llm-v2.json"])
-    assert args.config.endswith("triplets-8lang-5docs-v4-llm-v2.json")
+    args = mod.parse_args(["--config", str(V2_CONFIG)])
+    assert args.config == str(V2_CONFIG)
     assert args.backend == "openai" and args.max_cost_usd == 3.0
     assert args.concurrency is None and args.reasoning_effort is None and args.model is None
     assert args.resume is False and args.no_checkpoint is False

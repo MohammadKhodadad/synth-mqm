@@ -36,7 +36,7 @@ from synth_mqm import evaluate_triplets, triplets  # noqa: E402
 from synth_mqm.perturb import split_sentences  # noqa: E402
 from synth_mqm.scoring import error_weight  # noqa: E402
 
-REPO = Path(__file__).resolve().parents[1]
+LEGACY_CONFIGS = Path(__file__).parent / "fixtures" / "legacy_configs"
 DTEST_OPS = ["punct_delete", "sentence_delete", "sentence_duplicate", "num_swap"]
 LLM_TEST_OPS_4 = list(LLM_TEST_OPS)
 
@@ -268,9 +268,9 @@ def test_strength_tiers_config_validation_llm_edges_and_legacy_unchanged(tmp_pat
 
 
 def test_v3_config_strength_tiers_and_v1_v2_snapshots(tmp_path):
-    v3_raw = json.loads((REPO / "configs" / "triplets-8lang-5docs-v3.json").read_text(encoding="utf-8"))
-    v2_raw = json.loads((REPO / "configs" / "triplets-8lang.json").read_text(encoding="utf-8"))
-    v1_raw = json.loads((REPO / "configs" / "triplets-8lang-5docs-v1.json").read_text(encoding="utf-8"))
+    v3_raw = json.loads((LEGACY_CONFIGS / "triplets-8lang-5docs-v3.json").read_text(encoding="utf-8"))
+    v2_raw = json.loads((LEGACY_CONFIGS / "triplets-8lang.json").read_text(encoding="utf-8"))
+    v1_raw = json.loads((LEGACY_CONFIGS / "triplets-8lang-5docs-v1.json").read_text(encoding="utf-8"))
     assert v3_raw["name"] == "triplets-8lang-5docs-v3"
     assert v3_raw["multi_perturbation"]["strength_tiers"] == {
         "sparse": {"errors": [1, 2], "count": 1000},
