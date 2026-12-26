@@ -8,14 +8,18 @@ import math
 import random
 import shutil
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 from synth_mqm import cli, triplets, wikipages
+from synth_mqm.build_progress import BuildProgress, StageCheckpoint, compute_build_key, hash_payload
 from synth_mqm.improve import _lang_name, build_improve_system_prompt
+from synth_mqm.llm import ReplayBackend
 from synth_mqm.perturb import apply_perturbation, split_sentences, word_count
-from synth_mqm.pipeline import IMPROVE_PROMPT_VERSION
+from synth_mqm.pipeline import IMPROVE_PROMPT_VERSION, _NoLLMBackend
+from synth_mqm.rtt_perturb import build_rtt_rows
 from synth_mqm.scoring import error_weight
 
 REPO = Path(__file__).resolve().parents[1]
@@ -238,15 +242,84 @@ def _write_replay_fixture(tmp_path: Path, anchors_n: int = 3, reject: set[str] |
 
 def _build_toy(tmp_path: Path, monkeypatch, *, anchors_n: int = 3, fixture: Path | None = None, no_llm: bool = False,
                build_dir: str = "out", patch: dict | None = None):
+    """Exercise legacy format helpers against fake pages and replay, without a production builder."""
+    t_start = time.time()
     monkeypatch.setattr(wikipages, "_get_json", _fake_get_json)
     data_dir = tmp_path / "data"
     out = tmp_path / build_dir
     cfg_path = _toy_config(tmp_path, fixture=fixture, anchors_n=anchors_n, patch=patch)
-    argv = ["build-triplets", "--config", str(cfg_path), "--data-dir", str(data_dir), "--out-dir", str(out), "--concurrency", "1"]
+    cfg = triplets.load_triplets_config(cfg_path)
+    langs, seed = cfg["languages"], cfg["seed"]
+    ckpt_root = data_dir / "cache" / "v4_build"
+    key = compute_build_key(cfg, seed, backend="replay", model=cfg["llm"]["model"],
+                            reasoning_effort=cfg["llm"]["reasoning_effort"], no_llm=no_llm, code_root=REPO)
+    progress = BuildProgress(data_dir / "cache" / "v4_build_progress.jsonl", echo=False)
+    acq = wikipages.acquire_wikipedia_pages(cfg, data_dir, quiet=True)
+    anchors = acq["anchors"]
+    human = triplets.build_human_rows(anchors)
+    calls, failures, better = [], [], []
     if no_llm:
-        argv.append("--no-llm")
-    rc = cli.main(argv)
-    assert rc == 0, (out / "failures.jsonl").read_text(encoding="utf-8") if (out / "failures.jsonl").exists() else ""
+        backend = _NoLLMBackend()
+    else:
+        assert fixture is not None
+        backend = ReplayBackend.from_file(fixture, model="replay-test")
+        better = triplets.run_triplet_improvements(
+            backend, anchors, cfg, max_output_tokens=8000, calls=calls, failures=failures, concurrency=1,
+        )
+    bases = triplets._eligible_base_rows([*human, *better])
+    pools = triplets._triplet_pools(anchors, langs, seed)
+    if triplets.is_counts_mode(cfg):
+        det, info = triplets.build_counts_negative_rows(anchors, bases, langs, cfg, seed, pools_by_lang=pools)
+    elif triplets.is_strength_tiers_mode(cfg):
+        det_ckpt = StageCheckpoint(ckpt_root, key, "deterministic", deps_hash=hash_payload(bases), progress=progress)
+        progress.emit("deterministic", "stage_start")
+        det, info = triplets.build_strength_tier_negative_rows(
+            anchors, bases, langs, cfg, seed, pools_by_lang=pools, progress=progress, checkpoint=det_ckpt,
+        )
+        progress.emit("deterministic", "stage_done")
+    else:
+        single, info = triplets.build_negative_rows(anchors, bases, langs, cfg, seed, pools_by_lang=pools)
+        multi, multi_info = triplets.build_multi_negative_rows(
+            anchors, bases, langs, cfg, seed, pools_by_lang=pools, existing_single_rows=single,
+        )
+        info.update(multi_perturbation=multi_info, multi_pool_sizes=multi_info["pool_sizes"])
+        det = [*single, *multi]
+    for policy in ("ne_swap_policy", "text_policy"):
+        if policy in cfg["multi_perturbation"]:
+            info[policy] = cfg["multi_perturbation"][policy]
+    llm_ckpt = StageCheckpoint(
+        ckpt_root, key, "llm_strength", deps_hash=hash_payload({"base_rows": bases, "deterministic_rows": det}),
+        progress=progress,
+    )
+    progress.emit("llm_strength", "stage_start")
+    llm, info["llm_perturbation"] = triplets.build_llm_perturb_rows(
+        None if no_llm else backend, anchors, bases, langs, cfg, seed, deterministic_neg_rows=det,
+        calls=calls, failures=failures, concurrency=1, no_llm=no_llm, max_output_tokens=1024,
+        progress=progress, checkpoint=llm_ckpt,
+    )
+    progress.emit("llm_strength", "stage_done")
+    rtt, info["rtt_perturbation"] = build_rtt_rows(
+        anchors, bases, langs, cfg, seed, deterministic_neg_rows=det, llm_neg_rows=llm,
+        cache_dir=data_dir / "cache" / "rtt", argos_packages_dir=data_dir / "cache" / "argos" / "packages",
+        progress=progress,
+    )
+    negatives = [*det, *llm, *rtt]
+    pairs = triplets.sample_pairs(anchors, langs, cfg["triplets"]["pairs_per_anchor"], seed)
+    rows, pairs_meta, skipped = triplets.build_triplets(
+        anchors, langs, pairs, {r["record_id"]: r for r in human},
+        {r["record_id"]: r for r in better if triplets.is_eligible_better_row(r)}, negatives, cfg, seed,
+    )
+    rows = triplets.order_triplets_for_output(rows, pairs_meta, cfg)
+    sampling = triplets.build_sampling_manifest(anchors, langs, pairs_meta, skipped, rows, cfg, seed)
+    progress.emit("sampling", "done")
+    triplets._write_triplet_outputs(
+        out, out, cfg=cfg, cfg_path=str(cfg_path), anchors=anchors, acq_res=acq,
+        human_rows=human, better_rows=better, neg_rows=negatives, rows=[*human, *better, *negatives],
+        triplets=rows, sampling_info=sampling, negatives_info=info, calls=calls, failures=failures,
+        backend=backend, seed=seed, data_dir=data_dir, no_llm=no_llm, overrides={}, concurrency=1, t_start=t_start,
+    )
+    progress.emit("build", "done")
+    progress.close()
     return out
 
 
@@ -798,6 +871,23 @@ def test_triplets_build_e2e_replay_and_validator(tmp_path, monkeypatch):
 # --no-llm
 # ------------------------------------------------------------------------------------------------
 
+def test_legacy_triplet_training_cli_is_retired(tmp_path, capsys):
+    out = tmp_path / "out"
+    assert cli.main(["build-triplets", "--config", "unused.json", "--out-dir", str(out)]) == 2
+    assert "linked articles are not parallel training inputs" in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("source", ["wikipedia_pages", "wikimedia_cx"])
+def test_legacy_triplet_training_python_api_is_retired(tmp_path, monkeypatch, source):
+    config = _toy_config(tmp_path, patch={"acquisition": {"source": source}})
+    out = tmp_path / "out"
+    monkeypatch.setattr(wikipages, "acquire_wikipedia_pages", lambda *a, **kw: pytest.fail("linked-page acquisition"))
+    with pytest.raises(ValueError, match="main.py"):
+        triplets.build_triplets_dataset(config, overrides={"out_dir": str(out), "fetch_missing": True})
+    assert not out.exists()
+
+
 def test_triplets_no_llm(tmp_path, monkeypatch):
     out = _build_toy(tmp_path, monkeypatch, anchors_n=2, no_llm=True)
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
@@ -830,17 +920,8 @@ def valid_toy_dataset(tmp_path_factory):
     """Build one valid replay dataset (with fake acquisition) shared by tamper tests."""
     base = tmp_path_factory.mktemp("triplets_valid_base")
     fixture = _write_replay_fixture(base, anchors_n=2)
-    data_dir = base / "data"
-    out = base / "out"
-    cfg_path = _toy_config(base, fixture=fixture, anchors_n=2)
-    old = wikipages._get_json
-    wikipages._get_json = _fake_get_json
-    try:
-        rc = cli.main(["build-triplets", "--config", str(cfg_path), "--data-dir", str(data_dir), "--out-dir", str(out), "--concurrency", "1"])
-    finally:
-        wikipages._get_json = old
-    assert rc == 0
-    return out
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        return _build_toy(base, monkeypatch, fixture=fixture, anchors_n=2)
 
 
 def _copy_dataset(src: Path, dst: Path) -> Path:

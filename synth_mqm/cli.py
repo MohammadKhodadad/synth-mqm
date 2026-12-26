@@ -126,8 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     t = sub.add_parser(
         "build-triplets",
-        help="Multilingual all-to-all triplet build from a config (8 languages, English anchor only for BETTER improvements, "
-             "human/better sources and positives, deterministic perturbed negatives, sampled triplets)",
+        help="retired linked-article training command; use main.py with a Wikimedia CX config",
     )
     t.add_argument("--config", required=True, help="triplet pipeline config JSON (see configs/triplets-8lang.json)")
     t.add_argument("--out-dir", default=None, help="explicit output folder (overrides config/name default)")
@@ -196,25 +195,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
     if args.command == "build-triplets":
-        from .triplets import build_triplets_dataset
-
-        overrides = {k: getattr(args, k) for k in (
-            "out_dir", "data_dir", "backend", "model", "reasoning_effort", "replay_file", "replay_provider",
-            "replay_model", "seed", "titles", "improve_max_output_tokens", "max_semantic_retries", "concurrency",
-            "progress_path", "progress_tick_seconds", "checkpoint_dir",
-        )}
-        overrides["no_llm"] = bool(args.no_llm)
-        overrides["no_checkpoint"] = bool(args.no_checkpoint)
-        overrides["fetch_missing"] = bool(args.fetch_missing)
-        overrides["refresh_pages"] = bool(args.refresh_pages)
-        try:
-            build_triplets_dataset(args.config, overrides=overrides)
-        except SystemExit:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
-            return 1
-        return 0
+        print("error: build-triplets is retired: linked articles are not parallel training inputs. "
+              "Use main.py with a strict Wikimedia CX config.", file=sys.stderr)
+        return 2
     if args.command == "render":
         from .reader import render_reader
 

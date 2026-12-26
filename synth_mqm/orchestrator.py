@@ -3,8 +3,8 @@
 This module implements a single generic entry point (repo-root ``main.py``) that reads one
 JSON config file and runs every stage with shared structured logs, checkpoints and resume:
 
-1. ``base``: topic-balanced Wikipedia base-corpus acquisition (reuses
-   :mod:`synth_mqm.base_corpus`; MediaWiki raw cache + per-candidate checkpoints + resume).
+1. ``base``: published Wikimedia CX acquisition, requiring verified target coverage
+   to share the exact English source revision and ordered normalized source sections.
 2. ``convert``: convert base-corpus ``anchors.jsonl``/``documents.jsonl`` into the anchor/doc
    structures + human base rows used by the triplet builders.
 3. ``better``: intentionally skipped (human-only pipeline: no BETTER/improve calls or rows).
@@ -63,7 +63,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import __version__, base_corpus, wikipages
+from . import __version__, base_corpus, cx_snapshot, cx_training
 from .budget import BudgetGuard
 from .build_progress import BuildProgress, compute_build_key, hash_payload, utc_now
 from .llm import (
@@ -74,7 +74,7 @@ from .llm import (
     load_env,
     resolve_model_name,
 )
-from .pilot_contract import RUNNER_NAME, STAGE_ORDER, _count_lines, _is_int, _sha256_file
+from .pilot_contract import RUNNER_NAME, RUNNER_SCHEMA_VERSION, STAGE_ORDER, _count_lines, _is_int, _sha256_file
 from .pilot_validation import validate_pilot_output
 from .pipeline import PRICE_TABLE_DATE, SCHEMA_VERSION
 from .rtt_perturb import (
@@ -109,7 +109,6 @@ from .triplets import (
     sample_pairs,
 )
 
-RUNNER_SCHEMA_VERSION = 1
 CHECKPOINT_SCHEMA_VERSION = 1
 DEFAULT_HEARTBEAT_SEC = 15.0
 MAX_HEARTBEAT_SEC = 30.0
@@ -373,13 +372,12 @@ def _validate_effective_pipeline_options(spec: dict[str, Any], overrides: dict[s
 
 
 def _rows_fingerprint(rows: list[dict[str, Any]]) -> str:
-    """Order-sensitive fingerprint of (record_id, candidate_text) row content."""
+    """Order-sensitive fingerprint of row content and attribution used by downstream stages."""
     h = hashlib.sha256()
+    fields = ("record_id", "doc_id", "topic", "title", "url", "revision_id", "timestamp", "candidate_text")
     for r in rows:
-        h.update(str(r.get("record_id") or "").encode("utf-8"))
-        h.update(b"\0")
-        h.update(hashlib.sha256(str(r.get("candidate_text") or "").encode("utf-8")).digest())
-        h.update(b"\n")
+        attribution = (r.get("provenance") or {}).get("cx")
+        h.update(bytes.fromhex(hash_payload([*(r.get(key) for key in fields), attribution])))
     return h.hexdigest()
 
 
@@ -569,35 +567,33 @@ def _clean_title(value: str) -> str:
     return " ".join(str(value).split())
 
 
-def derive_base_config(cfg: dict[str, Any], pilot_raw: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    """Build + validate the base-corpus config from the master config's acquisition block.
-
-    Self-contained master configs carry ``acquisition.target_anchors`` / ``per_topic`` and either
-    topic->titles lists (base-corpus shape) or ordered ``acquisition.titles`` + a title->topic
-    ``acquisition.topics`` mapping (triplets shape).  A config without inline acquisition settings
-    may instead point ``pilot.base_corpus_config`` at a base-corpus config file.
-    """
+def derive_base_config(cfg: dict[str, Any], pilot_raw: dict[str, Any]) -> dict[str, Any]:
+    """Build the strict local CX selection config from the master config."""
     acq = cfg.get("acquisition") or {}
-    has_inline = (
-        "target_anchors" in acq
-        or "per_topic" in acq
-        or (isinstance(acq.get("topics"), dict) and acq["topics"] and all(isinstance(v, list) for v in acq["topics"].values()))
-    )
-    if not has_inline and pilot_raw.get("base_corpus_config"):
-        base_path = _resolve_config_path(str(pilot_raw["base_corpus_config"]), repo_root)
-        if not base_path.exists():
-            raise ValueError(f"pilot.base_corpus_config not found: {base_path}")
-        raw = json.loads(base_path.read_text(encoding="utf-8"), object_pairs_hook=base_corpus._no_duplicate_json_keys)
-        base_cfg = base_corpus.validate_base_config(raw)
-        if base_cfg["languages"] != list(cfg["languages"]):
-            raise ValueError(
-                f"base corpus config languages {base_cfg['languages']} != master config languages {cfg['languages']}"
-            )
-        return base_cfg
-
+    if acq.get("source") != cx_training.SOURCE:
+        raise ValueError("training requires acquisition.source='wikimedia_cx'; linked Wikipedia articles are not CX")
+    targets = set(cfg["languages"]) - {ANCHOR_LANG}
+    sources = acq.get("cx_jsonl")
+    if (not isinstance(sources, dict) or sources.keys() != targets
+            or not all(v is None or (isinstance(v, str) and v.strip() and "://" not in v
+                       and not v.startswith(("\\\\", "//"))) for v in sources.values())):
+        raise ValueError(f"acquisition.cx_jsonl must map exactly {sorted(targets)} to local CX JSONL paths or null")
+    if "cx_snapshot" in acq:
+        cx_snapshot.validate_snapshot(acq["cx_snapshot"])
+    min_targets = acq.get("min_target_languages", 1)
+    min_sections = acq.get("min_sections", 2)
+    if not _is_int(min_targets) or not 1 <= min_targets <= len(targets):
+        raise ValueError("acquisition.min_target_languages must be between 1 and the number of configured targets")
+    if not _is_int(min_sections) or min_sections < 2:
+        raise ValueError("acquisition.min_sections must be an integer >= 2")
+    if acq["min_words"] < cx_training.MIN_LONG_WORDS:
+        raise ValueError(f"CX training acquisition.min_words must be at least {cx_training.MIN_LONG_WORDS}")
     topics_raw = acq.get("topics")
     titles_raw = acq.get("titles") or []
-    if isinstance(topics_raw, dict) and topics_raw and all(isinstance(v, list) for v in topics_raw.values()):
+    inventory = "topics" not in acq and "titles" not in acq
+    if inventory:
+        topics = {}
+    elif isinstance(topics_raw, dict) and topics_raw and all(isinstance(v, list) for v in topics_raw.values()):
         topics = {
             str(k).strip(): [_clean_title(t) for t in v if str(t).strip()]
             for k, v in topics_raw.items()
@@ -606,22 +602,18 @@ def derive_base_config(cfg: dict[str, Any], pilot_raw: dict[str, Any], repo_root
         mapping = {_clean_title(k): str(v).strip() for k, v in topics_raw.items()}
         titles = [_clean_title(t) for t in titles_raw if str(t).strip()]
         topics = {}
-        seen_topics: list[str] = []
         for title in titles:
             topic = mapping.get(title)
             if not topic:
                 raise ValueError(
                     f"acquisition.topics must map every acquisition.titles entry to a topic; missing {title!r}"
                 )
-            if topic not in topics:
-                topics[topic] = []
-                seen_topics.append(topic)
-            topics[topic].append(title)
+            topics.setdefault(topic, []).append(title)
     else:
         raise ValueError(
             "config.acquisition must define topics as topic->titles lists or acquisition.titles + title->topic topics"
         )
-    if not topics:
+    if not topics and not inventory:
         raise ValueError("config.acquisition.topics is empty")
 
     target = acq.get("target_anchors", pilot_raw.get("target_anchors"))
@@ -630,24 +622,16 @@ def derive_base_config(cfg: dict[str, Any], pilot_raw: dict[str, Any], repo_root
     if not _is_int(target) or int(target) < 1:
         raise ValueError("acquisition.target_anchors must be an integer >= 1")
     per_topic = acq.get("per_topic", pilot_raw.get("per_topic"))
+    if inventory and per_topic is not None:
+        raise ValueError("acquisition.per_topic requires an explicit CX title/topic plan")
 
-    user_agent = acq.get("user_agent") or wikipages.USER_AGENT
-    if not isinstance(user_agent, str) or not user_agent.strip():
-        raise ValueError("acquisition.user_agent must be a non-empty string when configured")
-    acq_out: dict[str, Any] = {
-        "source": "wikipedia_pages",
-        "fetch_missing": bool(acq.get("fetch_missing", True)),
-        "min_words": acq.get("min_words", 200),
-        "max_words": acq.get("max_words", 8000),
-        "min_interval_sec": acq.get("min_interval_sec", 2.0),
-        "user_agent": user_agent,
-        "batched_langlinks": bool(acq.get("batched_langlinks", pilot_raw.get("batched_langlinks", False))),
-    }
     heartbeat = (cfg.get("logging") or {}).get("heartbeat_sec", pilot_raw.get("heartbeat_sec", DEFAULT_HEARTBEAT_SEC))
-    seed_source = acq.get("seed_source") or pilot_raw.get("seed_source") or {
+    seed_source = acq.get("seed_source") or pilot_raw.get("seed_source") or ({
+        "type": "local_cx_inventory",
+    } if inventory else {
         "type": "config_acquisition_titles",
         "note": "Derived from the master config acquisition.titles/topics.",
-    }
+    })
     base_raw: dict[str, Any] = {
         "name": str(acq.get("base_corpus_name") or pilot_raw.get("base_corpus_name") or f"{cfg['name']}-base"),
         "description": str(pilot_raw.get("base_corpus_description") or cfg.get("description") or ""),
@@ -655,19 +639,26 @@ def derive_base_config(cfg: dict[str, Any], pilot_raw: dict[str, Any], repo_root
         "languages": list(cfg["languages"]),
         "target_anchors": int(target),
         "seed_source": copy.deepcopy(seed_source),
-        "topics": topics,
-        "acquisition": acq_out,
+        "topics": {"CX inventory": ["CX inventory"]} if inventory else topics,
+        "acquisition": {key: acq[key] for key in ("min_words", "max_words")},
         "logging": {"heartbeat_sec": heartbeat},
     }
     if per_topic is not None:
         base_raw["per_topic"] = per_topic
-    return base_corpus.validate_base_config(base_raw)
+    result = base_corpus.validate_base_config(base_raw)
+    if inventory:
+        result["topics"] = {"CX inventory": []}
+    result["acquisition"] = {
+        "source": cx_training.SOURCE, "cx_jsonl": dict(sources),
+        "selection_mode": "inventory" if inventory else "explicit_plan",
+        "min_target_languages": min_targets, "min_sections": min_sections,
+        **{key: result["acquisition"][key] for key in ("min_words", "max_words")},
+    }
+    return result
 
 
-def validate_orchestrator_config(cfg: dict[str, Any], *, raw: dict[str, Any] | None = None,
-                                 repo_root: Path | None = None) -> dict[str, Any]:
+def validate_orchestrator_config(cfg: dict[str, Any], *, raw: dict[str, Any] | None = None) -> dict[str, Any]:
     """Validate the normalized triplets config for orchestrated human-only pipeline execution."""
-    root = repo_root or Path(__file__).resolve().parents[1]
     pilot_raw = raw.get("pilot") if isinstance(raw, dict) else cfg.get("pilot")
     if pilot_raw is None:
         pilot_raw = {}
@@ -761,7 +752,7 @@ def validate_orchestrator_config(cfg: dict[str, Any], *, raw: dict[str, Any] | N
                 return val
         return None
 
-    base_cfg = derive_base_config(cfg, pilot_raw, root)
+    base_cfg = derive_base_config(cfg, pilot_raw)
     baseline_heartbeat = float(base_cfg["logging"]["heartbeat_sec"])
 
     return {
@@ -776,7 +767,6 @@ def validate_orchestrator_config(cfg: dict[str, Any], *, raw: dict[str, Any] | N
             _cfg_text("base_corpus_output_dir", source=pilot_raw)
             or _cfg_text("base_corpus_output_dir", "output_dir", source=paths_cfg)
         ),
-        "raw_cache_dir": _cfg_text("raw_cache_dir", source=pilot_raw) or _cfg_text("raw_cache_dir", source=paths_cfg),
         "log_dir": _cfg_text("log_dir", source=pilot_raw) or _cfg_text("log_dir", source=paths_cfg),
         "checkpoint_dir": _cfg_text("checkpoint_dir", source=pilot_raw) or _cfg_text("checkpoint_dir", source=paths_cfg),
         "stage_checkpoint_dir": (
@@ -809,7 +799,7 @@ def load_orchestrator_config(config_path: str | Path, *, repo_root: str | Path |
     if not isinstance(raw, dict):
         raise ValueError("config must be a JSON object")
     cfg = load_triplets_config(p)
-    pilot = validate_orchestrator_config(cfg, raw=raw, repo_root=root)
+    pilot = validate_orchestrator_config(cfg, raw=raw)
     return {
         "config_path": str(p),
         "config_sha256": _sha256_file(p),
@@ -854,10 +844,6 @@ def resolve_run_paths(
         _resolve_cli_path(ov["base_out_dir"]) if ov.get("base_out_dir") else
         _cfg_or_default(pilot.get("base_corpus_output_dir"), repo_root / "data" / "base_corpus" / name)
     )
-    raw_cache = (
-        _resolve_cli_path(ov["raw_cache_dir"]) if ov.get("raw_cache_dir") else
-        _cfg_or_default(pilot.get("raw_cache_dir"), repo_root / "data" / "raw" / "wikipedia_pages")
-    )
     log_base = (
         _resolve_cli_path(ov["log_dir"]) if ov.get("log_dir") else
         _cfg_or_default(pilot.get("log_dir"), repo_root / "data" / "cache" / name / "logs")
@@ -900,7 +886,6 @@ def resolve_run_paths(
     return {
         "out_dir": out_dir,
         "base_out_dir": base_out,
-        "raw_cache_dir": raw_cache,
         "log_dir": log_base,
         "run_log_dir": run_log_dir,
         "progress_file": run_log_dir / "progress.jsonl",
@@ -983,16 +968,14 @@ class StageStatus:
 # ------------------------------------------------------------------------------------------------
 
 
-def _build_anchor_structures(base_out: Path, langs: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    """Convert base-corpus ``anchors.jsonl`` + ``documents.jsonl`` into builder anchor/doc dicts."""
-    anchor_rows = _read_jsonl(base_out / "anchors.jsonl")
-    doc_rows = _read_jsonl(base_out / "documents.jsonl")
+def _build_anchor_structures(anchor_rows: list[dict[str, Any]], doc_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert the verified in-memory CX rows into builder anchor/doc dicts."""
     docs_by_id = {str(d["doc_id"]): d for d in doc_rows}
     anchors: list[dict[str, Any]] = []
     for a in anchor_rows:
         aid = str(a["anchor_id"])
         docs: dict[str, dict[str, Any]] = {}
-        for lang in langs:
+        for lang in a["languages"]:
             did = f"{aid}:{lang}"
             d = docs_by_id.get(did)
             if d is None:
@@ -1008,6 +991,7 @@ def _build_anchor_structures(base_out: Path, langs: list[str]) -> tuple[list[dic
                 "text": str(d["text"]),
                 "stats": {"words": int(d["stats"]["words"]), "chars": int(d["stats"]["chars"])},
                 "is_anchor_lang": bool(d.get("is_anchor_lang", lang == ANCHOR_LANG)),
+                "cx": d["cx"],
             }
         anchors.append({
             "anchor_id": aid,
@@ -1016,164 +1000,115 @@ def _build_anchor_structures(base_out: Path, langs: list[str]) -> tuple[list[dic
             "source_title": str(a["source_title"]),
             "en_title_resolved": a.get("en_title_resolved"),
             "topic": str(a["topic"]),
-            "languages": list(langs),
+            "languages": list(a["languages"]),
             "missing_languages": list(a.get("missing_languages") or []),
             "docs": docs,
-            "doc_ids": [docs[lg]["doc_id"] for lg in langs],
+            "doc_ids": [docs[lg]["doc_id"] for lg in a["languages"]],
             "en_url": a.get("en_url"),
             "en_revision_id": a.get("en_revision_id"),
             "en_timestamp": a.get("en_timestamp"),
             "license": a.get("license"),
         })
-    for d in doc_rows:
-        if str(d["doc_id"]) not in docs_by_id:
-            raise OrchestratorError(f"base corpus document not indexed: {d['doc_id']}")
-    expected_docs = len(anchors) * len(langs)
-    if len(doc_rows) != expected_docs:
-        raise OrchestratorError(
-            f"base corpus documents {len(doc_rows)} != anchors {len(anchors)} x languages {len(langs)}"
-        )
-    return anchors, doc_rows, {"anchors": len(anchors), "documents": len(doc_rows), "languages": len(langs)}
+    return anchors
 
 
-def _base_manifest_compatibility(base_manifest: dict[str, Any], base_cfg: dict[str, Any],
-                                 pool_hash: str) -> tuple[bool, list[str]]:
-    reasons: list[str] = []
-    sel = base_manifest.get("selection") or {}
-    cfg = base_manifest.get("config") or {}
-    target = base_manifest.get("target") or {}
-    counts = base_manifest.get("counts") or {}
-    if sel.get("pool_hash") != pool_hash:
-        reasons.append(f"pool_hash {sel.get('pool_hash')!r} != expected {pool_hash!r}")
-    if cfg.get("languages") != list(base_cfg["languages"]):
-        reasons.append(f"languages {cfg.get('languages')!r} != {base_cfg['languages']!r}")
-    if int(base_manifest.get("target_anchors", 0) or target.get("anchors") or 0) != int(base_cfg["target_anchors"]):
-        reasons.append(f"target anchors {target.get('anchors')!r} != {base_cfg['target_anchors']}")
-    acq = base_cfg["acquisition"]
-    acfg = cfg.get("acquisition") or {}
-    for key in ("min_words", "max_words"):
-        if acfg.get(key) is not None and int(acfg[key]) != int(acq[key]):
-            reasons.append(f"{key} {acfg.get(key)!r} != {acq[key]}")
-    if int(counts.get("anchors", 0) or 0) != int(base_cfg["target_anchors"]) or (
-        target.get("anchors") is not None and int(target["anchors"]) != int(base_cfg["target_anchors"])
-    ):
-        reasons.append(
-            f"existing counts.anchors {counts.get('anchors')!r} != target {base_cfg['target_anchors']}"
-        )
-    n_langs = len(base_cfg["languages"])
-    if int(counts.get("documents", 0) or 0) != int(base_cfg["target_anchors"]) * n_langs:
-        reasons.append(
-            f"existing counts.documents {counts.get('documents')!r} != target "
-            f"{int(base_cfg['target_anchors']) * n_langs}"
-        )
-    return (not reasons), reasons
+def _same_existing_file(first: Path, second: Path) -> bool:
+    try:
+        return first.samefile(second)
+    except FileNotFoundError:
+        return False
+
+
+def select_cx_base(
+    spec: dict[str, Any], repo_root: Path, *,
+    output_dirs: tuple[Path, ...] = (), output_files: tuple[Path, ...] = (),
+    append_files: tuple[Path, ...] = (), parent_dirs: tuple[Path, ...] = (), offline: bool = False,
+) -> dict[str, Any]:
+    cfg = spec["base_cfg"]
+    paths = {}
+    writes = (*output_files, *append_files)
+    replaced_files = {p.resolve() for p in writes} | set(writes)
+    replaced_dirs = {p.resolve() for p in output_dirs} | set(output_dirs)
+    sinks = replaced_files | replaced_dirs | {p.resolve() for p in parent_dirs} | set(parent_dirs)
+    missing = {}
+    for lang, value in cfg["acquisition"]["cx_jsonl"].items():
+        if value is None:
+            continue
+        original = Path(os.path.abspath(repo_root / Path(value).expanduser()))
+        resolved = _resolve_config_path(value, repo_root)
+        # Replacing a directory can remove an input symlink, even if its target is outside that directory.
+        input_locations = (original, resolved, *(parent.resolve() for parent in original.parents)) if replaced_dirs else ()
+        if (any(original.is_relative_to(p) or resolved.is_relative_to(p) for p in replaced_files)
+                or any(p.is_relative_to(d) for p in input_locations for d in replaced_dirs)):
+            raise ValueError(f"local CX input for {lang} overlaps a pipeline output path: {original}")
+        paths[lang] = resolved
+        if not resolved.is_file():
+            if resolved.exists() or original.is_symlink():
+                raise ValueError(f"cannot read local CX JSONL for {lang}: {original} is not a file")
+            if any(p.is_relative_to(original) or p.is_relative_to(resolved) for p in sinks):
+                raise ValueError(f"local CX input for {lang} overlaps a pipeline output path: {original}")
+            missing[lang] = resolved
+    if any(str(path).startswith(("\\\\", "//")) for path in paths.values()):
+        raise ValueError("acquisition.cx_jsonl must resolve to local file paths, not network shares")
+    for lang, path in paths.items():
+        for sink in append_files:
+            if _same_existing_file(sink, path):
+                raise ValueError(f"local CX input for {lang} overlaps a pipeline output path: {path} (log {sink})")
+    if len(set(paths.values())) != len(paths):
+        raise ValueError("acquisition.cx_jsonl must give each target language its own local file")
+    for lang, path in missing.items():
+        if any(value != path and value.is_relative_to(path) for value in paths.values()):
+            raise ValueError(f"local CX JSONL for {lang} would contain another configured CX input: {path}")
+        if any(parent.exists() and not parent.is_dir() for parent in path.parents):
+            raise ValueError(f"cannot create local CX JSONL for {lang}: a parent of {path} is not a directory")
+    if missing:
+        snapshot = spec["cfg"]["acquisition"].get("cx_snapshot")
+        detail = ", ".join(f"{lang}: {path}" for lang, path in missing.items())
+        if offline:
+            raise ValueError(f"--offline requires existing local CX JSONLs; missing {detail}")
+        if snapshot is None:
+            raise ValueError(f"cannot read local CX JSONL for {detail}; acquisition.cx_snapshot is not set")
+        for lang, path in missing.items():
+            cx_snapshot.prepare(lang, snapshot, path)
+    return cx_training.select(cfg, paths)
 
 
 def _stage_base(
     spec: dict[str, Any], paths: dict[str, Path], *, progress: RunProgress, stage_status: StageStatus,
-    run_id: str, repo_root: Path, refresh_pages: bool, offline: bool, overwrite: bool,
-    base_session: Any, echo: bool, start_ticker: bool, heartbeat_sec: float,
+    selected: dict[str, Any], overwrite: bool, rebuild: bool, heartbeat_sec: float,
 ) -> dict[str, Any]:
     stage = "base"
     base_cfg = spec["base_cfg"]
     base_out = paths["base_out_dir"]
     stage_status.start(stage)
     t0 = time.time()
-    plan, duplicates = base_corpus.build_candidate_plan(base_cfg)
-    pool_hash = base_corpus.compute_pool_hash(base_cfg, plan)
-    n_langs = len(base_cfg["languages"])
+    pool_hash = selected["selection"]["pool_hash"]
     target = int(base_cfg["target_anchors"])
     progress.emit(
-        stage, "stage_start", message="base-corpus acquisition/resume (MediaWiki API; no LLM calls)",
-        config_name=base_cfg["name"], target_anchors=target, target_docs=target * n_langs,
-        pool_candidates=len(plan), pool_duplicates=len(duplicates), pool_hash=pool_hash,
-        output_dir=str(base_out), refresh_pages=bool(refresh_pages), offline=bool(offline),
+        stage, "stage_start", message="validate staged Wikimedia CX inputs",
+        config_name=base_cfg["name"], target_anchors=target, selected_docs=len(selected["docs"]),
+        pool_hash=pool_hash, output_dir=str(base_out),
         heartbeat_sec=float(heartbeat_sec), cost_usd=0.0, llm_calls=0,
     )
-    manifest_path = base_out / "manifest.json"
-    existing: dict[str, Any] | None = None
-    if manifest_path.exists():
-        try:
-            obj = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(obj, dict):
-                existing = obj
-        except Exception:  # noqa: BLE001
-            existing = None
-    if existing is not None:
-        compatible, reasons = _base_manifest_compatibility(existing, base_cfg, pool_hash)
-        if not compatible:
-            # Conflict protection applies even with --refresh-pages: refreshing may bypass caches,
-            # never the incompatible-corpus guard (an explicit --overwrite/new dir is required).
-            if not overwrite:
-                msg = (
-                    f"existing base corpus at {base_out} is incompatible with the current config ({'; '.join(reasons[:4])}); "
-                    "pass --overwrite to replace it or choose another --base-out-dir"
-                )
-                progress.emit(stage, "stage_failed", message=msg, error="incompatible_existing_base_corpus",
-                              refresh_pages=bool(refresh_pages))
-                stage_status.finish(stage, "failed", elapsed_sec=time.time() - t0, error=msg)
-                raise OutputConflictError(msg)
-            progress.emit(
-                stage, "overwrite_existing", message="existing incompatible base corpus will be re-acquired (--overwrite)",
-                reasons=reasons[:8], refresh_pages=bool(refresh_pages),
-            )
-        elif not refresh_pages and existing.get("status") == "complete" and existing.get("complete") is True:
-            val = base_corpus.validate_base_corpus(base_out, require_complete=True)
-            if val["ok"]:
-                progress.emit(
-                    stage, "stage_reused", message="existing complete base corpus matches config; acquisition skipped",
-                    anchors=int((existing.get("counts") or {}).get("anchors", 0)),
-                    docs=int((existing.get("counts") or {}).get("documents", 0)),
-                    pool_hash=pool_hash, manifest_sha256=_sha256_file(manifest_path),
-                    heartbeat_sec=float(heartbeat_sec), cost_usd=0.0, llm_calls=0,
-                )
-                stage_status.finish(
-                    stage, "reused", elapsed_sec=time.time() - t0, anchors=int((existing["counts"]).get("anchors", 0)),
-                    docs=int((existing["counts"]).get("documents", 0)), pool_hash=pool_hash,
-                    output_dir=str(base_out), manifest_sha256=_sha256_file(manifest_path), reused=True,
-                    heartbeat_sec=float(heartbeat_sec),
-                )
-                return {"manifest": existing, "manifest_sha256": _sha256_file(manifest_path), "reused": True,
-                        "pool_hash": pool_hash, "base_out_dir": str(base_out)}
-        elif refresh_pages:
-            progress.emit(stage, "refresh_existing",
-                          message="--refresh-pages: bypassing existing checkpoints/raw pages for a compatible corpus",
-                          heartbeat_sec=float(heartbeat_sec))
-
-    result = base_corpus.run_base_corpus(
-        base_cfg, root=repo_root, output_dir=base_out, raw_cache_dir=paths["raw_cache_dir"],
-        log_dir=paths["run_log_dir"], progress_file=paths["progress_file"],
-        console_log=paths["console_log"], checkpoint_dir=paths["checkpoint_dir"],
-        refresh=bool(refresh_pages), offline=bool(offline), heartbeat_sec=float(heartbeat_sec),
-        session=base_session, echo=echo, start_ticker=False, run_id=run_id, progress=progress,
-    )
-    elapsed = time.time() - t0
-    ok = bool(result.get("complete")) and bool((result.get("validation") or {}).get("ok"))
-    if not ok:
-        errors = list((result.get("validation") or {}).get("errors") or [])[:8]
-        msg = f"base corpus acquisition did not complete/validate (status={result.get('status')}): {errors}"
-        progress.emit(
-            stage, "stage_failed", message=msg, status=result.get("status"),
-            anchors=result.get("anchors"), docs=result.get("documents"), errors=errors[:4],
+    try:
+        manifest, manifest_sha, reused = cx_training.write_or_reuse(
+            base_out, base_cfg, selected, overwrite=overwrite, rebuild=rebuild,
         )
-        stage_status.finish(
-            stage, "failed", elapsed_sec=elapsed, error=msg, status=result.get("status"),
-            anchors=result.get("anchors"), docs=result.get("documents"),
-        )
-        raise OrchestratorError(msg)
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as exc:
+        msg = str(exc)
+        progress.emit(stage, "stage_failed", message=msg)
+        stage_status.finish(stage, "failed", elapsed_sec=time.time() - t0, error=msg)
+        raise OrchestratorError(msg) from exc
     done_fields = {
-        "anchors": int(result["anchors"]), "docs": int(result["documents"]),
-        "target_anchors": int(result["target_anchors"]), "target_docs": int(result["target_documents"]),
-        "attempts": int(result["attempts"]), "rejected": int(result["rejected"]),
-        "failures": int(result["failures"]), "checkpoint_hits": int(result["checkpoint_hits"]),
+        "anchors": manifest["counts"]["anchors"], "docs": manifest["counts"]["documents"],
         "pool_hash": pool_hash, "output_dir": str(base_out),
-        "manifest_sha256": str(result["manifest_sha256"]), "cost_usd": 0.0, "llm_calls": 0,
+        "manifest_sha256": manifest_sha, "cost_usd": 0.0, "llm_calls": 0, "heartbeat_sec": heartbeat_sec,
     }
-    progress.emit(stage, "stage_done", message="base corpus complete and validated", **done_fields)
-    stage_status.finish(stage, "done", elapsed_sec=elapsed, **done_fields, reused=False)
-    return {"manifest": manifest, "manifest_sha256": str(result["manifest_sha256"]), "reused": False,
-            "pool_hash": pool_hash, "base_out_dir": str(base_out)}
+    progress.emit(stage, "stage_reused" if reused else "stage_done", message="CX base complete and validated",
+                  **done_fields)
+    stage_status.finish(stage, "reused" if reused else "done", elapsed_sec=time.time() - t0, **done_fields, reused=reused)
+    return {"manifest": manifest, "manifest_sha256": manifest_sha, "reused": reused,
+            "pool_hash": pool_hash, "base_out_dir": str(base_out), "selected": selected}
 
 
 def _stage_convert(spec: dict[str, Any], base_info: dict[str, Any], *, progress: RunProgress,
@@ -1185,7 +1120,9 @@ def _stage_convert(spec: dict[str, Any], base_info: dict[str, Any], *, progress:
     base_out = Path(base_info["base_out_dir"])
     progress.emit(stage, "stage_start", message="convert base-corpus artifacts into human base rows",
                   base_out_dir=str(base_out), languages=len(langs))
-    anchors, doc_rows, conv = _build_anchor_structures(base_out, langs)
+    selected = base_info["selected"]
+    doc_rows = selected["docs"]
+    anchors = _build_anchor_structures(selected["anchors"], doc_rows)
     human_rows = build_human_rows(anchors)
     progress.emit(
         stage, "stage_done", anchors=len(anchors), docs=len(doc_rows), human_rows=len(human_rows),
@@ -2153,11 +2090,9 @@ def _dataset_signature(spec: dict[str, Any], base_info: dict[str, Any], base_cfg
     return _signature_payload(cfg, base_cfg, base_info["manifest"], llm_view)
 
 
-def _preflight_signature(spec: dict[str, Any], eff_llm: dict[str, Any]) -> str:
+def _preflight_signature(spec: dict[str, Any], eff_llm: dict[str, Any], pool_hash: str) -> str:
     cfg = spec["cfg"]
     base_cfg = spec["base_cfg"]
-    plan, _dups = base_corpus.build_candidate_plan(base_cfg)
-    pool_hash = base_corpus.compute_pool_hash(base_cfg, plan)
     active = bool(eff_llm["active"])
     llm_view = {
         "enabled": active,
@@ -2230,10 +2165,10 @@ def _render_pilot_license(manifest: dict[str, Any]) -> str:
         "(CC BY-SA 4.0)** (https://creativecommons.org/licenses/by-sa/4.0/).\n\n"
         "Attribution: Wikipedia contributors; per-language article titles, URLs and revision IDs are recorded in "
         "`anchors.jsonl`, `documents.jsonl`, `manifest.json` and on every triplet (`source_url`, `source_revision_id`, "
-        "`target_url`, `target_revision_id`). Human translations are the current Wikipedia article revisions at "
-        "acquisition time (plain-text extracts via the MediaWiki API), not CX raw-MT pairs. Changes: candidate texts "
+        "`target_url`, `target_revision_id`). Positives use published Wikimedia CX target sections (not raw MT), "
+        "paired with the exact normalized English source sections and source revision. Changes: candidate texts "
         "were perturbed by this pipeline to create negative candidates. Positive/source candidates are unmodified "
-        "human Wikipedia translations (plus the English anchor reference). The BETTER/improve stage was skipped: this "
+        "published CX translations (plus the English anchor reference). The BETTER/improve stage was skipped: this "
         "dataset is human-only and contains no LLM-improved positive rows.\n\n"
         "Negative candidates include deterministic rule-based perturbations (gold_by_construction MQM errors/scores) "
         "and, when generated, LLM-perturbed rows (label_status=llm_generated_pending_audit; requested labels are "
@@ -2262,9 +2197,12 @@ def _render_pilot_report(manifest: dict[str, Any], files_info: dict[str, Any], b
     )
     lines.append(f"- **Languages:** {', '.join('`' + lg + '`' for lg in manifest['languages'])} (anchor language `en`; ordered pairs `s->t`, `s!=t`)")
     lines.append(
-        f"- **Anchors:** {counts['total_anchors']} - **documents:** {counts['total_documents']} (anchor x language) - "
+        f"- **Anchors:** {counts['total_anchors']} - **documents:** {counts['total_documents']} - "
         f"**candidate rows:** {counts['total_candidates']} - **triplets:** {counts['total_triplets']}"
     )
+    coverage = manifest["acquisition"]["coverage"]
+    lines.append(f"- **Verified targets per anchor:** `{json.dumps(coverage['target_languages_per_anchor'])}`. "
+                 f"**Documents per language:** `{json.dumps({lg: st['docs'] for lg, st in coverage['by_language'].items()})}`.")
     lines.append(
         "- **Human-only / BETTER skipped:** `triplets.source_roles` and `triplets.positive_tiers` are `['human']`; the "
         "BETTER improvement stage was intentionally skipped (no improve calls, no `better` rows, no `better` subset, "
@@ -2638,7 +2576,7 @@ def finalize_pilot_dataset(
     # Group membership / per-doc counts.
     doc_group_ids: dict[str, dict[str, list[str]]] = {
         str(_document_public(a, lg)["doc_id"]): {g: [] for g in CANDIDATE_GROUPS}
-        for a in anchors for lg in langs
+        for a in anchors for lg in a["languages"]
     }
     for r in all_rows:
         g = r.get("group") or CANDIDATE_GROUP_BY_KIND.get(str(r.get("candidate_kind")))
@@ -2646,7 +2584,7 @@ def finalize_pilot_dataset(
             doc_group_ids[str(r["doc_id"])][g].append(str(r.get("record_id")))
     docs_out: list[dict[str, Any]] = []
     for a in anchors:
-        for lg in langs:
+        for lg in a["languages"]:
             d = _document_public(a, lg)
             d["group_counts"] = {g: len(doc_group_ids[str(d["doc_id"])][g]) for g in CANDIDATE_GROUPS}
             docs_out.append(d)
@@ -2832,27 +2770,17 @@ def finalize_pilot_dataset(
         trip_neg_group = dict(Counter(t.get("negative_group") for t in triplets))
 
         acq_block = {
-            "source": "wikipedia_pages",
+            "source": cx_training.SOURCE,
+            "alignment": cx_training.ALIGNMENT,
+            "cx_inputs": base_info["manifest"]["acquisition"]["inputs"],
+            "coverage": base_info["manifest"]["acquisition"]["coverage"],
+            "selection_mode": spec["base_cfg"]["acquisition"]["selection_mode"],
+            "min_target_languages": spec["base_cfg"]["acquisition"]["min_target_languages"],
+            "min_sections": spec["base_cfg"]["acquisition"]["min_sections"],
             "titles": [a["source_title"] for a in anchors],
             "topics": {a["anchor_id"]: a["topic"] for a in anchors},
             "fallback_titles": [],
-            "pages": [
-                {
-                    "anchor_id": a["anchor_id"], "source_title": a["source_title"], "topic": a["topic"],
-                    "languages": {
-                        lg: {
-                            "doc_id": a["docs"][lg]["doc_id"], "title": a["docs"][lg]["title"],
-                            "url": a["docs"][lg]["url"], "revision_id": a["docs"][lg]["revision_id"],
-                            "timestamp": a["docs"][lg]["timestamp"],
-                            "retrieved_at": a["docs"][lg].get("retrieved_at"),
-                            "pageid": a["docs"][lg].get("pageid"),
-                            "words": a["docs"][lg]["stats"]["words"],
-                            "chars": a["docs"][lg]["stats"]["chars"],
-                        } for lg in langs
-                    },
-                }
-                for a in anchors
-            ],
+            "pages": cx_training.page_claims(anchors_public, docs_out),
             "rejected": list((base_info.get("manifest") or {}).get("rejected") or []),
             "base_corpus": {
                 "name": spec["base_cfg"]["name"],
@@ -2860,16 +2788,17 @@ def finalize_pilot_dataset(
                 "manifest_sha256": base_info.get("manifest_sha256"),
                 "pool_hash": base_info.get("pool_hash"),
                 "target_anchors": int(spec["base_cfg"]["target_anchors"]),
+                "topic_quotas": base_info["manifest"]["selection"]["topic_quotas"],
                 "reused": bool(base_info.get("reused")),
-                "checkpoint_dir": str(paths["checkpoint_dir"]),
-                "raw_cache_dir": str(paths["raw_cache_dir"]),
             },
             "min_words": int(spec["base_cfg"]["acquisition"]["min_words"]),
             "max_words": int(spec["base_cfg"]["acquisition"]["max_words"]),
-            "min_interval_sec": float(spec["base_cfg"]["acquisition"]["min_interval_sec"]),
+            "timestamp_semantics": (
+                "CX publication time, not a page revision timestamp; English uses a present representative translation."
+            ),
             "human_translation_source": (
-                "Current Wikipedia article revisions fetched via the MediaWiki API, plain-text extracts "
-                "(reused from the base-corpus stage; not CX raw-MT pairs)."
+                "Published Wikimedia CX target sections. These are not independently audited for human editing "
+                "or translation quality."
             ),
             "license": "CC BY-SA 4.0",
         }
@@ -2902,7 +2831,7 @@ def finalize_pilot_dataset(
             "source_lang": ANCHOR_LANG,
             "anchor_language_note": (
                 "English documents are clean anchor references (role='anchor') and can be ordered-pair sources/targets; "
-                "non-English documents are human Wikipedia translations (role='human'). BETTER is skipped in this "
+                "non-English documents are published Wikimedia CX translations (role='human'). BETTER is skipped in this "
                 "human-only orchestrated pipeline."
             ),
             "seed": seed,
@@ -3065,7 +2994,7 @@ def finalize_pilot_dataset(
             },
             "label_trust": {
                 "anchor_reference": "English anchor article (assumed-clean reference; role 'anchor'; no constructed gold MQM score).",
-                "clean_seed_assumed": "Human Wikipedia article revision (human translation); assumed-clean positive/source with no constructed gold MQM score.",
+                "clean_seed_assumed": "Published CX target sections; assumed-clean positive/source with no constructed gold MQM score.",
                 "gold_by_construction": "Deterministic rule-based strength-tier perturbations (negatives only): MQM error type/severity/spans/score fixed by construction.",
                 "llm_generated_pending_audit": "LLM prompt-versioned perturbations (negatives only, human bases): mechanically verified replayable edits and requested labels; pending independent audit, NOT gold.",
                 "rtt_generated_pending_audit": "Local Argos round-trip-translation negatives (negatives only, human bases): exact replayable segment replacements, no typed MQM labels/scores; pending independent audit, NOT gold.",
@@ -3303,7 +3232,6 @@ def run_pipeline(
     *,
     run_id: str | None = None,
     overrides: dict[str, Any] | None = None,
-    base_session: Any = None,
     llm_backend: Any = None,
     rtt_translator: Any = None,
     rtt_translator_factory: Callable[[], Any] | None = None,
@@ -3314,11 +3242,11 @@ def run_pipeline(
 ) -> dict[str, Any]:
     """Run (or resume) the full config-driven pipeline.
 
-    ``overrides`` accepts CLI-style values: out_dir, base_out_dir, raw_cache_dir, log_dir, run_log_dir,
+    ``overrides`` accepts CLI-style values: out_dir, base_out_dir, log_dir, run_log_dir,
     checkpoint_dir, stage_checkpoint_dir, run_dir, llm_cache_dir, rtt_cache_dir, argos_packages_dir,
     export_dir, backend, model, reasoning_effort, concurrency, replay_file, replay_provider,
     replay_model, max_cost_usd, rtt_max_hours, rtt_time_cap_sec, max_output_tokens, no_llm,
-    refresh_pages, offline, overwrite, export_enabled, run_eval_hook, llm_backend, clock, rtt_clock.
+    rebuild_base, offline, overwrite, export_enabled, run_eval_hook, llm_backend, clock, rtt_clock.
     """
     root = Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parents[1]
     ov = dict(overrides or {})
@@ -3340,8 +3268,32 @@ def run_pipeline(
     )
     heartbeat_sec = float(effective["heartbeat_sec"])
     paths = resolve_run_paths(spec, repo_root=root, run_id=eff_run_id, overrides=ov)
-    for key in ("run_log_dir", "run_dir", "stage_dir"):
-        paths[key].mkdir(parents=True, exist_ok=True)
+    if (paths["out_dir"].is_relative_to(paths["base_out_dir"])
+            or paths["base_out_dir"].is_relative_to(paths["out_dir"])):
+        raise ValueError("dataset and CX base output directories must be separate and must not contain one another")
+    export_enabled_eff = (
+        bool(pilot["export_enabled"]) if ov.get("export_enabled") is None else bool(ov.get("export_enabled"))
+    )
+    export_files = tuple(
+        paths["exports_dir"] / f"{paths['export_name']}{suffix}" for suffix in (".zip", ".zip.sha256")
+    ) if export_enabled_eff else ()
+    output_dirs = tuple(paths[key] for key in (
+        "out_dir", "base_out_dir", "run_dir", "run_log_dir", "stage_checkpoint_dir",
+        "llm_cache_dir", "rtt_cache_dir", "argos_packages_dir",
+    ))
+    for target in export_files:
+        if target.is_dir():
+            raise ValueError(f"export target {target} is a directory; choose a different export path")
+        # A missing target must not become a directory when the run creates its outputs.
+        resolved_target = target.resolve()
+        if any(directory.resolve().is_relative_to(resolved_target) for directory in (
+            *output_dirs, paths["stage_dir"], paths["checkpoint_dir"], paths["exports_dir"],
+        )):
+            raise ValueError(f"export target {target} would contain a pipeline output directory")
+    try:
+        stage_logs = tuple(path for path in paths["stage_dir"].iterdir() if path.suffix.lower() == ".jsonl")
+    except FileNotFoundError:
+        stage_logs = ()
     if tick_interval is not None:
         if isinstance(tick_interval, bool) or not isinstance(tick_interval, (int, float)) or not math.isfinite(float(tick_interval)):
             raise ValueError("tick_interval must be a finite number >= 0")
@@ -3350,6 +3302,15 @@ def run_pipeline(
         tick = float(tick_interval)
     else:
         tick = heartbeat_sec
+    # Protect inputs before staging any snapshot or writing any pipeline output.
+    selected = select_cx_base(
+        spec, root, offline=bool(ov.get("offline")), output_files=export_files,
+        output_dirs=(*output_dirs, paths["stage_dir"]),
+        parent_dirs=(paths["log_dir"], paths["checkpoint_dir"], paths["exports_dir"]),
+        append_files=(paths["progress_file"], paths["console_log"], *stage_logs),
+    )
+    for key in ("run_log_dir", "run_dir", "stage_dir"):
+        paths[key].mkdir(parents=True, exist_ok=True)
     ticker_enabled = bool(start_ticker) and tick > 0
     progress = RunProgress(
         paths["progress_file"], run_id=eff_run_id, console_log_path=paths["console_log"],
@@ -3362,7 +3323,7 @@ def run_pipeline(
     )
     t_start = time.time()
     # ---- preflight output/export conflict protection (before any stage or paid call) ----------
-    preflight_sig = _preflight_signature(spec, effective["llm"])
+    preflight_sig = _preflight_signature(spec, effective["llm"], selected["selection"]["pool_hash"])
     existing_manifest: dict[str, Any] | None = None
     existing_pilot: dict[str, Any] = {}
     if (paths["out_dir"] / "manifest.json").exists():
@@ -3383,9 +3344,6 @@ def run_pipeline(
         and existing_pilot.get("run_id") == eff_run_id
     )
     overwrite_flag = bool(ov.get("overwrite"))
-    export_enabled_eff = (
-        bool(pilot["export_enabled"]) if ov.get("export_enabled") is None else bool(ov.get("export_enabled"))
-    )
     try:
         if out_exists_nonempty and not same_run_sig and not overwrite_flag:
             existing_desc = (
@@ -3442,13 +3400,14 @@ def run_pipeline(
         overwrite=overwrite_flag,
     )
     try:
-        _prepare_rtt(cfg, paths["argos_packages_dir"], ov, progress)
         base_info = _stage_base(
-            spec, paths, progress=progress, stage_status=stage_status, run_id=eff_run_id,
-            repo_root=root, refresh_pages=bool(ov.get("refresh_pages")), offline=bool(ov.get("offline")),
-            overwrite=overwrite_flag, base_session=base_session, echo=echo,
-            start_ticker=start_ticker, heartbeat_sec=heartbeat_sec,
+            spec, paths, progress=progress, stage_status=stage_status, selected=selected,
+            overwrite=overwrite_flag, rebuild=bool(ov.get("rebuild_base") or ov.get("refresh_pages")),
+            heartbeat_sec=heartbeat_sec,
         )
+        present_languages = {d["lang"] for d in selected["docs"]}
+        _prepare_rtt({**cfg, "languages": [lg for lg in cfg["languages"] if lg in present_languages]},
+                     paths["argos_packages_dir"], ov, progress)
         conv = _stage_convert(spec, base_info, progress=progress, stage_status=stage_status)
         # BETTER is intentionally skipped.
         stage_status.start("better")
@@ -3479,12 +3438,11 @@ def run_pipeline(
             overrides=ov,
         )
         stage_snapshot = stage_status.snapshot()
-        export_enabled = bool(pilot["export_enabled"]) if ov.get("export_enabled") is None else bool(ov.get("export_enabled"))
         final = finalize_pilot_dataset(
             spec, conv, det_stage, llm_stage, rtt_stage, base_info=base_info, paths=paths,
             run_id=eff_run_id, stage_snapshot=stage_snapshot, stage_status=stage_status,
             progress=progress, run_elapsed_sec=time.time() - t_start, overwrite=bool(ov.get("overwrite")),
-            export_enabled=export_enabled, run_eval_hook=bool(ov.get("run_eval_hook")),
+            export_enabled=export_enabled_eff, run_eval_hook=bool(ov.get("run_eval_hook")),
             heartbeat_sec=heartbeat_sec,
         )
         final_run_status = "completed_with_partial_stages" if final["partial_stages"] else "completed"

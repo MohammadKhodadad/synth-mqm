@@ -979,7 +979,7 @@ def compute_language_stats(docs: list[dict[str, Any]], langs: list[str]) -> dict
 
 
 def compute_topic_stats(
-    docs: list[dict[str, Any]], topics: list[str], quotas: dict[str, int], n_langs: int,
+    docs: list[dict[str, Any]], topics: list[str], quotas: dict[str, int],
 ) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for topic in topics:
@@ -988,7 +988,7 @@ def compute_topic_stats(
         out[topic] = {
             "quota": int(quotas.get(topic, 0)),
             "anchors": anchors,
-            "documents": anchors * int(n_langs),
+            "documents": len(t_docs),
             "words_total": sum(int(d["stats"]["words"]) for d in t_docs),
         }
     return out
@@ -1526,6 +1526,7 @@ def validate_base_corpus(out_dir: str | Path, *, require_complete: bool = True) 
         langs = []
     n_langs = len(langs)
     acq_cfg = cfg.get("acquisition") or {}
+    cx_source = acq_cfg.get("source") == "wikimedia_cx"
     min_words = acq_cfg.get("min_words")
     max_words = acq_cfg.get("max_words")
     filters_ok = _is_int(min_words) and _is_int(max_words) and 1 <= int(min_words) < int(max_words)
@@ -1590,8 +1591,14 @@ def validate_base_corpus(out_dir: str | Path, *, require_complete: bool = True) 
     selection = manifest.get("selection") or {}
     target_anchors = target.get("anchors")
     target_docs = target.get("documents")
-    target_ok = _is_int(target_anchors) and _is_int(target_docs) and target_anchors >= 1 and target_docs == target_anchors * n_langs
+    expected_docs = target_anchors * n_langs if _is_int(target_anchors) else None
+    if cx_source:
+        expected_docs = len(doc_rows)
+    target_ok = _is_int(target_anchors) and _is_int(target_docs) and target_anchors >= 1 and target_docs == expected_docs
     check("target_counts", bool(target_ok), f"target={target!r}, n_langs={n_langs}")
+    if cx_source:
+        check("cx_anchor_target", target_ok and manifest.get("target_anchors") == cfg.get("target_anchors") == target_anchors
+              and len(anchor_rows) <= target_anchors and (len(anchor_rows) == target_anchors) == complete)
 
     # -- anchor rows ----------------------------------------------------------------------------
     anchor_field_errors: list[str] = []
@@ -1616,9 +1623,9 @@ def validate_base_corpus(out_dir: str | Path, *, require_complete: bool = True) 
             anchor_indexes.append(row["anchor_index"])
         if row["anchor_lang"] != ANCHOR_LANG:
             anchor_field_errors.append(f"{label}: anchor_lang must be '{ANCHOR_LANG}'")
-        if row["languages"] != langs:
+        if not cx_source and row["languages"] != langs:
             anchor_field_errors.append(f"{label}: languages {row['languages']!r} != config languages {langs!r}")
-        if row["missing_languages"] != []:
+        if not cx_source and row["missing_languages"] != []:
             anchor_field_errors.append(f"{label}: missing_languages must be []")
         if row["license"] != LICENSE_NAME:
             anchor_field_errors.append(f"{label}: license must be '{LICENSE_NAME}'")
@@ -1628,7 +1635,8 @@ def validate_base_corpus(out_dir: str | Path, *, require_complete: bool = True) 
             anchor_field_errors.append(f"{label}: empty source_title")
         if not isinstance(row["en_title_resolved"], str) or not row["en_title_resolved"]:
             anchor_field_errors.append(f"{label}: empty en_title_resolved")
-        if not isinstance(row["doc_ids"], list) or len(row["doc_ids"]) != n_langs or len(set(row["doc_ids"])) != n_langs:
+        if not cx_source and (not isinstance(row["doc_ids"], list)
+                              or len(row["doc_ids"]) != n_langs or len(set(row["doc_ids"])) != n_langs):
             anchor_field_errors.append(f"{label}: doc_ids must list {n_langs} unique ids")
         if not isinstance(row["en_url"], str) or not row["en_url"].startswith(f"https://{ANCHOR_LANG}.wikipedia.org/wiki/"):
             anchor_field_errors.append(f"{label}: invalid en_url")
@@ -1654,9 +1662,10 @@ def validate_base_corpus(out_dir: str | Path, *, require_complete: bool = True) 
     max_observed_words: int | None = None
     for i, row in enumerate(doc_rows, start=1):
         label = f"documents[{i}]"
-        if set(row.keys()) != set(DOC_FIELDS):
-            missing = sorted(set(DOC_FIELDS) - set(row.keys()))
-            extra = sorted(set(row.keys()) - set(DOC_FIELDS))
+        doc_fields = set(DOC_FIELDS) | ({"cx"} if cx_source else set())
+        if set(row.keys()) != doc_fields:
+            missing = sorted(doc_fields - set(row.keys()))
+            extra = sorted(set(row.keys()) - doc_fields)
             doc_field_errors.append(f"{label}: missing={missing} extra={extra}")
             continue
         doc_id = row["doc_id"]
@@ -1706,6 +1715,8 @@ def validate_base_corpus(out_dir: str | Path, *, require_complete: bool = True) 
             doc_field_errors.append(f"{label}: invalid revision_id {rev!r}")
         for tkey in ("timestamp", "retrieved_at"):
             tval = row[tkey]
+            if cx_source and tkey == "retrieved_at" and tval is None:
+                continue
             if not isinstance(tval, str) or not _TS_RE.match(tval):
                 doc_field_errors.append(f"{label}: invalid {tkey} {tval!r}")
         text = row["text"]
@@ -1731,23 +1742,55 @@ def validate_base_corpus(out_dir: str | Path, *, require_complete: bool = True) 
         if row["license"] != LICENSE_NAME:
             doc_field_errors.append(f"{label}: license must be '{LICENSE_NAME}'")
     check("document_fields", not doc_field_errors, "; ".join(doc_field_errors[:8]))
+    if cx_source:
+        from .cx_training import ALIGNMENT, MIN_LONG_WORDS, SOURCE, coverage_errors, coverage_stats, evidence_errors
+
+        acq = manifest.get("acquisition") or {}
+        check("cx_acquisition", acq.get("source") == SOURCE and acq.get("alignment") == ALIGNMENT)
+        check("cx_min_words", min_words_i >= MIN_LONG_WORDS)
+        coverage = coverage_errors(anchor_rows, doc_rows, langs, acq_cfg.get("min_target_languages"), acq.get("inputs"))
+        check("cx_language_coverage", not coverage, "; ".join(coverage[:8]))
+        inputs = acq.get("inputs")
+        paths = acq_cfg.get("cx_jsonl")
+        check("cx_input_presence", isinstance(inputs, dict) and isinstance(paths, dict)
+              and inputs.keys() == paths.keys() and all(
+                  (value is None) == (inputs[lg] == {"status": "absent"}) for lg, value in paths.items()))
+        cx_errors = evidence_errors(doc_rows, langs, acq_cfg.get("min_sections"))
+        check("cx_provenance", not cx_errors, "; ".join(cx_errors[:8]))
+        check("cx_coverage_stats", acq.get("coverage") == coverage_stats(doc_rows, langs))
+        by_pair = {(d.get("anchor_id"), d.get("lang")): d for d in doc_rows}
+        anchor_errors = []
+        for aid, row in anchor_by_id.items():
+            present = [by_pair[(aid, lg)] for lg in langs if (aid, lg) in by_pair]
+            ref = by_pair.get((aid, "en"), {})
+            if (row["doc_ids"] != [d.get("doc_id") for d in present]
+                    or (row["en_url"], row["en_revision_id"], row["en_timestamp"], row["en_title_resolved"])
+                    != (ref.get("url"), ref.get("revision_id"), ref.get("timestamp"), ref.get("title"))):
+                anchor_errors.append(f"{aid}: CX anchor document or attribution mismatch")
+            for key in ("words", "chars"):
+                values = {d["lang"]: d.get("stats", {}).get(key) for d in present}
+                if (not all(_is_int(v) for v in values.values()) or row[f"{key}_by_lang"] != values
+                        or row[f"total_{key}"] != sum(values.values())):
+                    anchor_errors.append(f"{aid}: CX anchor {key} statistics mismatch")
+        check("cx_anchor_document_claims", not anchor_errors, "; ".join(anchor_errors[:8]))
     check("doc_ids_unique", len(set(doc_ids)) == len(doc_ids), "duplicate doc_id")
     check("doc_index_sequence", doc_indexes == list(range(1, len(doc_rows) + 1)), f"doc_index not 1..{len(doc_rows)} in order")
     cov_errors: list[str] = []
-    for anchor_id in anchor_by_id:
-        got = per_anchor_langs.get(anchor_id, [])
-        if sorted(got) != sorted(langs) or len(got) != n_langs:
-            cov_errors.append(f"{anchor_id}: languages={got}")
-    extra_docs = sorted(set(per_anchor_langs) - set(anchor_by_id))
-    if extra_docs:
-        cov_errors.append(f"docs for unknown anchors: {extra_docs[:5]}")
-    check("all_languages_per_anchor", not cov_errors and len(pair_seen) == len(anchor_rows) * n_langs, "; ".join(cov_errors[:8]))
-    check("documents_equal_anchors_x_languages", len(doc_rows) == len(anchor_rows) * n_langs, f"docs={len(doc_rows)}, anchors={len(anchor_rows)}, langs={n_langs}")
+    if not cx_source:
+        for anchor_id in anchor_by_id:
+            got = per_anchor_langs.get(anchor_id, [])
+            if sorted(got) != sorted(langs) or len(got) != n_langs:
+                cov_errors.append(f"{anchor_id}: languages={got}")
+        extra_docs = sorted(set(per_anchor_langs) - set(anchor_by_id))
+        if extra_docs:
+            cov_errors.append(f"docs for unknown anchors: {extra_docs[:5]}")
+        check("all_languages_per_anchor", not cov_errors and len(pair_seen) == len(anchor_rows) * n_langs, "; ".join(cov_errors[:8]))
+        check("documents_equal_anchors_x_languages", len(doc_rows) == len(anchor_rows) * n_langs, f"docs={len(doc_rows)}, anchors={len(anchor_rows)}, langs={n_langs}")
     check("min_words_filter", all(int(d["stats"]["words"]) >= min_words_i for d in doc_rows if isinstance(d.get("stats"), dict) and "words" in d["stats"]), f"min_words={min_words_i}")
 
     # -- counts consistency ---------------------------------------------------------------------
     by_language = compute_language_stats(doc_rows, langs)
-    by_topic = compute_topic_stats(doc_rows, list((cfg.get("topics") or {}).keys()), selection.get("topic_quotas") or {}, n_langs)
+    by_topic = compute_topic_stats(doc_rows, list((cfg.get("topics") or {}).keys()), selection.get("topic_quotas") or {})
     totals = {"words": sum(int(d["stats"]["words"]) for d in doc_rows), "chars": sum(int(d["stats"]["chars"]) for d in doc_rows)}
     check("counts_anchors", counts.get("anchors") == len(anchor_rows), f"manifest={counts.get('anchors')!r}, actual={len(anchor_rows)}")
     check("counts_documents", counts.get("documents") == len(doc_rows), f"manifest={counts.get('documents')!r}, actual={len(doc_rows)}")
@@ -1756,10 +1799,11 @@ def validate_base_corpus(out_dir: str | Path, *, require_complete: bool = True) 
     check("by_language_stats", counts.get("by_language") == by_language, "manifest.counts.by_language does not match recomputed document stats")
     check("by_topic_stats", counts.get("by_topic") == by_topic, "manifest.counts.by_topic does not match recomputed document stats")
     check("totals", counts.get("totals") == totals, f"manifest={counts.get('totals')!r}, recomputed={totals!r}")
-    for lang, st in by_language.items():
-        if st["docs"] != len(anchor_rows) or st["anchors"] != len(anchor_rows):
-            check(f"language_coverage:{lang}", False, f"docs={st['docs']}, anchors={st['anchors']} (expected {len(anchor_rows)})")
-    check("all_languages_have_all_anchors", all(st["docs"] == len(anchor_rows) for st in by_language.values()), "not every language has one doc per anchor")
+    if not cx_source:
+        for lang, st in by_language.items():
+            if st["docs"] != len(anchor_rows) or st["anchors"] != len(anchor_rows):
+                check(f"language_coverage:{lang}", False, f"docs={st['docs']}, anchors={st['anchors']} (expected {len(anchor_rows)})")
+        check("all_languages_have_all_anchors", all(st["docs"] == len(anchor_rows) for st in by_language.values()), "not every language has one doc per anchor")
 
     # -- selection / attrition / completeness ---------------------------------------------------
     quotas = selection.get("topic_quotas") or {}
@@ -1767,8 +1811,15 @@ def validate_base_corpus(out_dir: str | Path, *, require_complete: bool = True) 
     selection_errors: list[str] = []
     if selection.get("pool_hash") != manifest.get("acquisition", {}).get("pool_hash"):
         selection_errors.append("pool_hash mismatch between selection and acquisition")
-    if len(selection.get("selected_anchors") or []) != len(anchor_rows):
+    if cx_source:
+        if selection.get("selected_anchors") != anchor_ids:
+            selection_errors.append("selected_anchors differs from anchor IDs/order")
+    elif len(selection.get("selected_anchors") or []) != len(anchor_rows):
         selection_errors.append("selected_anchors length mismatch")
+    if cx_source and (not isinstance(quotas, dict) or not quotas or quotas.keys() != by_topic.keys()
+                      or any(not _is_int(q) or q < by_topic[t]["anchors"] for t, q in quotas.items())
+                      or sum(quotas.values()) != target_anchors):
+        selection_errors.append("CX topic quotas do not cover requested and selected anchors")
     for t in quotas:
         actual_n = by_topic.get(t, {}).get("anchors", 0)
         if accepted_by_topic.get(t, 0) != actual_n:
@@ -1823,6 +1874,11 @@ def validate_base_corpus(out_dir: str | Path, *, require_complete: bool = True) 
             comp_errors.append(f"manifest.error set in complete run: {manifest.get('error')!r}")
         check("complete_targets_and_quotas", not comp_errors, "; ".join(comp_errors[:8]))
     remaining = selection.get("remaining_needed_by_topic")
+    if cx_source and not selection_errors:
+        observed_remaining = {t: q - by_topic[t]["anchors"] for t, q in quotas.items()}
+        check("cx_remaining_topics", remaining == observed_remaining
+              and isinstance(selection.get("unfilled_topics"), list)
+              and sorted(selection["unfilled_topics"]) == sorted(t for t, n in observed_remaining.items() if n))
     if complete:
         check("remaining_needed_zero", isinstance(remaining, dict) and all(v == 0 for v in remaining.values()), f"remaining_needed_by_topic={remaining!r}")
 
@@ -2201,7 +2257,7 @@ def run_base_corpus(
         }
         by_language = compute_language_stats(doc_rows, langs)
         topic_names = list(cfg["topics"].keys())
-        by_topic = compute_topic_stats(doc_rows, topic_names, quotas, n_langs)
+        by_topic = compute_topic_stats(doc_rows, topic_names, quotas)
         totals = {
             "words": sum(int(d["stats"]["words"]) for d in doc_rows),
             "chars": sum(int(d["stats"]["chars"]) for d in doc_rows),

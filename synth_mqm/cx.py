@@ -28,7 +28,7 @@ import requests
 
 API_URL = "https://en.wikipedia.org/w/api.php"
 DUMP_INDEX = "https://dumps.wikimedia.org/other/contenttranslation/"
-USER_AGENT = "synth-mqm-pilot/0.1 (research dataset pilot; local script)"
+USER_AGENT = "SynthMQM/0.1 (https://github.com/MohammadKhodadad/synth-mqm)"
 SENT_SPLIT = re.compile(r"(?<=[.!?…])[\"'»”’)\]]*\s+")
 
 
@@ -78,12 +78,17 @@ def fetch_published_translations(from_lang: str, to_lang: str, cache_path: Path 
                 "format": "json",
             },
         )
-        batch = data.get("result", {}).get("translations", [])
+        result = data.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("translations"), list):
+            raise ValueError("unexpected cxpublishedtranslations response")
+        batch = result["translations"]
         if not batch:
             break
         fresh = 0
         for t in batch:
-            tid = str(t.get("translationId"))
+            if not isinstance(t, dict) or not t.get("translationId"):
+                raise ValueError("missing translationId in cxpublishedtranslations response")
+            tid = str(t["translationId"])
             if tid not in seen:
                 seen.add(tid)
                 out.append(t)

@@ -1,0 +1,137 @@
+{
+  "name": "triplets-cx-1000",
+  "description": "1,000 distinct long English sources from the staged Wikimedia CX inventory, preferring wider verified target coverage. Human-only triplets; BETTER skipped.",
+  "seed": 13,
+  "languages": ["en", "fr", "de", "pt", "es", "zh", "ja", "ru"],
+  "acquisition": {
+    "source": "wikimedia_cx",
+    "cx_snapshot": "20261225",
+    "cx_jsonl": {
+      "fr": "data/cx_staging/processed/cx_en2fr_docs.jsonl",
+      "de": "data/cx_staging/processed/cx_en2de_docs.jsonl",
+      "pt": "data/cx_staging/processed/cx_en2pt_docs.jsonl",
+      "es": "data/cx_staging/processed/cx_en2es_docs.jsonl",
+      "zh": "data/cx_staging/processed/cx_en2zh_docs.jsonl",
+      "ja": "data/cx_staging/processed/cx_en2ja_docs.jsonl",
+      "ru": "data/cx_staging/processed/cx_en2ru_docs.jsonl"
+    },
+    "target_anchors": 1000,
+    "min_target_languages": 1,
+    "min_sections": 3,
+    "min_words": 200,
+    "max_words": 26000
+  },
+  "multi_perturbation": {
+    "enabled": true,
+    "ne_swap_policy": "strict_v1",
+    "text_policy": "strict_v1",
+    "ops": [
+      "char_typo", "word_drop", "word_swap", "punct_delete", "punct_add",
+      "sentence_delete", "sentence_duplicate", "sentence_truncate", "span_repeat",
+      "num_swap", "case_error", "ne_swap", "parenthetical_delete", "unrelated_insert"
+    ],
+    "seed": 13,
+    "strength_tiers": {
+      "sparse": {"errors": [1, 2], "count": 50000},
+      "medium": {"errors": [3, 4], "count": 20000, "distinct_sentences": true},
+      "heavy": {"errors": [5, 5], "count": 10000, "distinct_sentences": true}
+    }
+  },
+  "llm_perturbation": {
+    "enabled": true,
+    "base_tier": "human",
+    "ops": [
+      "negation", "antonym", "omit_ne", "plausible_insert", "mask_infill",
+      "unit_substitution", "modality_change", "num_swap"
+    ],
+    "seed": 13,
+    "verify": true,
+    "strength_tiers": {"sparse": {"edits": [1, 2], "count": 2500}},
+    "prompt_version": "v2"
+  },
+  "rtt_perturbation": {
+    "enabled": true,
+    "base_tier": "human",
+    "provider": "argos",
+    "selection": {
+      "distinct_paragraphs": true,
+      "risk_aware": true,
+      "min_sentences": 1,
+      "max_sentences": 10,
+      "density_tiers": {
+        "light": {"fraction": [0.02, 0.05], "count": 1},
+        "medium": {"fraction": [0.05, 0.1], "count": 1},
+        "heavy": {"fraction": [0.1, 0.2], "count": 1}
+      },
+      "seed": 13
+    },
+    "types": {
+      "multi_hop": {
+        "enabled": true, "type": "multi_hop", "hops": [3, 4],
+        "pivots": ["en", "fr", "de", "pt", "es", "zh", "ja", "ru"]
+      },
+      "low_resource": {
+        "enabled": true, "type": "low_resource", "count": 3, "hops": [1],
+        "pivots": ["hi", "sw", "bn", "id"]
+      }
+    },
+    "max_attempts_per_row": 24,
+    "min_levenshtein_ratio": 0.01,
+    "max_levenshtein_ratio": 0.35,
+    "min_word_length_ratio": 0.6,
+    "max_word_length_ratio": 1.7,
+    "seed": 13
+  },
+  "triplets": {
+    "source_roles": ["human"],
+    "positive_tiers": ["human"],
+    "exclude_noop_better": true,
+    "pairs_per_anchor": 1,
+    "negatives_per_positive": 3,
+    "multi_negatives_per_positive": 1,
+    "rtt_negatives_per_positive": 1,
+    "negative_ops": [
+      "char_typo", "word_drop", "word_swap", "punct_delete", "punct_add",
+      "sentence_delete", "sentence_duplicate", "sentence_truncate", "span_repeat",
+      "num_swap", "case_error", "ne_swap", "parenthetical_delete", "unrelated_insert"
+    ]
+  },
+  "evaluation": {
+    "sample_triplets": null,
+    "sample_direct_pairs": null,
+    "sample_seed": 13,
+    "stratify_by": ["source_role", "positive_tier", "negative_complexity", "target_lang",
+                    "perturbation_tier", "rtt_type", "rtt_density_tier"]
+  },
+  "llm": {
+    "backend": "openai",
+    "model": "gpt-6-luna",
+    "reasoning_effort": "low",
+    "concurrency": 6,
+    "replay_file": null,
+    "replay_provider": "replay",
+    "replay_model": "replay",
+    "improve_max_output_tokens": 8000,
+    "max_semantic_retries": 2
+  },
+  "pilot": {
+    "base_corpus_output_dir": "data/base_corpus/triplets-cx-1000",
+    "out_dir": "data/datasets/triplets-cx-1000",
+    "llm_max_cost_usd": 8.0,
+    "rtt_wall_time_cap_hours": 20.0,
+    "llm_max_output_tokens": 1024,
+    "skip_better": true,
+    "export_enabled": true
+  },
+  "paths": {
+    "log_dir": "data/cache/triplets-cx-1000/logs",
+    "checkpoint_dir": "data/cache/triplets-cx-1000/checkpoints",
+    "stage_checkpoint_dir": "data/cache/triplets-cx-1000/checkpoints/pipeline",
+    "runs_dir": "data/cache/triplets-cx-1000/runs",
+    "rtt_cache_dir": "data/cache/triplets-cx-1000/rtt",
+    "llm_cache_dir": "data/cache/triplets-cx-1000/llm",
+    "argos_packages_dir": "data/cache/argos/packages",
+    "exports_dir": "data/exports/triplets-cx-1000"
+  },
+  "logging": {"heartbeat_sec": 15.0}
+}

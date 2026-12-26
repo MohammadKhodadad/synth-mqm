@@ -10,28 +10,22 @@ from zipfile import ZipFile
 import pytest
 from minisbd import models
 
-from synth_mqm import argos_models, orchestrator
+from synth_mqm import argos_models, orchestrator, triplets
 
 ROOT = Path(__file__).resolve().parents[1]
 PILOT = ROOT / "configs" / "triplets-8lang-pilot1000.json"
 
 
-def test_real_pilot_preflight_covers_pivots_before_acquisition(tmp_path, monkeypatch):
+def test_pilot_preflight_covers_all_pivots(tmp_path, monkeypatch):
     translator = Mock()
     translator.prepare.side_effect = ValueError("missing model")
     monkeypatch.setattr(orchestrator, "ArgosTranslator", Mock(return_value=translator))
-    monkeypatch.setattr(orchestrator, "_stage_base", lambda *a, **kw: pytest.fail("unexpected acquisition"))
     packages = tmp_path / "custom"
     with pytest.raises(orchestrator.OrchestratorError, match="missing model"):
-        orchestrator.run_pipeline(
-            PILOT, repo_root=tmp_path, echo=False, start_ticker=False,
-            overrides={"argos_packages_dir": str(packages), "no_llm": True, "offline": True},
-        )
+        orchestrator._prepare_rtt(triplets.load_triplets_config(PILOT), packages, {"offline": True}, Mock())
     translator.prepare.assert_called_once_with(
         packages, set("en fr de es pt ja zh ru hi bn sw id".split()), offline=True,
     )
-    with pytest.raises(ValueError, match="live OpenAI"):
-        orchestrator.run_pipeline(PILOT, repo_root=tmp_path, overrides={"offline": True})
 
 
 def test_no_setup_for_disabled_zero_and_injected_translators(tmp_path, monkeypatch):

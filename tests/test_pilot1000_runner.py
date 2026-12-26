@@ -10,8 +10,11 @@ acquisition/LLM/RTT run is started.
 from __future__ import annotations
 
 import copy
+import gzip
 import hashlib
+import io
 import json
+import runpy
 import shutil
 import subprocess
 import sys
@@ -21,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 
 _TESTS_DIR = Path(__file__).resolve().parent
 if str(_TESTS_DIR) not in sys.path:
@@ -30,7 +34,7 @@ from test_llm_prompt_v2 import _V2FakeBackend  # noqa: E402
 from test_pilot_base import FakeWikiSession  # noqa: E402
 from test_rtt_perturbation import FakeRttTranslator  # noqa: E402
 
-from synth_mqm import base_corpus, orchestrator, triplets, wikipages  # noqa: E402
+from synth_mqm import base_corpus, cx, cx_snapshot, cx_training, orchestrator, pipeline_cli, wikipages  # noqa: E402
 from synth_mqm.llm import ChatResponse  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -99,6 +103,30 @@ def _make_base_session(titles: list[str] | None = None, langs: list[str] | None 
     return FakeWikiSession(langlinks, pages)
 
 
+def _cx_record(title: str, lang: str, index: int) -> dict[str, Any]:
+    from urllib.parse import quote
+
+    did = str(index * 10 + TINY_LANGS.index(lang))
+    target_title = f"{title} [{lang}]"
+    return {
+        "doc_id": did, "source_lang": "en", "target_lang": lang, "main_namespace": True,
+        "meta": {
+            "translationId": did, "sourceTitle": title, "sourceRevisionId": str(700000 + index),
+            "sourceURL": "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_")),
+            "targetTitle": target_title, "targetRevisionId": str(800000 + int(did)),
+            "targetURL": f"https://{lang}.wikipedia.org/wiki/" + quote(target_title.replace(" ", "_")),
+            "publishedDate": "20261220000000",
+        },
+        "sections": [
+            {"seq": i, "section_id": f"{lang}-{i}", "source": src, "target": target, "mt": "RAW MT"}
+            for i, (src, target) in enumerate(zip(
+                _prose(title, "en").split("\n\n"), _prose(title, lang).split("\n\n"), strict=True,
+            ))
+        ],
+        "source_text": "UNTRUSTED WHOLE SOURCE", "target_text": "UNTRUSTED WHOLE TARGET", "mt_text": "RAW MT",
+    }
+
+
 class _CachingCostedV2Backend(_V2FakeBackend):
     """Prompt-v2 fake backend with an in-memory response cache and per-live-call cost.
 
@@ -148,7 +176,6 @@ def _tiny_raw_config() -> dict[str, Any]:
             "per_topic": 1,
             "base_corpus_name": "tiny-base",
             "base_corpus_output_dir": "base",
-            "raw_cache_dir": "raw",
             "log_dir": "logs",
             "checkpoint_dir": "checkpoints",
             "stage_checkpoint_dir": "stage_ckpt",
@@ -167,13 +194,13 @@ def _tiny_raw_config() -> dict[str, Any]:
             "evaluation_hook": {"enabled": False},
         },
         "acquisition": {
-            "source": "wikipedia_pages",
+            "source": "wikimedia_cx",
             "titles": list(TITLES),
             "topics": {"Article One": "Alpha", "Article Two": "Beta"},
             "fallback_titles": [],
             "fetch_missing": True,
             "min_interval_sec": 0.0,
-            "min_words": 20,
+            "min_words": 100,
             "max_words": 5000,
             "target_anchors": 2,
             "per_topic": 1,
@@ -263,13 +290,21 @@ def _tiny_raw_config() -> dict[str, Any]:
 
 
 def _write_config(tmp_path: Path, raw: dict[str, Any], name: str = "config.json") -> Path:
+    raw = copy.deepcopy(raw)
+    acq = raw.get("acquisition") or {}
+    if acq.get("source") == "wikimedia_cx" and "cx_jsonl" not in acq:
+        acq["cx_jsonl"] = {}
+        for lang in TINY_LANGS[1:]:
+            path = tmp_path / f"en2{lang}.jsonl"
+            if not path.exists():
+                _write_rows(path, [_cx_record(title, lang, i) for i, title in enumerate(TITLES, 1)])
+            acq["cx_jsonl"][lang] = str(path)
     p = tmp_path / name
     p.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
     return p
 
 
 def _run(tmp_path: Path, cfg_path: Path, run_id: str, **overrides: Any) -> dict[str, Any]:
-    session = overrides.pop("base_session", None) or _make_base_session()
     backend = overrides.pop("llm_backend", None)
     if backend is None:
         backend = _CachingCostedV2Backend()
@@ -279,7 +314,7 @@ def _run(tmp_path: Path, cfg_path: Path, run_id: str, **overrides: Any) -> dict[
     ov = {"overwrite": False}
     ov.update(overrides)
     return orchestrator.run_pipeline(
-        cfg_path, run_id=run_id, overrides=ov, base_session=session, llm_backend=backend,
+        cfg_path, run_id=run_id, overrides=ov, llm_backend=backend,
         rtt_translator=translator, repo_root=tmp_path, echo=False, start_ticker=False,
     )
 
@@ -305,42 +340,14 @@ def _progress_records(tmp_path: Path, run_id: str) -> list[dict[str, Any]]:
 
 
 def test_master_config_is_self_contained_and_loads():
-    spec = orchestrator.load_orchestrator_config(REPO_ROOT / "configs" / "triplets-8lang-pilot1000.json", repo_root=REPO_ROOT)
+    spec = orchestrator.load_orchestrator_config(REPO_ROOT / "configs" / "triplets-cx-example.json", repo_root=REPO_ROOT)
     cfg, base, pilot = spec["cfg"], spec["base_cfg"], spec["pilot"]
-    # Existing triplets loader still accepts the config and preserves the extra blocks.
-    loaded = triplets.load_triplets_config(REPO_ROOT / "configs" / "triplets-8lang-pilot1000.json")
-    assert loaded["name"] == "triplets-8lang-pilot1000"
-    assert len(loaded["acquisition"]["titles"]) == 1500
-    # Derived base config equals the standalone base config's core settings (self-contained master).
-    standalone = base_corpus.load_base_config(REPO_ROOT / "configs" / "pilot1000.json")
-    for key in ("languages", "seed", "target_anchors", "per_topic", "topics", "seed_source"):
-        assert base[key] == standalone[key], key
-    for key in ("source", "fetch_missing", "min_words", "max_words", "min_interval_sec", "user_agent", "batched_langlinks"):
-        assert base["acquisition"][key] == standalone["acquisition"][key], key
-    assert base["target_anchors"] == 1000 and base["per_topic"] == 100
-    assert len(base["topics"]) == 10 and sum(len(v) for v in base["topics"].values()) == 1500
-    # Deterministic tiers / LLM v2 / RTT typed selection / human-only triplets.
-    assert cfg["multi_perturbation"]["strength_tiers"] == {
-        "sparse": {"errors": [1, 2], "count": 50000, "distinct_sentences": False},
-        "medium": {"errors": [3, 4], "count": 20000, "distinct_sentences": True},
-        "heavy": {"errors": [5, 5], "count": 10000, "distinct_sentences": True},
-    }
-    assert cfg["llm_perturbation"]["strength_tiers"] == {"sparse": {"edits": [1, 2], "count": 2500}}
-    assert cfg["llm_perturbation"]["prompt_version"] == "v2"
-    assert cfg["llm_perturbation"]["verify"] is True and cfg["llm_perturbation"]["base_tier"] == "human"
-    assert set(cfg["rtt_perturbation"]["types"]) == {"multi_hop", "low_resource"}
-    assert cfg["rtt_perturbation"]["max_attempts_per_row"] == 24
+    assert base["acquisition"]["source"] == "wikimedia_cx"
+    assert set(base["acquisition"]["cx_jsonl"]) == set(cfg["languages"]) - {"en"}
     assert cfg["triplets"]["source_roles"] == ["human"] and cfg["triplets"]["positive_tiers"] == ["human"]
-    assert pilot["llm_budget_cap_usd"] == 8.0
-    assert pilot["rtt_cap_hours"] == 20.0
     assert pilot["skip_better"] is True
-    assert pilot["out_dir"] == "data/datasets/triplets-8lang-pilot1000"
-    paths = orchestrator.resolve_run_paths(spec, repo_root=REPO_ROOT, run_id="example-run", overrides={})
-    assert paths["base_out_dir"] == (REPO_ROOT / "data" / "base_corpus" / "pilot1000").resolve()
-    assert paths["out_dir"] == (REPO_ROOT / "data" / "datasets" / "triplets-8lang-pilot1000").resolve()
-    assert paths["run_log_dir"] == (REPO_ROOT / "data" / "cache" / "pilot1000" / "logs" / "example-run").resolve()
-    # Standalone base config still loads unchanged.
-    assert base_corpus.load_base_config(REPO_ROOT / "configs" / "pilot1000.json")["target_anchors"] == 1000
+    with pytest.raises(ValueError, match="linked Wikipedia articles are not CX"):
+        orchestrator.load_orchestrator_config(REPO_ROOT / "configs" / "triplets-8lang-pilot1000.json")
 
 
 def test_orchestrator_config_validation_rejects_unsupported_settings(tmp_path):
@@ -382,7 +389,7 @@ def test_orchestrator_config_validation_rejects_unsupported_settings(tmp_path):
     bad_path = _write_config(tmp_path, bad, "uncapped.json")
     with pytest.raises(ValueError, match="hard cost cap"):
         orchestrator.run_pipeline(
-            bad_path, run_id="uncapped", overrides={}, base_session=_make_base_session(),
+            bad_path, run_id="uncapped", overrides={},
             llm_backend=_CachingCostedV2Backend(), rtt_translator=FakeRttTranslator(include_low_resource=True),
             repo_root=tmp_path, echo=False, start_ticker=False,
         )
@@ -763,26 +770,17 @@ def test_count_change_extension_semantics_and_output_protection(tmp_path):
 
 @pytest.mark.parametrize("launcher", [[REPO_ROOT / "main.py", "base"], [REPO_ROOT / "scripts" / "run_pilot_base.py"]])
 def test_base_cli_offline_from_other_directory(tmp_path, launcher):
-    cfg_path = _write_config(tmp_path, _tiny_raw_config())
-    cfg = orchestrator.load_orchestrator_config(cfg_path, repo_root=tmp_path)["base_cfg"]
-    _write_config(tmp_path, cfg, "base.json")
-    seed = base_corpus.run_base_corpus(
-        cfg, root=tmp_path, raw_cache_dir=tmp_path / "raw", session=_make_base_session(),
-        echo=False, start_ticker=False, run_id="preseed",
-    )
-    assert seed["complete"]
-    cmd = [sys.executable, *launcher, "--offline", "--quiet", "--config"]
+    _write_config(tmp_path, _tiny_raw_config())
+    cmd = [sys.executable, *launcher, "--offline", "--config"]
     bad = subprocess.run([*cmd, "absent.json"], cwd=tmp_path, capture_output=True, text=True, timeout=60)
-    assert bad.returncode == 2 and "[pilot100] ERROR:" in bad.stderr
+    assert bad.returncode == 2 and "[cx-base] ERROR:" in bad.stderr
     proc = subprocess.run(
-        [*cmd, "base.json", "--raw-cache-dir", "raw", "--out-dir", "cached", "--log-dir", "cached-logs",
-         "--checkpoint-dir", "cached-checkpoints", "--run-id", "cached-run"],
+        [*cmd, "config.json", "--out-dir", "cached"],
         cwd=tmp_path, capture_output=True, text=True, timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
-    assert "[pilot100] FINAL status=complete" in proc.stdout
-    assert "cost_usd=0.0 llm_calls=0" in proc.stdout
-    assert (tmp_path / "cached" / "documents.jsonl").read_bytes() == (Path(seed["output_dir"]) / "documents.jsonl").read_bytes()
+    assert "[cx-base] FINAL status=complete anchors=2 docs=6" in proc.stdout
+    assert base_corpus.validate_base_corpus(tmp_path / "cached")["ok"]
 
 
 @pytest.mark.parametrize("launcher", [REPO_ROOT / "main.py", REPO_ROOT / "scripts" / "run_pipeline.py"])
@@ -792,17 +790,12 @@ def test_cli_offline_run_with_preseeded_base_reuses_base_and_skips_better(tmp_pa
     raw["rtt_perturbation"]["enabled"] = False
     cfg_path = _write_config(tmp_path, raw, "cfg_cli.json")
     spec = orchestrator.load_orchestrator_config(cfg_path, repo_root=tmp_path)
-    base_res = base_corpus.run_base_corpus(
-        spec["base_cfg"], root=tmp_path, output_dir=tmp_path / "base", raw_cache_dir=tmp_path / "raw",
-        log_dir=tmp_path / "logs_base", checkpoint_dir=tmp_path / "checkpoints",
-        session=_make_base_session(), offline=False, echo=False, start_ticker=False, run_id="preseed",
-    )
-    assert base_res["complete"] and base_res["validation"]["ok"]
+    cx_training.write_or_reuse(tmp_path / "base", spec["base_cfg"], orchestrator.select_cx_base(spec, tmp_path))
     args = [
         sys.executable, str(launcher),
         "--config", str(cfg_path), "--run-id", "cli-run", "--no-llm",
         "--out-dir", str(tmp_path / "out_cli"), "--base-out-dir", str(tmp_path / "base"),
-        "--raw-cache-dir", str(tmp_path / "raw"), "--log-dir", str(tmp_path / "logs_cli"),
+        "--log-dir", str(tmp_path / "logs_cli"),
         "--checkpoint-dir", str(tmp_path / "checkpoints"),
         "--stage-checkpoint-dir", str(tmp_path / "stage_ckpt_cli"),
         "--run-dir", str(tmp_path / "runs_cli" / "cli-run"),
@@ -843,6 +836,147 @@ def test_cli_offline_run_with_preseeded_base_reuses_base_and_skips_better(tmp_pa
     cli_run_start = next(r for r in cli_prog if r["stage"] == "pipeline" and r["event"] == "run_start")
     assert cli_run_start["heartbeat_sec"] == 0.25
     assert (tmp_path / "exports_cli" / "out_cli.zip").exists()
+
+
+def _snapshot_config(tmp_path):
+    raw = _tiny_raw_config()
+    raw["languages"].append("es")
+    raw["rtt_perturbation"]["enabled"] = False
+    raw["acquisition"].update(
+        cx_snapshot="20261225",
+        cx_jsonl={"fr": "staging/fr.jsonl", "de": "staging/de.jsonl", "es": None},
+    )
+    cache = tmp_path / "staging" / "de.jsonl"
+    cache.parent.mkdir()
+    _write_rows(cache, [_cx_record(title, "de", i) for i, title in enumerate(TITLES, 1)])
+    return _write_config(tmp_path, raw)
+
+
+def _run_main(monkeypatch, tmp_path, args):
+    monkeypatch.setattr(pipeline_cli, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(REPO_ROOT / "main.py"), *args])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(REPO_ROOT / "main.py"), run_name="__main__")
+    return exc.value.code
+
+
+def _http_response(status, url, body=b""):
+    response = requests.Response()
+    response.status_code = status
+    response.url = url
+    response.raw = io.BytesIO(body)
+    return response
+
+
+def test_main_stages_missing_cx_then_runs_pipeline_and_reuses_cache(tmp_path, monkeypatch):
+    cfg = _snapshot_config(tmp_path)
+    docs = [_cx_record(title, "fr", i) for i, title in enumerate(TITLES, 1)]
+    # Interleave translations and cross read boundaries; native ordering and metadata must survive.
+    sections = [
+        {"id": f"{doc['doc_id']}/{s['section_id']}", "sourceLanguage": "en", "targetLanguage": "fr",
+         "source": {"content": s["source"]}, "target": {"content": s["target"]}}
+        for pair in zip(*(doc["sections"] for doc in docs), strict=True)
+        for doc, s in zip(docs, pair, strict=True)
+    ]
+    metadata = [
+        {**d["meta"], "sourceURL": d["meta"]["sourceURL"][6:], "targetURL": d["meta"]["targetURL"][6:]}
+        for d in docs
+    ]
+    monkeypatch.setattr(cx_snapshot, "_CHUNK", 113)
+    monkeypatch.setattr(cx_snapshot.time, "sleep", lambda _: None)
+    pair_url = f"{cx.DUMP_INDEX}20261225/cx-corpora.en2fr.text.json.gz"
+    calls = []
+
+    def get(session, url, **kwargs):
+        calls.append(url)
+        assert "github.com/MohammadKhodadad/synth-mqm" in session.headers["User-Agent"]
+        if url == pair_url:
+            if len(calls) == 1:
+                return _http_response(503, url)
+            return _http_response(200, url, gzip.compress(json.dumps(sections, ensure_ascii=False).encode("utf-8")))
+        assert url == cx.API_URL and kwargs["params"]["list"] == "cxpublishedtranslations"
+        assert (kwargs["params"]["from"], kwargs["params"]["to"]) == ("en", "fr")
+        return _http_response(200, url, json.dumps({"result": {"translations": metadata}}).encode("utf-8"))
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    cache = tmp_path / "staging" / "de.jsonl"
+    original = cache.read_bytes()
+    args = ["--config", str(cfg), "--run-id", "snapshot-run", "--no-llm", "--quiet", "--progress-tick-seconds", "0"]
+    assert _run_main(monkeypatch, tmp_path, args) == 0
+    assert calls == [pair_url, pair_url, cx.API_URL]
+    assert orchestrator.validate_pilot_output(tmp_path / "out") == []
+    staged = _jsonl(tmp_path / "staging" / "fr.jsonl")
+    assert [d["doc_id"] for d in staged] == [d["doc_id"] for d in docs]
+    assert [d["meta"]["sourceRevisionId"] for d in staged] == [d["meta"]["sourceRevisionId"] for d in docs]
+    assert [[s["section_id"] for s in d["sections"]] for d in staged] == [
+        [s["section_id"] for s in d["sections"]] for d in docs
+    ]
+
+    monkeypatch.setattr(requests.Session, "get", lambda *a, **kw: pytest.fail("must reuse staged CX"))
+    assert _run_main(monkeypatch, tmp_path, [*args, "--offline", "--rebuild-base"]) == 0
+    assert _jsonl(tmp_path / "staging" / "fr.jsonl") == staged
+    assert cache.read_bytes() == original
+    assert sorted(p.name for p in cache.parent.iterdir()) == ["de.jsonl", "fr.jsonl"]
+
+
+@pytest.mark.parametrize("base_only", [False, True])
+def test_main_offline_rejects_missing_pinned_input(tmp_path, monkeypatch, capsys, base_only):
+    cfg = _snapshot_config(tmp_path)
+    monkeypatch.setattr(requests.Session, "get", lambda *a, **kw: pytest.fail("offline must not fetch"))
+    prefix = ["base"] if base_only else ["--no-llm"]
+    assert _run_main(monkeypatch, tmp_path, [*prefix, "--config", str(cfg), "--offline"]) == 2
+    assert "--offline requires existing local CX JSONLs; missing fr:" in capsys.readouterr().err
+    assert not (tmp_path / "staging" / "fr.jsonl").exists()
+    assert not (tmp_path / "base").exists()
+
+
+@pytest.mark.parametrize("snapshot", [None, "20260230"])
+def test_base_download_requires_valid_snapshot_opt_in(tmp_path, monkeypatch, capsys, snapshot):
+    cfg = _snapshot_config(tmp_path)
+    raw = json.loads(cfg.read_text(encoding="utf-8"))
+    if snapshot is None:
+        del raw["acquisition"]["cx_snapshot"]
+    else:
+        raw["acquisition"]["cx_snapshot"] = snapshot
+    cfg.write_text(json.dumps(raw), encoding="utf-8")
+    monkeypatch.setattr(requests.Session, "get", lambda *a, **kw: pytest.fail("must reject before fetching"))
+    assert _run_main(monkeypatch, tmp_path, ["base", "--config", str(cfg)]) == 2
+    reason = "is not set" if snapshot is None else "must be a pinned Wikimedia dump date"
+    assert f"acquisition.cx_snapshot {reason}" in capsys.readouterr().err
+    assert not (tmp_path / "staging" / "fr.jsonl").exists()
+
+
+@pytest.mark.parametrize("relative_path", ["base/native.jsonl", "logs/collision/progress.jsonl", "exports"])
+def test_main_rejects_missing_input_overlapping_output_before_fetch(tmp_path, monkeypatch, capsys, relative_path):
+    cfg = _snapshot_config(tmp_path)
+    raw = json.loads(cfg.read_text(encoding="utf-8"))
+    raw["acquisition"]["cx_jsonl"]["fr"] = relative_path
+    cfg.write_text(json.dumps(raw), encoding="utf-8")
+    monkeypatch.setattr(requests.Session, "get", lambda *a, **kw: pytest.fail("must reject before fetching"))
+    assert _run_main(monkeypatch, tmp_path, [
+        "--config", str(cfg), "--no-llm", "--run-id", "collision", "--overwrite", "--rebuild-base",
+    ]) == 2
+    assert "overlaps a pipeline output path" in capsys.readouterr().err
+    assert not (tmp_path / relative_path).exists()
+    assert not (tmp_path / "logs").exists()
+
+
+def test_snapshot_does_not_publish_malformed_aggregate_fallback(tmp_path, monkeypatch):
+    calls = []
+
+    def get(session, url, **kwargs):
+        calls.append(url.rsplit("/", 1)[-1])
+        if url.endswith("en2fr.text.json.gz"):
+            return _http_response(404, url)
+        return _http_response(200, url, gzip.compress(b"[{},]"))
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    monkeypatch.setattr(cx, "fetch_published_translations", lambda *_: [])
+    dest = tmp_path / "native.jsonl"
+    with pytest.raises(ValueError, match="expected a CX dump record object"):
+        cx_snapshot.prepare("fr", "20261225", dest)
+    assert calls == ["cx-corpora.en2fr.text.json.gz", "cx-corpora._2_.text.json.gz"]
+    assert not list(tmp_path.iterdir())
 
 
 def test_validate_pilot_output_detects_tampering(tmp_path):
@@ -1182,8 +1316,6 @@ def test_heartbeat_override_and_single_progress_writer(tmp_path, monkeypatch):
     cfg_path = _write_config(tmp_path, raw, "hb.json")
     res = _run(tmp_path, cfg_path, "hb-run", heartbeat_sec=0.5)
     assert res["ok"]
-    base_man = json.loads((tmp_path / "base" / "manifest.json").read_text(encoding="utf-8"))
-    assert base_man["run"]["heartbeat_sec"] == 0.5
     out = Path(res["out_dir"])
     man = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     assert man["pilot"]["heartbeat_sec"] == 0.5
@@ -1198,26 +1330,337 @@ def test_refresh_pages_does_not_bypass_incompatible_base_conflict(tmp_path):
     raw = _tiny_raw_config()
     cfg_path = _write_config(tmp_path, raw, "cfg_base20.json")
     spec = orchestrator.load_orchestrator_config(cfg_path, repo_root=tmp_path)
-    seed_res = base_corpus.run_base_corpus(
-        spec["base_cfg"], root=tmp_path, output_dir=tmp_path / "base", raw_cache_dir=tmp_path / "raw",
-        log_dir=tmp_path / "logs_base", checkpoint_dir=tmp_path / "checkpoints",
-        session=_make_base_session(), offline=False, echo=False, start_ticker=False, run_id="seed",
-    )
-    assert seed_res["complete"]
+    cx_training.write_or_reuse(tmp_path / "base", spec["base_cfg"], orchestrator.select_cx_base(spec, tmp_path))
     before = _tree_hashes(tmp_path / "base")
     raw2 = copy.deepcopy(raw)
-    raw2["acquisition"]["min_words"] = 21
+    raw2["acquisition"]["min_words"] = 101
     cfg2 = _write_config(tmp_path, raw2, "cfg_min21.json")
-    with pytest.raises(orchestrator.OutputConflictError, match="overwrite"):
+    with pytest.raises(orchestrator.OrchestratorError, match="overwrite"):
         _run(tmp_path, cfg2, "refresh-conflict", refresh_pages=True)
     assert _tree_hashes(tmp_path / "base") == before
     assert not (tmp_path / "out").exists()
     res = _run(tmp_path, cfg2, "refresh-conflict", refresh_pages=True, overwrite=True)
     assert res["ok"]
     bm = json.loads((tmp_path / "base" / "manifest.json").read_text(encoding="utf-8"))
-    assert bm["config"]["acquisition"]["min_words"] == 21
+    assert bm["config"]["acquisition"]["min_words"] == 101
     assert bm["counts"]["anchors"] == 2
     assert orchestrator.validate_pilot_output(Path(res["out_dir"])) == []
+
+
+def test_former_linked_page_base_is_never_reused_or_replaced(tmp_path, monkeypatch):
+    cfg_path = _write_config(tmp_path, _tiny_raw_config())
+    spec = orchestrator.load_orchestrator_config(cfg_path, repo_root=tmp_path)
+    legacy_cfg = {**spec["base_cfg"], "acquisition": {"min_words": 20, "min_interval_sec": 0}}
+    out = tmp_path / "base"
+    legacy = base_corpus.run_base_corpus(
+        base_corpus.validate_base_config(legacy_cfg), root=tmp_path, output_dir=out, session=_make_base_session(),
+        echo=False, start_ticker=False,
+    )
+    assert legacy["validation"]["ok"]
+    before = _tree_hashes(out)
+    monkeypatch.setattr(orchestrator, "_prepare_rtt", lambda *a: pytest.fail("must reject before model setup"))
+    with pytest.raises(orchestrator.OrchestratorError, match="not a recognized CX training base"):
+        _run(tmp_path, cfg_path, "legacy", refresh_pages=True, overwrite=True)
+    assert _tree_hashes(out) == before
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("mismatch", [
+    "revision", "content", "order", "boundaries", "target_missing", "malformed", "short", "language", "copied", "sections",
+])
+def test_cx_strict_join_excludes_incompatible_native_rows(tmp_path, monkeypatch, mismatch):
+    raw = _tiny_raw_config()
+    raw["acquisition"]["min_target_languages"] = 2
+    cfg_path = _write_config(tmp_path, raw)
+    path = tmp_path / "en2de.jsonl"
+    first, second = _jsonl(path)
+    sections = first["sections"]
+    if mismatch == "revision":
+        first["meta"]["sourceRevisionId"] = "900000"
+    elif mismatch == "content":
+        sections[0]["source"] = sections[0]["source"].replace("Oxford", "London")
+    elif mismatch == "order":
+        sections[0]["seq"], sections[1]["seq"] = 1, 0
+    elif mismatch == "boundaries":
+        words = sections[0]["source"].split()
+        sections[0]["source"] = " ".join(words[:-1])
+        sections[1]["source"] = words[-1] + " " + sections[1]["source"]
+    elif mismatch == "target_missing":
+        sections[0]["target"] = ""
+    elif mismatch == "malformed":
+        first["meta"]["targetURL"] = "https://de.wikipedia.org.evil.invalid/wiki/Article_One"
+    elif mismatch == "short":
+        for section in sections:
+            section["target"] = "Kurz."
+    elif mismatch == "copied":
+        for section in sections:
+            section["target"] = section["source"].upper()
+    elif mismatch == "sections":
+        sections[0]["source"] = " ".join(s["source"] for s in sections)
+        sections[0]["target"] = " ".join(s["target"] for s in sections)
+        del sections[1:]
+    else:
+        first = _cx_record(TITLES[0], "fr", 1)
+    _write_rows(path, [first, second])
+    monkeypatch.setattr(orchestrator, "_prepare_rtt", lambda *a: pytest.fail("must reject before model setup"))
+    with pytest.raises(orchestrator.OrchestratorError, match=r"CX base shortfall: 1/2.*at least 2 verified"):
+        _run(tmp_path, cfg_path, "shortfall")
+    assert not (tmp_path / "base").exists()
+    assert not (tmp_path / "out").exists()
+
+
+def test_cx_requires_files_for_exact_target_language_set(tmp_path):
+    cfg_path = _write_config(tmp_path, _tiny_raw_config())
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    del raw["acquisition"]["cx_jsonl"]["de"]
+    with pytest.raises(ValueError, match="acquisition.cx_jsonl must map exactly"):
+        orchestrator.load_orchestrator_config(_write_config(tmp_path, raw))
+    cfg_path = _write_config(tmp_path, _tiny_raw_config())
+    (tmp_path / "en2de.jsonl").unlink()
+    with pytest.raises(ValueError, match="cannot read local CX JSONL for de"):
+        _run(tmp_path, cfg_path, "missing-file")
+
+
+def test_cx_inventory_prefers_wide_coverage_and_samples_present_pairs(tmp_path):
+    raw = _tiny_raw_config()
+    acq = raw["acquisition"]
+    for key in ("titles", "topics", "per_topic"):
+        acq.pop(key, None)
+    raw["pilot"].pop("per_topic", None)
+    raw["triplets"]["pairs_per_anchor"] = 4
+    cfg_path = _write_config(tmp_path, raw)
+    fr_path = tmp_path / "en2fr.jsonl"
+    first, second = _jsonl(fr_path)
+    assert first["meta"]["sourceTitle"] == TITLES[0]
+    _write_rows(fr_path, [second])
+    out = Path(_run(tmp_path, cfg_path, "variable-cx", no_llm=True)["out_dir"])
+    assert orchestrator.validate_pilot_output(out) == []
+    anchors = _jsonl(out / "anchors.jsonl")
+    assert [a["source_title"] for a in anchors] == list(reversed(TITLES))
+    assert [a["languages"] for a in anchors] == [TINY_LANGS, ["en", "de"]]
+    assert anchors[1]["missing_languages"] == ["fr"]
+    assert next(d["cx"]["target_lang"] for d in _jsonl(out / "documents.jsonl")
+                if d["doc_id"] == f"{anchors[1]['anchor_id']}:en") == "de"
+    manifest_path = out / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["counts"]["total_documents"] == 5
+    assert manifest["acquisition"]["coverage"]["target_languages_per_anchor"] == {"1": 1, "2": 1}
+    assert len(manifest["sampling"]["pairs"]) == 6
+    assert {(p["source_lang"], p["target_lang"]) for p in manifest["sampling"]["pairs"]
+            if p["anchor_id"] == anchors[1]["anchor_id"]} == {("en", "de"), ("de", "en")}
+    assert base_corpus.validate_base_corpus(tmp_path / "base")["ok"]
+
+    # A rehashed anchor file cannot claim a language that was not materialized.
+    anchors[1]["missing_languages"] = []
+    _write_rows(out / "anchors.jsonl", anchors)
+    _update_manifest_file_entry(out, "anchors.jsonl")
+    assert any("anchor language coverage mismatch" in e for e in orchestrator.validate_pilot_output(out))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["sampling"]["pairs"][-1]["source_lang"] = "fr"
+    manifest["acquisition"]["cx_inputs"]["de"] = {"status": "absent"}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    errors = orchestrator.validate_pilot_output(out)
+    assert any("outside declared coverage" in e for e in errors)
+    assert any("sampling claims differ" in e for e in errors)
+
+
+def test_cx_preflight_reports_shortfall_with_explicitly_absent_input(tmp_path, monkeypatch):
+    raw = _tiny_raw_config()
+    cfg_path = _write_config(tmp_path, raw)
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw["acquisition"]["cx_jsonl"]["fr"] = None
+    de = tmp_path / "en2de.jsonl"
+    _write_rows(de, _jsonl(de)[:1])
+    cfg_path = _write_config(tmp_path, raw)
+    monkeypatch.setattr(pipeline_cli, "REPO_ROOT", tmp_path)
+    out = tmp_path / "preflight"
+    assert pipeline_cli.base_main(["--config", str(cfg_path), "--out-dir", str(out), "--allow-shortfall"]) == 2
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "incomplete"
+    assert manifest["counts"]["anchors"] == 1
+    assert manifest["acquisition"]["inputs"]["fr"] == {"status": "absent"}
+    assert manifest["acquisition"]["coverage"]["by_language"]["fr"]["docs"] == 0
+    assert manifest["cost_usd"] == 0
+    assert "| de | staged | 1 | 1 | 1 |" in (out / "REPORT.md").read_text(encoding="utf-8")
+    assert base_corpus.validate_base_corpus(out, require_complete=False)["ok"]
+    assert not base_corpus.validate_base_corpus(out)["ok"]
+
+
+def test_cx_selection_rebuilds_ordered_sections_and_rejects_rehashed_tampering(tmp_path, monkeypatch):
+    cfg_path = _write_config(tmp_path, _tiny_raw_config())
+    path = tmp_path / "en2de.jsonl"
+    first, second = _jsonl(path)
+    first["meta"]["sourceTitle"] = "Historical source title"
+    first["meta"]["sourceURL"] = "https://en.wikipedia.org/wiki/Historical_source_title"
+    first["sections"][0]["source"] = "\t" + first["sections"][0]["source"].replace(" ", "   ") + "\n"
+    first["sections"].reverse()
+    first["sections"].append({"seq": 6, "section_id": "blank", "source": " ", "target": ""})
+    decoy = copy.deepcopy(first)
+    decoy["doc_id"] = decoy["meta"]["translationId"] = "1000"
+    decoy["sections"][0]["target"] = "This translation must not win."
+    _write_rows(path, [decoy, second, first])
+    spec = orchestrator.load_orchestrator_config(cfg_path)
+    selected = orchestrator.select_cx_base(spec, tmp_path)
+    out = tmp_path / "base"
+    _, sha, reused = cx_training.write_or_reuse(out, spec["base_cfg"], selected)
+    assert not reused
+    assert cx_training.write_or_reuse(out, spec["base_cfg"], selected)[1:] == (sha, True)
+    docs = _jsonl(out / "documents.jsonl")
+    for d in docs:
+        assert d["text"] == _prose(d["source_title"], d["lang"])
+        assert len(d["cx"]["section_ids"]) == 6
+    assert docs[2]["cx"]["translationId"] == first["doc_id"]
+    docs[2]["text"] = docs[2]["text"].replace("Oxford", "London")
+    _write_rows(out / "documents.jsonl", docs)
+    _update_manifest_file_entry(out, "documents.jsonl")
+    monkeypatch.setattr(orchestrator, "_prepare_rtt", lambda *a: pytest.fail("must reject before model setup"))
+    with pytest.raises(orchestrator.OrchestratorError, match="failed reconstruction/integrity checks"):
+        _run(tmp_path, cfg_path, "tampered")
+    assert not (tmp_path / "out").exists()
+
+
+def test_cx_validator_rejects_stripped_provenance_at_any_runner_version(tmp_path):
+    config = _write_config(tmp_path, _tiny_raw_config())
+    out = Path(_run(tmp_path, config, "strip-cx", no_llm=True)["out_dir"])
+    for rel in ("documents.jsonl", "subsets/document_groups.jsonl", "candidates.jsonl", "subsets/positive.jsonl"):
+        rows = _jsonl(out / rel)
+        for row in rows:
+            row.pop("cx", None)
+            if row.get("candidate_kind") == "human":
+                row["provenance"].pop("cx")
+                row["provenance"]["source"] = "wikipedia_pages"
+        _write_rows(out / rel, rows)
+        _update_manifest_file_entry(out, rel)
+    manifest_path = out / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for key in ("source", "alignment", "cx_inputs"):
+        del manifest["acquisition"][key]
+    for version in (1, 2, 3, 999):
+        manifest["runner"]["schema_version"] = version
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        errors = orchestrator.validate_pilot_output(out)
+        assert any("strict Wikimedia CX alignment" in e for e in errors)
+        assert any("invalid CX provenance" in e for e in errors)
+        assert any("CX candidate provenance differs" in e for e in errors)
+        assert any("runner.schema_version" in e for e in errors) == (version != 3)
+
+
+def test_cx_validator_checks_length_and_anchor_quotas(tmp_path):
+    config = _write_config(tmp_path, _tiny_raw_config())
+    out = Path(_run(tmp_path, config, "cx-quotas", no_llm=True)["out_dir"])
+    manifest_path = out / "manifest.json"
+    original = json.loads(manifest_path.read_text(encoding="utf-8"))
+    cases = (
+        ({"min_words": 5001}, {}, "invalid CX length bounds"),
+        ({"min_words": 4000}, {}, "word count outside CX acquisition bounds"),
+        ({}, {"target_anchors": 3}, "target_anchors must match"),
+        ({}, {"topic_quotas": {"Alpha": 2, "Beta": 0}}, "topic_quotas must match"),
+    )
+    for acq, base, expected in cases:
+        manifest = copy.deepcopy(original)
+        manifest["acquisition"].update(acq)
+        manifest["acquisition"]["base_corpus"].update(base)
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        assert any(expected in e for e in orchestrator.validate_pilot_output(out))
+
+
+def test_cx_metadata_change_invalidates_negative_checkpoints(tmp_path):
+    config = _write_config(tmp_path, _tiny_raw_config())
+    backend = _CachingCostedV2Backend()
+    initial = _run(tmp_path, config, "cx-metadata", llm_backend=backend)
+    out = Path(initial["out_dir"])
+    old_rows = _jsonl(out / "candidates.jsonl")
+    old_progress = _progress_records(tmp_path, "cx-metadata")
+    native = tmp_path / "en2de.jsonl"
+    records = _jsonl(native)
+    for row in records:
+        meta = row["meta"]
+        meta["targetRevisionId"] = str(int(meta["targetRevisionId"]) + 100)
+        meta["publishedDate"] = "20261221000000"
+    _write_rows(native, records)
+    updated = _run(tmp_path, config, "cx-metadata", overwrite=True, llm_backend=backend)
+    assert not updated["base_reused"]
+    assert orchestrator.validate_pilot_output(out) == []
+    new_rows = {r["record_id"]: r for r in _jsonl(out / "candidates.jsonl")}
+    german_negatives = [r for r in old_rows if r["lang"] == "de" and r["candidate_kind"] != "human"]
+    assert german_negatives
+    for old in german_negatives:
+        new = new_rows[old["record_id"]]
+        assert new["candidate_text"] == old["candidate_text"]
+        assert new["revision_id"] == old["revision_id"] + 100
+        assert new["timestamp"] == "2026-12-21T00:00:00Z"
+    new_progress = _progress_records(tmp_path, "cx-metadata")[len(old_progress):]
+    before = {r["stage"]: r["deps_hash"] for r in old_progress if r["event"] == "checkpoint_ready"}
+    after = {r["stage"]: r["deps_hash"] for r in new_progress if r["event"] == "checkpoint_ready"}
+    assert set(before) == set(after) == {"deterministic", "llm", "rtt"}
+    assert all(before[stage] != after[stage] for stage in before)
+
+
+@pytest.mark.parametrize("relative_path", ["out/native/en2de.jsonl", "base/documents.jsonl", "exports/out.zip.sha256"])
+def test_cx_inputs_cannot_overlap_overwritten_outputs(tmp_path, relative_path, monkeypatch):
+    config = _write_config(tmp_path, _tiny_raw_config())
+    manifest = json.loads(config.read_text(encoding="utf-8"))
+    native = tmp_path / relative_path
+    native.parent.mkdir(parents=True)
+    content = (tmp_path / "en2de.jsonl").read_bytes()
+    native.write_bytes(content)
+    manifest["acquisition"]["cx_jsonl"]["de"] = relative_path
+    config.write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setattr(orchestrator, "_stage_base", lambda *a, **kw: pytest.fail("must reject before stages"))
+    with pytest.raises(ValueError, match="overlaps a pipeline output path"):
+        _run(tmp_path, config, "cx-output-collision", overwrite=True)
+    assert native.read_bytes() == content
+    assert not (tmp_path / "logs").exists()
+
+
+@pytest.mark.parametrize("target_name", ["out.zip", "out.zip.sha256"])
+def test_export_targets_cannot_be_directories(tmp_path, target_name, monkeypatch):
+    config = _write_config(tmp_path, _tiny_raw_config())
+    cfg = json.loads(config.read_text(encoding="utf-8"))
+    target = tmp_path / "exports" / target_name
+    target.mkdir(parents=True)
+    native = target / "en2de.jsonl"
+    content = (tmp_path / native.name).read_bytes()
+    native.write_bytes(content)
+    cfg["acquisition"]["cx_jsonl"]["de"] = str(native)
+    config.write_text(json.dumps(cfg), encoding="utf-8")
+    monkeypatch.setattr(orchestrator, "_stage_base", lambda *a, **kw: pytest.fail("must reject before stages"))
+
+    with pytest.raises(ValueError, match=r"export target .* is a directory"):
+        _run(tmp_path, config, "cx-export-directory", overwrite=True)
+
+    assert native.read_bytes() == content
+    assert not (tmp_path / "logs").exists()
+
+
+def test_export_target_cannot_contain_a_planned_output_directory(tmp_path, monkeypatch):
+    config = _write_config(tmp_path, _tiny_raw_config())
+    target = tmp_path / "exports" / "out.zip"
+    monkeypatch.setattr(orchestrator, "_stage_base", lambda *a, **kw: pytest.fail("must reject before stages"))
+
+    with pytest.raises(ValueError, match="would contain a pipeline output directory"):
+        _run(tmp_path, config, "cx-export-directory", overwrite=True, run_log_dir=target / "logs")
+
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("sink", ["progress.jsonl", "console.log", "stages/build.jsonl", "stages/rtt.jsonl"])
+def test_cx_inputs_cannot_be_hard_linked_to_logs(tmp_path, sink, monkeypatch):
+    config = _write_config(tmp_path, _tiny_raw_config())
+    native = tmp_path / "en2de.jsonl"
+    content = native.read_bytes()
+    logs = tmp_path / "logs" / "cx-log-link"
+    log_path = logs / sink
+    log_path.parent.mkdir(parents=True)
+    log_path.hardlink_to(native)
+    monkeypatch.setattr(orchestrator, "_stage_base", lambda *a, **kw: pytest.fail("must reject before stages"))
+
+    with pytest.raises(ValueError, match="overlaps a pipeline output path"):
+        _run(tmp_path, config, "cx-log-link", overwrite=True)
+
+    assert native.read_bytes() == content
+    assert [path for path in logs.rglob("*") if path.is_file()] == [log_path]
+    assert not (tmp_path / "runs").exists()
 
 
 def test_output_conflict_preflight_before_any_stage(tmp_path):
@@ -1328,7 +1771,7 @@ def test_preflight_validates_effective_overrides_before_stages(tmp_path, bad_ove
     with pytest.raises(ValueError):
         orchestrator.run_pipeline(
             cfg_path, run_id="bad-override", overrides={"overwrite": False, **bad_override},
-            base_session=_make_base_session(), llm_backend=backend, rtt_translator=translator,
+            llm_backend=backend, rtt_translator=translator,
             repo_root=tmp_path, echo=False, start_ticker=False,
         )
     assert backend.calls == [] and translator.calls == []
@@ -1343,7 +1786,7 @@ def test_preflight_replay_requires_file_before_stages(tmp_path):
     with pytest.raises(ValueError, match="replay-file"):
         orchestrator.run_pipeline(
             cfg_path, run_id="bad-replay", overrides={"overwrite": False},
-            base_session=_make_base_session(), llm_backend=None,
+            llm_backend=None,
             rtt_translator=FakeRttTranslator(include_low_resource=True),
             repo_root=tmp_path, echo=False, start_ticker=False,
         )

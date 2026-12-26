@@ -8,9 +8,7 @@ triplets/subsets/manifest/report/reader/eval-plan/export finalization.
 
 Generic usage (pilot1000 master config shown only as an example)::
 
-    uv run python main.py \
-        --config configs/triplets-8lang-pilot1000.json \
-        --run-id pilot1000-server-1
+    uv run python main.py --config configs/triplets-cx-example.json --offline --no-llm
 
 Any supported config is driven by its own counts/tiers/ops/prompt version/verify flag/budgets/
 time cap/output paths; CLI flags override individual values. See
@@ -23,7 +21,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import base_corpus, orchestrator
+from . import cx_training, orchestrator
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -57,10 +55,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-dir", default=None, help="override final dataset output dir (config output.out_dir / pilot.out_dir)")
     p.add_argument("--export-dir", default=None, help="override deterministic zip export dir (use --no-export to disable export)")
     p.add_argument("--base-out-dir", default=None, help="override base-corpus output dir")
-    p.add_argument("--raw-cache-dir", default=None, help="override shared MediaWiki raw page cache dir")
     p.add_argument("--log-dir", default=None, help="override base log dir (run logs go to <log-dir>/<run-id>/)")
     p.add_argument("--run-log-dir", default=None, help="exact override for this run's log dir (progress.jsonl, console.log, stages/)")
-    p.add_argument("--checkpoint-dir", default=None, help="override base-corpus candidate checkpoint dir")
+    p.add_argument("--checkpoint-dir", default=None, help="override parent of the stage checkpoint root")
     p.add_argument("--stage-checkpoint-dir", default=None, help="override stage checkpoint root (deterministic/LLM/RTT)")
     p.add_argument("--run-dir", default=None, help="exact override for this run's working dir (stage_status.json, budget_state.json)")
     p.add_argument("--llm-cache-dir", default=None, help="override LLM response cache dir")
@@ -77,9 +74,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rtt-max-hours", type=float, default=None, help="RTT wall-time cap in hours for this invocation (override pilot.rtt_wall_time_cap_hours)")
     p.add_argument("--max-output-tokens", type=int, default=None, help="LLM perturb max output tokens (override pilot.llm_max_output_tokens)")
     p.add_argument("--no-llm", action="store_true", help="skip the LLM perturbation stage (no LLM calls/rows); deterministic/RTT still run")
-    p.add_argument("--refresh-pages", action="store_true", help="bypass base checkpoints + raw page cache and re-fetch fresh revisions")
-    p.add_argument("--offline", action="store_true", help="cached pages and RTT models only; use --no-llm or replay instead of live OpenAI")
-    p.add_argument("--overwrite", action="store_true", help="explicitly allow replacing an existing incompatible base/output directory")
+    p.add_argument("--rebuild-base", "--refresh-pages", action="store_true", help="rebuild the CX base without refreshing staged JSONLs")
+    p.add_argument("--offline", action="store_true", help="require staged CX and RTT models; disallow live OpenAI")
+    p.add_argument("--overwrite", action="store_true", help="allow replacing incompatible CX base/output; never reuse or replace a legacy base")
     p.add_argument("--no-export", action="store_true", help="do not write the deterministic zip export")
     p.add_argument("--eval-hook", action="store_true", help="enable the optional sampled-evaluation hook plan (no automatic network/paid calls)")
     p.add_argument("--heartbeat-sec", type=float, default=None, help="progress heartbeat interval seconds (override config logging.heartbeat_sec)")
@@ -94,7 +91,6 @@ def full_main(argv: list[str] | None = None) -> int:
     overrides = {
         "out_dir": args.out_dir,
         "base_out_dir": args.base_out_dir,
-        "raw_cache_dir": args.raw_cache_dir,
         "log_dir": args.log_dir,
         "run_log_dir": args.run_log_dir,
         "checkpoint_dir": args.checkpoint_dir,
@@ -115,7 +111,7 @@ def full_main(argv: list[str] | None = None) -> int:
         "rtt_max_hours": args.rtt_max_hours,
         "max_output_tokens": args.max_output_tokens,
         "no_llm": bool(args.no_llm),
-        "refresh_pages": bool(args.refresh_pages),
+        "rebuild_base": bool(args.rebuild_base),
         "offline": bool(args.offline),
         "overwrite": bool(args.overwrite),
         "export_enabled": False if args.no_export else None,
@@ -128,7 +124,7 @@ def full_main(argv: list[str] | None = None) -> int:
             echo=not args.quiet,
             tick_interval=(float(args.progress_tick_seconds) if args.progress_tick_seconds is not None else None),
         )
-    except (ValueError, orchestrator.OrchestratorError) as exc:
+    except (ValueError, OSError, orchestrator.OrchestratorError) as exc:
         print(f"[pipeline] ERROR: {exc}", file=sys.stderr, flush=True)
         return 2
     print(
@@ -157,21 +153,17 @@ def full_main(argv: list[str] | None = None) -> int:
 def build_base_parser(*, prog: str | None = None) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog=prog,
-        description="Run (or resume) the topic-balanced Wikipedia base-corpus pilot (no LLM calls).",
+        description="Prepare or verify the strict Wikimedia CX training base (no perturbations or paid API calls).",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("--config", default="configs/pilot100.json", help="base-corpus config JSON")
-    p.add_argument("--out-dir", default=None, help="override paths.output_dir")
-    p.add_argument("--raw-cache-dir", default=None, help="override paths.raw_cache_dir (shared MediaWiki raw cache)")
-    p.add_argument("--log-dir", default=None, help="override paths.log_dir (progress.jsonl, console.log, stages/)")
-    p.add_argument("--progress-file", default=None, help="override structured JSONL progress file path")
-    p.add_argument("--console-log", default=None, help="override flushed console log file path")
-    p.add_argument("--checkpoint-dir", default=None, help="override paths.checkpoint_dir")
-    p.add_argument("--heartbeat-sec", type=float, default=None, help="progress heartbeat interval in seconds (0 < x <= 30)")
-    p.add_argument("--refresh-pages", action="store_true", help="bypass attempt checkpoints + raw cache and re-fetch fresh revisions")
-    p.add_argument("--offline", action="store_true", help="never call the network: use only cached langlinks/pages (cache miss = transient error)")
-    p.add_argument("--quiet", action="store_true", help="do not echo progress lines to stdout (JSONL/console.log still written)")
-    p.add_argument("--run-id", default=None, help="optional run id recorded in progress records")
+    p.add_argument("--config", required=True, help="same strict CX master config JSON used by the full runner")
+    p.add_argument("--out-dir", "--base-out-dir", default=None, help="override the CX base output directory")
+    p.add_argument("--rebuild-base", "--refresh-pages", action="store_true", help="rebuild the CX base without refreshing staged JSONLs")
+    p.add_argument("--overwrite", action="store_true", help="allow replacing an incompatible CX base, never a legacy base")
+    p.add_argument("--allow-shortfall", action="store_true",
+                   help="write an incomplete corpus manifest/report for capacity assessment and exit 2")
+    p.add_argument("--offline", action="store_true", help="require existing CX JSONLs and disable Wikimedia downloads")
+    p.add_argument("--quiet", action="store_true", help="suppress the success summary")
     return p
 
 
@@ -179,36 +171,20 @@ def base_main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
     _configure_streams()
     args = build_base_parser(prog=prog).parse_args(argv)
     try:
-        cfg = base_corpus.load_base_config(args.config)
-        result = base_corpus.run_base_corpus(
-            cfg,
-            root=REPO_ROOT,
-            output_dir=args.out_dir,
-            raw_cache_dir=args.raw_cache_dir,
-            log_dir=args.log_dir,
-            progress_file=args.progress_file,
-            console_log=args.console_log,
-            checkpoint_dir=args.checkpoint_dir,
-            refresh=bool(args.refresh_pages),
-            offline=bool(args.offline),
-            heartbeat_sec=args.heartbeat_sec,
-            echo=not args.quiet,
-            run_id=args.run_id,
+        spec = orchestrator.load_orchestrator_config(args.config, repo_root=REPO_ROOT)
+        paths = orchestrator.resolve_run_paths(spec, repo_root=REPO_ROOT, run_id="base",
+                                               overrides={"base_out_dir": args.out_dir})
+        out = paths["base_out_dir"]
+        selected = orchestrator.select_cx_base(spec, REPO_ROOT, output_dirs=(out,), offline=args.offline)
+        manifest, sha, reused = cx_training.write_or_reuse(
+            out, spec["base_cfg"], selected, overwrite=args.overwrite, rebuild=args.rebuild_base,
+            allow_shortfall=args.allow_shortfall,
         )
-    except ValueError as exc:
-        print(f"[pilot100] ERROR: {exc}", file=sys.stderr, flush=True)
+    except (ValueError, OSError) as exc:
+        print(f"[cx-base] ERROR: {exc}", file=sys.stderr, flush=True)
         return 2
-    ok = bool(result["complete"]) and bool(result["validation"]["ok"])
-    print(
-        f"[pilot100] FINAL status={result['status']} complete={result['complete']} "
-        f"anchors={result['anchors']}/{result['target_anchors']} docs={result['documents']}/{result['target_documents']} "
-        f"attempts={result['attempts']} rejected={result['rejected']} failures={result['failures']} "
-        f"checkpoint_hits={result['checkpoint_hits']} validation_ok={result['validation']['ok']} "
-        f"elapsed_sec={result['elapsed_sec']} output={result['output_dir']} manifest_sha256={result['manifest_sha256']} "
-        f"cost_usd=0.0 llm_calls=0",
-        flush=True,
-    )
-    if not result["validation"]["ok"]:
-        for err in result["validation"]["errors"][:20]:
-            print(f"[pilot100] VALIDATION ERROR: {err}", file=sys.stderr, flush=True)
-    return 0 if ok else 2
+    if not args.quiet or not manifest["complete"]:
+        print(f"[cx-base] FINAL status={manifest['status']} "
+              f"anchors={manifest['counts']['anchors']} docs={manifest['counts']['documents']} "
+              f"target_anchors={manifest['target_anchors']} reused={reused} output={out} manifest_sha256={sha}")
+    return 0 if manifest["complete"] else 2

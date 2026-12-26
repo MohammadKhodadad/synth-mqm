@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 RUNNER_NAME = "main.py"
+RUNNER_SCHEMA_VERSION = 3
 STAGE_ORDER = ("base", "convert", "better", "deterministic", "llm", "rtt", "finalize")
 
 

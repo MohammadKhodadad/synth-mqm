@@ -1,9 +1,9 @@
-"""Multilingual all-to-all triplet pipeline (every language can be source or target).
+"""Multilingual all-to-all triplet helpers (every language can be source or target).
 
 Concept
 -------
-For each anchor (one English Wikipedia title acquired across all configured languages via the
-MediaWiki API; human translations are current Wikipedia article revisions, plain-text extracts):
+These helpers operate on supplied anchors and, where needed, an explicit backend.
+The training runner in ``main.py`` admits only aligned Wikimedia CX anchors.
 
 * Reference candidates per anchor x language:
   - ``human`` (every language): English anchor text (``role="anchor"``, ``label_status="anchor_reference"``)
@@ -38,15 +38,12 @@ MediaWiki API; human translations are current Wikipedia article revisions, plain
 
 from __future__ import annotations
 
-import argparse
 import copy
 import html
 import itertools
 import json
 import math
 import random
-import shutil
-import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -55,7 +52,7 @@ from typing import Any
 
 from . import __version__, wikipages
 from .anchored import _is_prose_like
-from .build_progress import BuildProgress, StageCheckpoint, compute_build_key, hash_payload
+from .build_progress import BuildProgress, StageCheckpoint
 from .improve import (
     IMPROVE_SCHEMA,
     NO_OP_BETTER_REASON,
@@ -70,7 +67,6 @@ from .llm import (
     LLMBudgetExceeded,
     LLMError,
     LLMValidationError,
-    load_env,
     run_json_requests,
 )
 from .llm_perturb import (
@@ -112,26 +108,18 @@ from .pipeline import (
     IMPROVE_PROMPT_VERSION,
     PRICE_TABLE_DATE,
     SCHEMA_VERSION,
-    _finalize_staging,
     _log_call,
     _log_rejected_error,
     _md_table,
-    _NoLLMBackend,
-    make_backend,
     sha256_file,
     utc_now_iso,
 )
 from .rtt_perturb import (
     DEFAULT_RTT_CONFIG,
     RTT_LABEL_STATUS,
-    _eligible_rtt_bases,
-    build_rtt_rows,
-    rtt_typed_requested_per_doc,
     validate_rtt_config,
 )
 from .scoring import make_error, score_errors
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
 
 ANCHOR_LANG = "en"
 ALL_LANGUAGES = ["en", "fr", "de", "pt", "es", "zh", "ja", "ru"]
@@ -473,15 +461,22 @@ def load_triplets_config(path: str | Path) -> dict[str, Any]:
     cfg["seed"] = int(seed)
 
     acq = cfg["acquisition"]
-    if acq.get("source") not in ("wikipedia_pages", None):
-        raise ValueError("acquisition.source must be 'wikipedia_pages'")
-    titles = [str(t).strip() for t in (acq.get("titles") or []) if str(t).strip()]
-    if not titles:
-        raise ValueError("acquisition.titles must list at least one English Wikipedia title")
-    if len(set(titles)) != len(titles):
-        raise ValueError("acquisition.titles contains duplicate titles")
-    acq["titles"] = titles
-    acq["topics"] = {str(k): str(v) for k, v in (acq.get("topics") or {}).items()}
+    if acq.get("source") not in ("wikimedia_cx", "wikipedia_pages", None):
+        raise ValueError("acquisition.source must be 'wikimedia_cx' or the legacy 'wikipedia_pages'")
+    if acq.get("source") == "wikimedia_cx":
+        for key in ("titles", "topics"):
+            if key in raw["acquisition"]:
+                acq[key] = copy.deepcopy(raw["acquisition"][key])
+            else:
+                acq.pop(key, None)
+    else:
+        titles = [str(t).strip() for t in (acq.get("titles") or []) if str(t).strip()]
+        if not titles:
+            raise ValueError("acquisition.titles must list at least one English Wikipedia title")
+        if len(set(titles)) != len(titles):
+            raise ValueError("acquisition.titles contains duplicate titles")
+        acq["titles"] = titles
+        acq["topics"] = {str(k): str(v) for k, v in (acq.get("topics") or {}).items()}
     acq["fallback_titles"] = list(dict.fromkeys(str(t).strip() for t in (acq.get("fallback_titles") or []) if str(t).strip()))
     acq["fetch_missing"] = bool(acq.get("fetch_missing", True))
     min_words = acq.get("min_words", 200)
@@ -1024,6 +1019,16 @@ def build_human_rows(anchors: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 },
                 "schema_version": SCHEMA_VERSION,
             }
+            if "cx" in doc:
+                row["provenance"].update({
+                    "source": "wikimedia_cx", "cx": doc["cx"],
+                    "note": "Published CX section text (CC BY-SA 4.0); timestamp denotes CX publication.",
+                })
+                ann["note"] = (
+                    "English source sections from the aligned CX publications; reference, not MQM-audited."
+                    if is_en else
+                    "Published Wikimedia CX target sections; assumed clean, not independently MQM-audited."
+                )
             rows.append(row)
     return rows
 
@@ -1232,7 +1237,8 @@ def _triplet_pools(anchors: list[dict[str, Any]], langs: list[str], seed: int) -
     """Per-language, per-document cross-document sentence/entity pools (CJK-aware variant of build_pools)."""
     pools_by_lang: dict[str, dict[str, dict[str, list[str]]]] = {}
     for lang in langs:
-        docs_l = [{"doc_id": a["docs"][lang]["doc_id"], "target_text": a["docs"][lang]["text"]} for a in anchors]
+        docs_l = [{"doc_id": doc["doc_id"], "target_text": doc["text"]}
+                  for a in anchors if (doc := a["docs"].get(lang)) is not None]
         rng = random.Random(seed)
         sents_by_doc: dict[str, list[str]] = {}
         ents_by_doc: dict[str, list[str]] = {}
@@ -4599,13 +4605,15 @@ def sample_pairs(anchors: list[dict[str, Any]], langs: list[str], pairs_per_anch
     out: list[dict[str, str]] = []
     for a in anchors:
         aid = a["anchor_id"]
+        present = a.get("languages", langs)
+        available = [p for p in pairs if p[0] in present and p[1] in present]
         a_src: set[str] = set()
         a_tgt: set[str] = set()
         chosen: list[tuple[str, str]] = []
-        for _ in range(int(pairs_per_anchor)):
-            pool = [p for p in pairs if p in remaining]
+        for _ in range(min(int(pairs_per_anchor), len(available))):
+            pool = [p for p in available if p in remaining and p not in chosen]
             if not pool:
-                pool = pairs
+                pool = [p for p in available if p not in chosen]
             best = min(pool, key=lambda p: (
                 0 if p[0] not in a_src else 1,
                 0 if p[1] not in a_tgt else 1,
@@ -4656,7 +4664,7 @@ def build_triplets(
     better_by_id = {
         rid: row for rid, row in better_by_id.items() if is_eligible_better_row(row)
     }
-    doc_index = {(a["anchor_id"], lg): a["docs"][lg] for a in anchors for lg in langs}
+    doc_index = {(a["anchor_id"], lg): doc for a in anchors for lg, doc in a["docs"].items() if lg in langs}
     neg_by_key: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for r in neg_rows:
         neg_by_key.setdefault((r["anchor_id"], r["lang"], r["base_tier"]), []).append(r)
@@ -4667,6 +4675,8 @@ def build_triplets(
         aid, s, t = sp["anchor_id"], sp["source_lang"], sp["target_lang"]
         if s == t:
             raise ValueError(f"invalid sampled pair with s == t: {s!r}")
+        if (aid, s) not in doc_index or (aid, t) not in doc_index:
+            raise ValueError(f"sampled pair {aid} {s}->{t} is missing a document")
         a = anchor_by_id[aid]
         if s == ANCHOR_LANG:
             src_roles = ["anchor"]
@@ -4917,7 +4927,8 @@ def build_sampling_manifest(
     }
     return {
         "seed": seed,
-        "rule": "For each anchor, ordered pairs (s,t), s!=t, are sampled greedily: prefer source/target not yet used in "
+        "rule": "For each anchor, sample up to pairs_per_anchor distinct ordered pairs (s,t), s!=t, from present "
+                "languages only. Prefer globally unused pairs where available, then source/target not yet used in "
                 "that anchor, then globally balanced source/target counts, with a seeded shuffled tie-break "
                 "(random.Random(f'{seed}:triplet_pair_sampling')). Per pair: source roles = ['anchor'] if s=='en' else "
                 "configured source_roles filtered by availability; positive tiers = ['human'] if t=='en' else configured "
@@ -4929,6 +4940,7 @@ def build_sampling_manifest(
                 "(recorded per combo and in quota_fallbacks); a combo is skipped only if the combined pools have fewer "
                 "than negatives_per_positive rows.",
         "total_possible_pairs": total_possible,
+        "total_available_anchor_pairs": sum(len(all_ordered_pairs(a["languages"])) for a in anchors),
         "pairs_per_anchor": int(tcfg["pairs_per_anchor"]),
         "negatives_per_positive": int(tcfg["negatives_per_positive"]),
         "multi_negatives_per_positive": int(tcfg.get("multi_negatives_per_positive", 0)),
@@ -5024,368 +5036,9 @@ def order_triplets_for_output(
 # ------------------------------------------------------------------------------------------------
 
 
-def _make_backend_from_config(cfg: dict[str, Any], data_dir: Path, repo_root: Path, overrides: dict[str, Any] | None = None):
-    llm_cfg = cfg["llm"]
-    ov = overrides or {}
-    backend_kind = str(ov.get("backend") or llm_cfg.get("backend") or "openai")
-    if backend_kind in ("openai-batch", "batch"):
-        raise ValueError("Batch API is not supported by the triplets pipeline (use sync 'openai' or 'replay')")
-    ns = argparse.Namespace(
-        backend=backend_kind,
-        model=ov.get("model") or llm_cfg.get("model") or "gpt-6-luna",
-        reasoning_effort=ov.get("reasoning_effort") or llm_cfg.get("reasoning_effort") or "low",
-        replay_file=ov.get("replay_file") or llm_cfg.get("replay_file"),
-        replay_provider=ov.get("replay_provider") or llm_cfg.get("replay_provider") or "replay",
-        replay_model=ov.get("replay_model") or llm_cfg.get("replay_model") or "replay",
-        perturb_max_output_tokens=1024,
-        max_semantic_retries=(int(ov["max_semantic_retries"]) if ov.get("max_semantic_retries") is not None
-                              else int(llm_cfg.get("max_semantic_retries", 2))),
-        batch_poll_interval=10.0,
-        batch_timeout=86400.0,
-        batch_resume=None,
-    )
-    return make_backend(ns, data_dir / "cache" / "llm", repo_root)
-
-
 def build_triplets_dataset(config_path: str | Path, *, overrides: dict[str, Any] | None = None) -> Path:
-    t_start = time.time()
-    overrides = overrides or {}
-    repo_root = REPO_ROOT
-    load_env(repo_root)
-    cfg = load_triplets_config(config_path)
-    if overrides.get("seed") is not None:
-        cfg["seed"] = int(overrides["seed"])
-    if overrides.get("titles"):
-        cfg["acquisition"]["titles"] = [t.strip() for t in str(overrides["titles"]).split(",") if t.strip()]
-        # an explicit --titles override disables automatic fallback substitution
-        cfg["acquisition"]["fallback_titles"] = []
-    if overrides.get("fetch_missing"):
-        cfg["acquisition"]["fetch_missing"] = True
-    if overrides.get("no_llm"):
-        cfg["llm"]["no_llm"] = True
-    data_dir = Path(overrides.get("data_dir") or (REPO_ROOT / "data"))
-    seed = int(cfg["seed"])
-    langs = list(cfg["languages"])
-    name = cfg["name"]
-    out_dir = (Path(overrides["out_dir"]) if overrides.get("out_dir") else
-               (Path(cfg["output"]["out_dir"]) if (cfg.get("output") or {}).get("out_dir") else
-                data_dir / "datasets" / name))
-    no_llm = bool(overrides.get("no_llm")) or bool(cfg["llm"].get("no_llm"))
-    concurrency = int(overrides.get("concurrency") or cfg["llm"].get("concurrency") or 4)
-    if overrides.get("backend") in ("openai-batch", "batch"):
-        raise ValueError("Batch API is not supported by the triplets pipeline (use sync 'openai' or 'replay')")
-
-    progress_path = (
-        Path(overrides["progress_path"]) if overrides.get("progress_path")
-        else data_dir / "cache" / "v4_build_progress.jsonl"
-    )
-    progress = BuildProgress(
-        progress_path, echo=True,
-        tick_interval=float(overrides.get("progress_tick_seconds") or 10.0),
-    )
-    backend_kind_eff = str(overrides.get("backend") or cfg["llm"].get("backend") or "openai")
-    model_eff = str(overrides.get("model") or cfg["llm"].get("model") or "gpt-6-luna")
-    effort_eff = str(overrides.get("reasoning_effort") or cfg["llm"].get("reasoning_effort") or "low")
-    build_key = compute_build_key(
-        cfg, seed, backend=backend_kind_eff, model=model_eff,
-        reasoning_effort=effort_eff, no_llm=no_llm,
-    )
-    ckpt_root = (
-        Path(overrides["checkpoint_dir"]) if overrides.get("checkpoint_dir")
-        else data_dir / "cache" / "v4_build"
-    )
-    ckpt_enabled = not bool(overrides.get("no_checkpoint"))
-    progress.emit(
-        "build", "start", message=f"{name}: languages={langs} seed={seed}",
-        config=str(config_path), out_dir=str(out_dir), build_key=build_key,
-        checkpoint_dir=str(ckpt_root / build_key), checkpoints_enabled=ckpt_enabled,
-        backend=backend_kind_eff, model=model_eff, reasoning_effort=effort_eff,
-        no_llm=no_llm, concurrency=concurrency,
-    )
-    print(f"[triplets] {name}: languages={langs} seed={seed} config={config_path}", flush=True)
-    print(f"[progress] file={progress_path} build_key={build_key} checkpoint_dir={ckpt_root / build_key}", flush=True)
-    # -- 1. acquisition ------------------------------------------------------------------------
-    progress.emit("acquisition", "start", config=str(config_path))
-    acq_res = wikipages.acquire_wikipedia_pages(cfg, data_dir, refresh=bool(overrides.get("refresh_pages")), quiet=False)
-    anchors = acq_res["anchors"]
-    print(f"[acquisition] selected {len(anchors)} anchors: " + ", ".join(f"{a['anchor_id']} ({a['topic']})" for a in anchors), flush=True)
-    progress.emit("acquisition", "done", anchors=len(anchors), anchor_ids=[str(a["anchor_id"]) for a in anchors])
-
-    # -- 2. reference candidates ---------------------------------------------------------------
-    human_rows = build_human_rows(anchors)
-    human_by_id = {r["record_id"]: r for r in human_rows}
-    calls: list[dict[str, Any]] = []
-    failures: list[dict[str, Any]] = []
-    better_rows: list[dict[str, Any]] = []
-    backend: Any
-    if no_llm:
-        backend = _NoLLMBackend()
-        print("[llm] --no-llm set: skipping BETTER tier (no better rows; triplets use human positives/negatives only)", flush=True)
-        progress.emit("better", "skipped", message="--no-llm set: skipping BETTER tier")
-    else:
-        backend = _make_backend_from_config(cfg, data_dir, repo_root, overrides)
-        print(f"[llm] backend={backend.name} model={backend.model}" + (f" source={getattr(backend, 'source', None)}" if backend.name == "replay" else ""), flush=True)
-        progress.emit("better", "start", docs=sum(1 for a in anchors for lg in langs if lg != ANCHOR_LANG),
-                      backend=backend.name, model=backend.model)
-        better_rows = run_triplet_improvements(
-            backend, anchors, cfg,
-            max_output_tokens=int(overrides.get("improve_max_output_tokens") or cfg["llm"].get("improve_max_output_tokens") or 8000),
-            calls=calls, failures=failures, concurrency=concurrency,
-        )
-        accepted_better = sum(1 for r in better_rows if is_eligible_better_row(r))
-        progress.emit("better", "done", accepted=accepted_better, rows=len(better_rows),
-                      requests=len(calls), failures=len(failures))
-    better_by_id = {r["record_id"]: r for r in better_rows if is_eligible_better_row(r)}
-
-    # -- 3. deterministic negatives (legacy single+multi OR per-error counts) --------------------
-    base_rows = _eligible_base_rows([*human_rows, *better_rows])
-    base_deps = hash_payload(base_rows)
-    det_ckpt = StageCheckpoint(
-        ckpt_root, build_key, "deterministic", deps_hash=base_deps,
-        progress=progress, enabled=ckpt_enabled,
-    )
-    pools_by_lang = _triplet_pools(anchors, langs, seed)
-    if is_counts_mode(cfg):
-        progress.emit("deterministic", "stage_start", mode="counts", base_rows=len(base_rows))
-        neg_rows, negatives_info = build_counts_negative_rows(
-            anchors, base_rows, langs, cfg, seed, pools_by_lang=pools_by_lang,
-        )
-        single_neg_rows = [r for r in neg_rows if r.get("complexity") == "single"]
-        multi_neg_rows = [r for r in neg_rows if r.get("complexity") == "multi"]
-        per_n = (negatives_info.get("multi_perturbation") or {}).get("per_n") or {}
-        per_n_summary = ", ".join(
-            f"n={n}: {st.get('generated')}/{st.get('value')} (shortfall {st.get('shortfall')}, exhausted={st.get('exhausted')})"
-            for n, st in sorted(per_n.items(), key=lambda kv: int(kv[0]))
-        )
-        print(f"[negatives] {len(neg_rows)} perturbed rows = {len(single_neg_rows)} single + {len(multi_neg_rows)} multi "
-              f"(base rows={len(base_rows)}; counts mode: {per_n_summary}; "
-              f"ops={len(cfg['multi_perturbation']['ops'])})", flush=True)
-    elif is_strength_tiers_mode(cfg):
-        det_tiers = cfg["multi_perturbation"]["strength_tiers"]
-        progress.emit(
-            "deterministic", "stage_start", mode="strength_tiers", base_rows=len(base_rows),
-            requested=sum(int(t["count"]) for t in det_tiers.values()),
-            tiers={str(k): int(v["count"]) for k, v in det_tiers.items()},
-            checkpoint_dir=str(det_ckpt.directory) if det_ckpt.directory else None,
-            checkpointed=bool(det_ckpt.enabled),
-        )
-        neg_rows, negatives_info = build_strength_tier_negative_rows(
-            anchors, base_rows, langs, cfg, seed, pools_by_lang=pools_by_lang,
-            progress=progress, checkpoint=det_ckpt,
-        )
-        progress.emit(
-            "deterministic", "stage_done", mode="strength_tiers",
-            rows=len(neg_rows), requested=int(negatives_info.get("total_requested", 0)),
-            shortfall=int(negatives_info.get("total_shortfall", 0)),
-            attempts=int(negatives_info.get("attempts_total", 0)),
-        )
-        single_neg_rows = [r for r in neg_rows if r.get("complexity") == "single"]
-        multi_neg_rows = [r for r in neg_rows if r.get("complexity") == "multi"]
-        per_tier = negatives_info.get("per_tier") or {}
-        tier_summary = ", ".join(
-            f"{name}: {st.get('generated')}/{st.get('requested')} "
-            f"(shortfall {st.get('shortfall')}, exhausted={st.get('exhausted')})"
-            for name, st in sorted(per_tier.items())
-        )
-        print(f"[negatives] {len(neg_rows)} perturbed rows = {len(single_neg_rows)} single + {len(multi_neg_rows)} multi "
-              f"(base rows={len(base_rows)}; strength_tiers: {tier_summary}; "
-              f"ops={len(cfg['multi_perturbation']['ops'])})", flush=True)
-    else:
-        progress.emit("deterministic", "stage_start", mode="legacy", base_rows=len(base_rows))
-        single_neg_rows, negatives_info = build_negative_rows(anchors, base_rows, langs, cfg, seed, pools_by_lang=pools_by_lang)
-        multi_neg_rows, multi_info = build_multi_negative_rows(
-            anchors, base_rows, langs, cfg, seed, pools_by_lang=pools_by_lang, existing_single_rows=single_neg_rows,
-        )
-        negatives_info["multi_perturbation"] = multi_info
-        negatives_info["multi_pool_sizes"] = multi_info.get("pool_sizes", {})
-        negatives_info["note"] = (
-            "Deterministic perturbations with gold-by-construction MQM errors. Single-error negatives: every configured op "
-            "per base row (ops that cannot apply are skipped and recorded in by_lang). Legacy multi-error negatives: seeded "
-            "round-robin over base rows, k distinct ops per row (k in [min_errors, max_errors]) with unchanged-region span "
-            "mapping and non-overlapping gold spans; requested/generated/shortfall/skips/distributions are in "
-            "multi_perturbation. Positives (human/better) carry no gold MQM scores."
-        )
-        neg_rows = [*single_neg_rows, *multi_neg_rows]
-        pool_min = min((v["min"] for lg in negatives_info["pool_sizes"].values() for v in lg.values()), default=0)
-        print(f"[negatives] {len(neg_rows)} perturbed rows = {len(single_neg_rows)} single + {len(multi_neg_rows)} multi "
-              f"(requested multi={multi_info.get('requested')}, shortfall={multi_info.get('shortfall')}; base rows={len(base_rows)}; "
-              f"min single pool per base={pool_min}; ops={len(cfg['triplets']['negative_ops'])})", flush=True)
-        progress.emit("deterministic", "stage_done", mode="legacy", rows=len(neg_rows))
-
-    if "ne_swap_policy" in cfg["multi_perturbation"]:
-        negatives_info["ne_swap_policy"] = cfg["multi_perturbation"]["ne_swap_policy"]
-    if "text_policy" in cfg["multi_perturbation"]:
-        negatives_info["text_policy"] = cfg["multi_perturbation"]["text_policy"]
-
-    # -- 3b. LLM perturbations (optional counts mode; single + multi) ---------------------------
-    det_neg_rows = list(neg_rows)
-    llm_ckpt = StageCheckpoint(
-        ckpt_root, build_key, "llm_strength",
-        deps_hash=hash_payload({"base_rows": base_rows, "deterministic_rows": det_neg_rows}),
-        progress=progress, enabled=ckpt_enabled,
-    )
-    llm_stage_active = bool(cfg["llm_perturbation"]["enabled"]) and not no_llm
-    if llm_stage_active:
-        progress.emit(
-            "llm_strength", "stage_start", mode="strength_tiers" if is_llm_strength_tiers_mode(cfg) else "counts",
-            base_rows=len(base_rows), deterministic_rows=len(det_neg_rows),
-            checkpoint_dir=str(llm_ckpt.directory) if llm_ckpt.directory else None,
-            checkpointed=bool(llm_ckpt.enabled),
-        )
-    llm_neg_rows, llm_info = build_llm_perturb_rows(
-        None if no_llm else backend, anchors, base_rows, langs, cfg, seed,
-        deterministic_neg_rows=neg_rows, calls=calls, failures=failures,
-        concurrency=concurrency, no_llm=no_llm, max_output_tokens=1024,
-        progress=progress, checkpoint=llm_ckpt,
-    )
-    if llm_stage_active:
-        progress.emit(
-            "llm_strength", "stage_done", rows=len(llm_neg_rows),
-            single=int(llm_info.get("total_generated_single", 0)),
-            multi=int(llm_info.get("total_generated_multi", 0)),
-            orphaned_accepted_calls=int(llm_info.get("orphaned_accepted_calls", 0)),
-            requests=len(calls), failures=len(failures),
-        )
-    negatives_info["llm_perturbation"] = llm_info
-    if llm_neg_rows:
-        neg_rows = [*neg_rows, *llm_neg_rows]
-    if not cfg["llm_perturbation"]["enabled"]:
-        print("[negatives] llm_perturbation disabled (enabled=false): 0 LLM perturbed rows, 0 llm_perturb calls", flush=True)
-    elif no_llm:
-        print("[negatives] llm_perturbation skipped (--no-llm): 0 LLM perturbed rows, 0 llm_perturb calls", flush=True)
-    else:
-        per_n_llm = llm_info.get("per_n") or {}
-        llm_summary = ", ".join(
-            f"n={n}: {st.get('generated')}/{st.get('value')} (shortfall {st.get('shortfall')}, exhausted={st.get('exhausted')})"
-            for n, st in sorted(per_n_llm.items(), key=lambda kv: int(kv[0]))
-        )
-        print(f"[negatives] {len(llm_neg_rows)} LLM perturbed rows (pending audit) = "
-              f"{llm_info.get('total_generated_single')} single + {llm_info.get('total_generated_multi')} multi "
-              f"(base_tier={llm_info.get('base_tier')}, eligible_bases={llm_info.get('base_rows_total')}, "
-              f"ops={len(cfg['llm_perturbation']['ops'])}; {llm_summary}; "
-              f"orphaned accepted calls={llm_info.get('orphaned_accepted_calls')})", flush=True)
-
-    # -- 3c. Round-trip-translation negatives (local Argos; NOT disabled by --no-llm) ---------
-    rtt_started = time.time()
-    rtt_cfg_norm = cfg["rtt_perturbation"]
-    rtt_requested_hint: int | None = None
-    if isinstance(rtt_cfg_norm.get("selection"), dict):
-        rtt_requested_hint = rtt_typed_requested_per_doc(rtt_cfg_norm) * len(
-            _eligible_rtt_bases(base_rows, str(rtt_cfg_norm.get("base_tier", "better")))
-        )
-    progress.emit(
-        "rtt", "stage_start",
-        requested=rtt_requested_hint,
-        enabled=bool(cfg["rtt_perturbation"]["enabled"]),
-        cache_dir=str(data_dir / "cache" / "rtt"),
-    )
-    rtt_neg_rows, rtt_info = build_rtt_rows(
-        anchors, base_rows, langs, cfg, seed,
-        deterministic_neg_rows=det_neg_rows, llm_neg_rows=llm_neg_rows,
-        cache_dir=data_dir / "cache" / "rtt",
-        argos_packages_dir=data_dir / "cache" / "argos" / "packages",
-        progress=progress,
-    )
-    progress.emit(
-        "rtt", "stage_done", rows=len(rtt_neg_rows),
-        requested=int(rtt_info.get("total_requested", 0)),
-        shortfall=int(rtt_info.get("total_shortfall", 0)),
-        attempts=int(rtt_info.get("attempts_total", 0)),
-        cache_hits=int((rtt_info.get("cache") or {}).get("hits", 0)),
-        cache_misses=int((rtt_info.get("cache") or {}).get("misses", 0)),
-        elapsed_sec=round(time.time() - rtt_started, 1),
-    )
-    negatives_info["rtt_perturbation"] = rtt_info
-    if rtt_neg_rows:
-        neg_rows = [*neg_rows, *rtt_neg_rows]
-    if not cfg["rtt_perturbation"]["enabled"]:
-        print("[negatives] rtt_perturbation disabled (enabled=false): 0 RTT rows", flush=True)
-    elif int(rtt_info.get("total_requested", 0)) == 0:
-        print("[negatives] rtt_perturbation count=0: 0 RTT rows", flush=True)
-    else:
-        rtt_cache = rtt_info.get("cache") or {}
-        rtt_typed_extra = ""
-        if "types" in cfg["rtt_perturbation"]:
-            rtt_typed_extra = (
-                f", by_type={rtt_info.get('by_type')}, by_hops={rtt_info.get('by_hops')}, "
-                f"max_attempts_per_row={rtt_info.get('max_attempts_per_row')}"
-            )
-        if isinstance(cfg["rtt_perturbation"].get("selection"), dict):
-            rtt_typed_extra += (
-                f", plans_per_doc={rtt_info.get('plans_per_doc')}, "
-                f"by_density_tier={rtt_info.get('by_density_tier')}, "
-                f"by_segment_count={rtt_info.get('by_segment_count')}"
-            )
-        print(
-            f"[negatives] {len(rtt_neg_rows)} RTT perturbed rows (pending audit) = "
-            f"{rtt_info.get('total_generated')}/{rtt_info.get('total_requested')} requested "
-            f"(shortfall {rtt_info.get('total_shortfall')}, base_tier={rtt_info.get('base_tier')}, "
-            f"attempts={rtt_info.get('attempts_total')}, "
-            f"cache hits/misses={rtt_cache.get('hits')}/{rtt_cache.get('misses')}, "
-            f"models={len(rtt_info.get('model_versions') or {})}{rtt_typed_extra})",
-            flush=True,
-        )
-
-    # -- 4. sample pairs + triplets ------------------------------------------------------------
-    progress.emit("sampling", "start", base_rows=len(base_rows), negative_rows=len(neg_rows))
-    sampled_pairs = sample_pairs(anchors, langs, int(cfg["triplets"]["pairs_per_anchor"]), seed)
-    triplets, pairs_meta, skipped_combos = build_triplets(
-        anchors, langs, sampled_pairs, human_by_id, better_by_id, neg_rows, cfg, seed,
-    )
-    triplets = order_triplets_for_output(triplets, pairs_meta, cfg)
-    sampling_info = build_sampling_manifest(anchors, langs, pairs_meta, skipped_combos, triplets, cfg, seed)
-    print(f"[sampling] {len(sampled_pairs)} pairs sampled -> {len(triplets)} triplets (skipped combos={len(skipped_combos)})", flush=True)
-    progress.emit("sampling", "done", sampled_pairs=len(sampled_pairs), triplets=len(triplets),
-                  skipped_combos=len(skipped_combos))
-
-    # -- 5. order candidates -------------------------------------------------------------------
-    lang_order = {lg: i for i, lg in enumerate(langs)}
-    anchor_order = {a["anchor_id"]: i for i, a in enumerate(anchors)}
-    op_order = {op: i for i, op in enumerate(cfg["triplets"]["negative_ops"])}
-    tier_order = {"human": 0, "better": 1}
-    complexity_order = {"single": 0, "multi": 1, "rtt": 2}
-
-    def cand_sort_key(r: dict[str, Any]) -> tuple[Any, ...]:
-        return (
-            anchor_order.get(r.get("anchor_id"), 9999),
-            lang_order.get(r.get("lang"), 99),
-            KIND_ORDER.get(r.get("candidate_kind"), 99),
-            tier_order.get(r.get("base_tier"), 9)
-            if r.get("candidate_kind") in ("perturbed", "llm_perturbed", "rtt_perturbed") else 0,
-            complexity_order.get(r.get("complexity"), 0),
-            op_order.get(r.get("perturbation"), 99),
-            str(r.get("record_id") or ""),
-        )
-
-    all_rows = sorted([*human_rows, *better_rows, *neg_rows], key=cand_sort_key)
-
-    # -- 6. write outputs (staged, atomic) -----------------------------------------------------
-    progress.emit("write", "start", rows=len(all_rows), triplets=len(triplets), out_dir=str(out_dir))
-    final_out_dir = out_dir
-    final_out_dir.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=f".{final_out_dir.name}.staging-", dir=str(final_out_dir.parent)))
-    try:
-        usage, manifest = _write_triplet_outputs(
-            stage, final_out_dir, cfg=cfg, cfg_path=str(config_path), anchors=anchors, acq_res=acq_res,
-            human_rows=human_rows, better_rows=better_rows, neg_rows=neg_rows, rows=all_rows,
-            triplets=triplets, sampling_info=sampling_info, negatives_info=negatives_info,
-            calls=calls, failures=failures, backend=backend, seed=seed, data_dir=data_dir, no_llm=no_llm,
-            overrides=overrides, concurrency=concurrency, t_start=t_start,
-        )
-        _finalize_staging(stage, final_out_dir)
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage, ignore_errors=True)
-    print(f"[done] {final_out_dir} | anchors={len(anchors)} docs={len(anchors) * len(langs)} rows={len(all_rows)} "
-          f"triplets={len(triplets)} | backend={backend.name} | cost_usd={usage['summary']['cost_usd']} | elapsed={time.time() - t_start:.1f}s", flush=True)
-    progress.emit(
-        "build", "done", out_dir=str(final_out_dir), anchors=len(anchors),
-        docs=len(anchors) * len(langs), rows=len(all_rows), triplets=len(triplets),
-        backend=backend.name, cost_usd=usage["summary"]["cost_usd"],
-        elapsed_sec=round(time.time() - t_start, 1),
-    )
-    progress.close()
-    return final_out_dir
+    """Reject calls to the retired builder before reading configuration or starting any stages."""
+    raise ValueError("The legacy triplet builder is retired; use main.py with a strict Wikimedia CX config.")
 
 
 def _usage_summary(calls: list[dict[str, Any]], failures: list[dict[str, Any]]) -> dict[str, Any]:
@@ -5463,6 +5116,7 @@ def _document_public(a: dict[str, Any], lang: str) -> dict[str, Any]:
         "timestamp": d["timestamp"], "retrieved_at": d.get("retrieved_at"), "pageid": d.get("pageid"),
         "text": d["text"], "stats": dict(d["stats"]), "is_anchor_lang": bool(d["is_anchor_lang"]),
         "schema_version": SCHEMA_VERSION,
+        **({"cx": d["cx"]} if "cx" in d else {}),
     }
 
 
@@ -6508,7 +6162,7 @@ def _write_triplet_report(out_dir: Path, manifest: dict[str, Any], anchors_publi
     lines.append("")
     lines.append("## Sampled language pairs (balanced, deterministic)")
     lines.append("")
-    lines.append(f"- Total possible ordered pairs (`s≠t`): {samp['total_possible_pairs']} · sampled pairs: {samp['n_pairs_sampled']} ({samp['pairs_per_anchor']} per anchor) · seed {samp['seed']}")
+    lines.append(f"- Configured ordered pair types (`s≠t`): {samp['total_possible_pairs']} · sampled pairs: {samp['n_pairs_sampled']} (up to {samp['pairs_per_anchor']} per anchor) · seed {samp['seed']}")
     lines.append(f"- Source-language pair counts: {json.dumps(samp['source_pair_counts'])} · target-language pair counts: {json.dumps(samp['target_pair_counts'])}")
     lines.append("")
     lines.append(_md_table(["anchor_id", "s→t", "source roles", "positive tiers", "triplets"], [

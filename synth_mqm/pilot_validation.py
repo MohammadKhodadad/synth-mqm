@@ -9,8 +9,10 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from . import cx_training
 from .llm_perturb import normalize_prompt_version_id, resolve_perturb_prompt_version
-from .pilot_contract import RUNNER_NAME, STAGE_ORDER, _count_lines, _is_int, _sha256_file
+from .perturb import word_count
+from .pilot_contract import RUNNER_NAME, RUNNER_SCHEMA_VERSION, STAGE_ORDER, _count_lines, _is_int, _sha256_file
 from .rtt_perturb import (
     RTT_ALLOWED_HOPS,
     RTT_TYPES,
@@ -26,6 +28,7 @@ from .triplets import (
     DOCUMENT_GROUPS_FILE,
     SUBSET_DIR,
     _llm_prompt_versions_from_cfg,
+    sample_pairs,
 )
 
 _REQUIRED_OUTPUT_FILES = (
@@ -266,11 +269,14 @@ def validate_pilot_output(dataset_dir: str | Path) -> list[str]:
             return errors
     if manifest.get("dataset_type") != "triplets":
         errors.append(f"manifest.dataset_type is {manifest.get('dataset_type')!r}, expected 'triplets'")
-    runner = manifest.get("runner") or {}
+    runner = manifest.get("runner")
+    runner = runner if isinstance(runner, dict) else {}
     pilot = manifest.get("pilot") or {}
     cfgm = manifest.get("config") or {}
     if runner.get("name") != RUNNER_NAME:
         errors.append(f"manifest.runner.name must be {RUNNER_NAME!r}")
+    if not _is_int(runner.get("schema_version")) or runner["schema_version"] != RUNNER_SCHEMA_VERSION:
+        errors.append(f"manifest.runner.schema_version must be {RUNNER_SCHEMA_VERSION} for strict CX validation")
     if not pilot.get("run_id") or not pilot.get("signature"):
         errors.append("manifest.pilot.run_id/signature missing")
     langs = manifest.get("languages") or []
@@ -329,6 +335,43 @@ def validate_pilot_output(dataset_dir: str | Path) -> list[str]:
     docs = _read_jsonl(d / "documents.jsonl")
     anchors = _read_jsonl(d / "anchors.jsonl")
     rows = _read_jsonl(d / "candidates.jsonl")
+    acq = manifest.get("acquisition")
+    acq = acq if isinstance(acq, dict) else {}
+    if acq.get("source") != cx_training.SOURCE or acq.get("alignment") != cx_training.ALIGNMENT:
+        errors.append("manifest acquisition must specify the strict Wikimedia CX alignment")
+    if acq.get("selection_mode") not in ("inventory", "explicit_plan"):
+        errors.append("manifest acquisition.selection_mode invalid")
+    errors.extend(cx_training.coverage_errors(anchors, docs, langs, acq.get("min_target_languages"), acq.get("cx_inputs")))
+    errors.extend(cx_training.evidence_errors(docs, langs, acq.get("min_sections")))
+    try:
+        if acq.get("coverage") != cx_training.coverage_stats(docs, langs):
+            errors.append("manifest acquisition.coverage differs from actual documents")
+        if acq.get("pages") != cx_training.page_claims(anchors, docs):
+            errors.append("manifest acquisition.pages differs from anchor/document claims")
+    except (KeyError, TypeError, AttributeError):
+        errors.append("cannot compute CX coverage and page claims from malformed rows")
+    if (acq.get("titles") != [a.get("source_title") for a in anchors]
+            or acq.get("topics") != {a.get("anchor_id"): a.get("topic") for a in anchors}
+            or acq.get("fallback_titles") != []):
+        errors.append("manifest acquisition title/topic/no-fallback claims differ from anchors")
+    lo, hi = acq.get("min_words"), acq.get("max_words")
+    length_bounds_valid = _is_int(lo) and _is_int(hi) and cx_training.MIN_LONG_WORDS <= lo <= hi
+    if not length_bounds_valid:
+        errors.append("manifest acquisition.min_words/max_words are invalid CX length bounds")
+    base_info = acq.get("base_corpus")
+    base_info = base_info if isinstance(base_info, dict) else {}
+    target = base_info.get("target_anchors")
+    if not _is_int(target) or target < 1 or target != len(anchors):
+        errors.append("manifest acquisition.base_corpus.target_anchors must match the positive anchor count")
+    quotas = base_info.get("topic_quotas")
+    observed = Counter(a["topic"] for a in anchors if isinstance(a.get("topic"), str) and a["topic"].strip())
+    if (not isinstance(quotas, dict) or not quotas
+            or any(not topic.strip() or not _is_int(n) or n < 0 for topic, n in quotas.items())
+            or sum(observed.values()) != len(anchors)
+            or {topic: n for topic, n in quotas.items() if n} != dict(observed)):
+        errors.append("manifest acquisition.base_corpus.topic_quotas must match the observed anchor counts by topic")
+    if acq.get("selection_mode") == "inventory" and set(observed) != {"CX inventory"}:
+        errors.append("inventory mode must not claim inferred topics")
     triplets = _read_jsonl(d / "triplets.jsonl")
     try:
         usage = json.loads((d / "usage.json").read_text(encoding="utf-8"))
@@ -383,10 +426,13 @@ def validate_pilot_output(dataset_dir: str | Path) -> list[str]:
             errors.append(f"doc {did}: unknown anchor_id")
             continue
         a = anchor_by_id[aid]
-        ad = (a.get("docs") or {}).get(lg) or {}
+        ad = (a["docs"].get(lg) or {}) if isinstance(a.get("docs"), dict) else {}
         if not ad or ad.get("doc_id") != did or ad.get("url") != doc.get("url") or ad.get("title") != doc.get("title") \
-                or str(ad.get("revision_id")) != str(doc.get("revision_id")) \
-                or ad.get("word_count") != (doc.get("stats") or {}).get("words"):
+                or ad.get("revision_id") != doc.get("revision_id") or ad.get("timestamp") != doc.get("timestamp") \
+                or ad.get("word_count") != (doc.get("stats") or {}).get("words") \
+                or ad.get("chars") != (doc.get("stats") or {}).get("chars") \
+                or ad.get("is_anchor_lang") is not (lg == ANCHOR_LANG) or doc.get("is_anchor_lang") is not (lg == ANCHOR_LANG) \
+                or doc.get("topic") != a.get("topic") or doc.get("source_title") != a.get("source_title"):
             errors.append(f"doc {did}: anchor entry differs from documents.jsonl")
         gc = doc.get("group_counts")
         if not isinstance(gc, dict) or set(gc) != set(CANDIDATE_GROUPS):
@@ -396,12 +442,16 @@ def validate_pilot_output(dataset_dir: str | Path) -> list[str]:
         text = doc.get("text")
         if not isinstance(text, str) or not text.strip():
             errors.append(f"doc {did}: empty text")
-    for aid, _a in anchor_by_id.items():
-        for lg in langs:
-            if f"{aid}:{lg}" not in doc_by_id:
-                errors.append(f"missing document {aid}:{lg}")
-    if len(docs) != len(anchors) * len(langs):
-        errors.append(f"documents {len(docs)} != anchors {len(anchors)} x languages {len(langs)}")
+        else:
+            words = word_count(text)
+            if (doc.get("stats") or {}).get("words") != words or (doc.get("stats") or {}).get("chars") != len(text):
+                errors.append(f"doc {did}: stats do not match document text")
+            if length_bounds_valid and not lo <= words <= hi:
+                errors.append(f"doc {did}: word count outside CX acquisition bounds")
+    for aid, a in anchor_by_id.items():
+        ad = a.get("docs")
+        if not isinstance(ad, dict) or ad.keys() != {lg for lg in langs if f"{aid}:{lg}" in doc_by_id}:
+            errors.append(f"{aid}: anchor document map differs from present languages")
 
     # Candidate rows: human-only, labels, prefixes, groups.
     row_by_id: dict[str, dict[str, Any]] = {}
@@ -432,6 +482,8 @@ def validate_pilot_output(dataset_dir: str | Path) -> list[str]:
         doc = doc_by_id.get(str(r.get("doc_id")))
         if doc is None or doc.get("anchor_id") != aid or doc.get("lang") != lg:
             errors.append(f"{rid}: doc_id does not match anchor/lang")
+        elif any(r.get(key) != doc.get(key) for key in ("title", "url", "revision_id", "timestamp")):
+            errors.append(f"{rid}: candidate attribution differs from document")
         ann = r.get("annotations")
         if not isinstance(ann, dict):
             errors.append(f"{rid}: annotations missing")
@@ -449,6 +501,9 @@ def validate_pilot_output(dataset_dir: str | Path) -> list[str]:
         if r.get("group") != expected_group:
             errors.append(f"{rid}: group {r.get('group')!r} != {expected_group!r}")
         if kind == "human":
+            prov = r.get("provenance")
+            if not isinstance(prov, dict) or prov.get("source") != cx_training.SOURCE or doc is None or prov.get("cx") != doc.get("cx"):
+                errors.append(f"{rid}: CX candidate provenance differs from document")
             key = (str(aid), str(lg))
             if key in seen_human:
                 errors.append(f"{rid}: duplicate human row for {key}")
@@ -968,8 +1023,34 @@ def validate_pilot_output(dataset_dir: str | Path) -> list[str]:
     rttnegpp = int(cfgm.get("rtt_negatives_per_positive") or 0)
     samp = manifest.get("sampling") or {}
     pairs = samp.get("pairs") or []
+    if not isinstance(pairs, list) or any(not isinstance(p, dict) for p in pairs):
+        errors.append("sampling.pairs must be a list of objects")
+        pairs = []
     if samp.get("n_pairs_sampled") != len(pairs):
         errors.append("sampling.n_pairs_sampled != len(pairs)")
+    actual_language_sets: dict[str, set[str]] = {}
+    for doc in docs:
+        actual_language_sets.setdefault(doc["anchor_id"], set()).add(doc["lang"])
+    sampling_anchors = [
+        {"anchor_id": aid, "languages": [lg for lg in langs if lg in actual_language_sets.get(aid, ())]}
+        for aid in anchor_by_id
+    ]
+    pair_fields = ("anchor_id", "source_lang", "target_lang")
+    pair_limit, seed = cfgm.get("pairs_per_anchor"), cfgm.get("seed")
+    if not _is_int(pair_limit) or not 1 <= pair_limit <= len(langs) * (len(langs) - 1) or not _is_int(seed):
+        errors.append("invalid CX sampling configuration")
+    else:
+        expected = sample_pairs(sampling_anchors, langs, pair_limit, seed)
+        available_count = sum(len(a["languages"]) * (len(a["languages"]) - 1) for a in sampling_anchors)
+        src_counts = Counter(p["source_lang"] for p in expected)
+        tgt_counts = Counter(p["target_lang"] for p in expected)
+        if ([{k: p.get(k) for k in pair_fields} for p in pairs] != expected
+                or samp.get("total_available_anchor_pairs") != available_count
+                or samp.get("total_possible_pairs") != len(langs) * (len(langs) - 1)
+                or samp.get("source_pair_counts") != {lg: src_counts[lg] for lg in langs}
+                or samp.get("target_pair_counts") != {lg: tgt_counts[lg] for lg in langs}
+                or samp.get("pairs_per_anchor") != pair_limit or samp.get("seed") != seed):
+            errors.append("sampling claims differ from deterministic sampling of present languages")
     triplet_by_id: dict[str, dict[str, Any]] = {}
     trip_by_pair: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for t in triplets:
@@ -1145,6 +1226,8 @@ def validate_pilot_output(dataset_dir: str | Path) -> list[str]:
                 if forbidden in t:
                     errors.append(f"triplet {tid}: deterministic negative triplet must not carry {forbidden}")
     # Per-pair combo quotas.
+    if set(trip_by_pair) - {tuple(p.get(k) for k in pair_fields) for p in pairs}:
+        errors.append("triplets reference unsampled pairs")
     for p in pairs:
         aid, s_lang, t_lang = str(p.get("anchor_id")), p.get("source_lang"), p.get("target_lang")
         ptrips = trip_by_pair.get((aid, str(s_lang), str(t_lang)), [])

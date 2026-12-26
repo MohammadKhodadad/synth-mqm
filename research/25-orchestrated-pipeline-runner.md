@@ -1,5 +1,9 @@
 # 25 — Generic config-driven pipeline orchestrator
 
+Historical implementation note: the linked-article acquisition and commands below are
+not valid training inputs. See the [README](../README.md#inventory-preflight-and-deployment) for
+the current Wikimedia CX inventory workflow, variable target coverage, and offline capacity preflight.
+
 Task record: `research/reviews/tasks/pilot1000-runner.md` (filename retained; the implementation is
 generic and not named after any particular corpus size).
 
