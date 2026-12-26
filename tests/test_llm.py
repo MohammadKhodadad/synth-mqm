@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 
@@ -163,16 +165,86 @@ def _resp(content, *, finish="stop", refusal=None, prompt=1000, completion=400, 
     return SimpleNamespace(choices=[choice], usage=usage)
 
 
-def _api_error(cls, status, message):
+def _api_error(cls, status, message, *, body=None):
     req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
     resp = httpx.Response(status, request=req)
-    return cls(message, response=resp, body=None)
+    return cls(message, response=resp, body=body)
 
 
 def _mock_backend(tmp_path, responses, **kwargs):
     b = OpenAIJSONBackend(api_key="test-key", repo_root=tmp_path, **kwargs)
     b.client = _FakeClient(responses)
     return b
+
+
+_LEGACY_REJECTION = ("Unsupported parameter: 'max_tokens' is not supported with this model. "
+                     "Use 'max_completion_tokens' instead.")
+
+
+@pytest.mark.parametrize("error", [
+    pytest.param({
+        "message": _LEGACY_REJECTION,
+        "param": "max_tokens", "code": "unsupported_parameter",
+    }, id="legacy-rejected"),
+    pytest.param({"message": _LEGACY_REJECTION}, id="legacy-rejected-text"),
+    pytest.param({
+        "message": "Invalid value for 'max_completion_tokens': must be between 1 and 16384.",
+        "param": "max_completion_tokens", "code": "integer_above_max_value",
+    }, id="range"),
+    pytest.param({
+        "message": "The model only supports 8192 tokens; reduce reasoning or max_completion_tokens.",
+        "code": "context_length_exceeded",
+    }, id="context"),
+    pytest.param({
+        "message": "Unsupported parameter value: 'max_completion_tokens' must be between 1 and 16384.",
+    }, id="unstructured-range"),
+    pytest.param({
+        "message": "Unknown parameter: 'max_completion_tokens'.",
+        "param": "max_completion_tokens", "code": "invalid_value",
+    }, id="structured-code-overrides-text"),
+])
+def test_token_limit_400_does_not_change_luna_style(tmp_path, error):
+    err = _api_error(openai.BadRequestError, 400, error["message"], body=error if "code" in error else None)
+    b = _mock_backend(tmp_path, [err, _resp('{"ok": true}')], model="luna")
+    with pytest.raises(llm.LLMError) as exc:
+        b.complete_json("bad", "SYS", "bad", schema_name="s", schema={})
+    assert exc.value.__cause__ is err
+    assert b.complete_json("good", "SYS", "good", schema_name="s", schema={}).parsed == {"ok": True}
+    assert [c.get("max_completion_tokens") for c in b.client.chat.completions.calls] == [4096, 4096]
+    assert all(c["reasoning_effort"] == "low" and "max_tokens" not in c for c in b.client.chat.completions.calls)
+
+
+@pytest.mark.parametrize("body,message", [
+    ({"param": "max_completion_tokens", "code": "unsupported_parameter"}, "Parameter unavailable."),
+    (None, "Unsupported parameter: 'max_completion_tokens' is not supported with this model. "
+           "Use 'max_tokens' instead."),
+    ("Unknown parameter: 'max_completion_tokens'.", "Error code: 400"),
+])
+def test_sync_token_limit_legacy_fallback(tmp_path, body, message):
+    err = _api_error(openai.BadRequestError, 400, message, body=body)
+    b = _mock_backend(tmp_path, [err, _resp('{"ok": true}')], model="legacy-model", max_retries=1)
+    out = b.complete_json("r", "SYS", "USER", schema_name="s", schema={}, max_output_tokens=123)
+    assert out.parsed == {"ok": True} and out.attempts == 1
+    first, second = b.client.chat.completions.calls
+    assert first["max_completion_tokens"] == second["max_tokens"] == 123
+    assert "max_tokens" not in first and "max_completion_tokens" not in second
+
+
+def test_parallel_legacy_token_errors_apply_to_the_parameter_actually_sent(tmp_path):
+    both_sent = Barrier(2, timeout=5)
+    b = _mock_backend(tmp_path, [], model="legacy-model", max_retries=1)
+
+    def create(**kwargs):
+        if "max_completion_tokens" in kwargs:
+            both_sent.wait()
+            raise _api_error(openai.BadRequestError, 400, "Unknown parameter: 'max_completion_tokens'.")
+        assert kwargs["max_tokens"] == 4096
+        return _resp('{"ok": true}')
+
+    b.client.chat.completions.create = create
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [pool.submit(b.complete_json, rid, "SYS", rid, schema_name="s", schema={}) for rid in ("a", "b")]
+        assert [call.result().parsed for call in calls] == [{"ok": True}, {"ok": True}]
 
 
 def test_json_object_fallback_embeds_schema_in_system_prompt(tmp_path):
@@ -565,3 +637,33 @@ def test_batch_backend_style_value_error_does_not_flip_style(tmp_path):
     err = res["r1"]
     assert isinstance(err, LLMValidationError) and "bad_request" in str(err.problems)
     assert b._style["use_temperature"] is True and b._style["schema_mode"] == "json_schema"
+
+
+def test_batch_token_errors_retry_only_positive_legacy_rejections(tmp_path):
+    errors = {
+        "legacy-code": {"param": "max_completion_tokens", "code": "unsupported_parameter"},
+        "legacy-text": {"message": "Unrecognized request argument supplied: max_completion_tokens"},
+        "wrong-param": {
+            "param": "max_tokens", "code": "unsupported_parameter",
+            "message": _LEGACY_REJECTION,
+        },
+        "range": {"message": "Invalid parameter: 'max_completion_tokens' must be between 1 and 16384."},
+        "context": {"message": "The model only supports 8192 tokens; reduce max_completion_tokens.",
+                    "code": "context_length_exceeded"},
+    }
+
+    def responder(cid, body):
+        if cid.startswith("legacy-") and "max_tokens" in body:
+            assert body["max_tokens"] == 123 and "max_completion_tokens" not in body
+            return _batch_ok({"ok": True})
+        assert body["max_completion_tokens"] == 123 and "max_tokens" not in body
+        return 400, {"error": errors[cid]}
+
+    b = _batch_backend(tmp_path, responder, model="legacy-model")
+    out = run_json_requests(b, [JSONRequest(cid, "SYS", cid, "s", {}, max_output_tokens=123) for cid in errors])
+    for cid in ("legacy-code", "legacy-text"):
+        assert isinstance(out[cid], ChatResponse) and out[cid].parsed == {"ok": True} and out[cid].attempts == 1
+    for cid in ("wrong-param", "range", "context"):
+        assert isinstance(out[cid], LLMValidationError) and errors[cid]["message"] in str(out[cid])
+    assert len(b.client.inputs) == 2
+    assert {line["custom_id"] for line in b.client.inputs[1]} == {"legacy-code", "legacy-text"}

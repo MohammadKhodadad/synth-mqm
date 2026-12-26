@@ -26,6 +26,20 @@ from typing import Any
 DEFAULT_MODEL = "gpt-6-luna"
 MODEL_ALIASES = {"luna": "gpt-6-luna", "gpt6-luna": "gpt-6-luna"}
 
+_MODERN_TOKEN_PARAM = "max_completion_tokens"
+_LEGACY_TOKEN_PARAM = "max_tokens"
+_UNSUPPORTED_PARAM_CODES = ("unsupported_parameter", "unknown_parameter", "unrecognized_parameter")
+_UNSUPPORTED_MODERN_TOKEN_MESSAGE = re.compile(
+    r"""(?:
+        (?:unsupported|unknown)\s+parameter\s*:?\s*['"`]?max_completion_tokens['"`]?
+        |unrecognized\s+request\s+argument\s+supplied:\s*['"`]?max_completion_tokens['"`]?
+        |(?:(?:unsupported|invalid)\s+parameter:\s*)?['"`]?max_completion_tokens['"`]?
+            \s+is\s+not\s+supported(?:\s+(?:with|by|for)\s+this\s+model)?
+        |this\s+model\s+does\s+not\s+support\s+['"`]?max_completion_tokens['"`]?
+    )\.?(?:\s+use\s+['"`]?max_tokens['"`]?\s+instead\.?)?""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
 # USD per 1M tokens (Standard tier, https://developers.openai.com/api/docs/pricing, checked 2026-12-16)
 MODEL_PRICES_PER_MTOK: dict[str, dict[str, float]] = {
     "gpt-6-luna": {"input": 0.10, "cached_input": 0.01, "output": 0.50},
@@ -286,7 +300,7 @@ class OpenAIJSONBackend:
         # temperature whenever reasoning is enabled and fall back if a model rejects a parameter.
         self._style = {
             "schema_mode": "json_schema",
-            "max_param": "max_completion_tokens",
+            "max_param": _MODERN_TOKEN_PARAM,
             "use_reasoning": reasoning_effort is not None,
             "use_temperature": (reasoning_effort in (None, "none")),
         }
@@ -324,6 +338,33 @@ class OpenAIJSONBackend:
             raise
 
     # -- one API call ---------------------------------------------------------------------------
+    def _maybe_adapt_token_limit(self, sent_param: str | None, body: Any, msg: str) -> bool | None:
+        """Return whether to retry a token/context 400, or None for an unrelated error."""
+        error = body if isinstance(body, dict) else {}
+        if isinstance(error.get("error"), dict):
+            error = error["error"]
+        param, code = error.get("param"), error.get("code")
+        detail = error.get("message")
+        if not isinstance(detail, str) or not detail:
+            detail = body if isinstance(body, str) else msg
+        if code == "context_length_exceeded":
+            return False
+        if param not in (_MODERN_TOKEN_PARAM, _LEGACY_TOKEN_PARAM):
+            if param or not re.search(r"\b(?:max_completion_tokens|max_tokens)\b", detail, re.IGNORECASE):
+                return None
+        if sent_param == _LEGACY_TOKEN_PARAM or param == _LEGACY_TOKEN_PARAM:
+            return False
+        if code in _UNSUPPORTED_PARAM_CODES and param == _MODERN_TOKEN_PARAM:
+            unsupported = True
+        elif not code or code == "invalid_request_error" or code in _UNSUPPORTED_PARAM_CODES:
+            unsupported = bool(_UNSUPPORTED_MODERN_TOKEN_MESSAGE.fullmatch(detail.strip()))
+        else:
+            unsupported = False
+        if unsupported:
+            # This is a one-way transition; another in-flight modern request may have learned it already.
+            self._style["max_param"] = _LEGACY_TOKEN_PARAM
+        return unsupported
+
     def _chat_once(self, system: str, user: str, schema_name: str, schema: dict[str, Any],
                    max_output_tokens: int | None = None) -> tuple[str, dict[str, int], int]:
         """Single chat completion with transport retries and parameter-style fallbacks.
@@ -346,10 +387,11 @@ class OpenAIJSONBackend:
                 schema_text = ("\n\nReturn ONLY a JSON object matching this JSON Schema (no markdown):\n"
                                + json.dumps(schema, ensure_ascii=False))
             messages = [{"role": "system", "content": system + schema_text}, {"role": "user", "content": user}]
+            sent_max_param = self._style["max_param"]
             kwargs: dict[str, Any] = {
                 "model": self.model,
                 "messages": messages,
-                self._style["max_param"]: max_tokens,
+                sent_max_param: max_tokens,
             }
             if self._style.get("use_temperature", True):
                 kwargs["temperature"] = self.temperature
@@ -393,6 +435,13 @@ class OpenAIJSONBackend:
                 raise LLMConfigError(f"Model {self.model!r} not found or not accessible: {exc}") from exc
             except openai.BadRequestError as exc:
                 msg = str(exc)
+                token_retry = self._maybe_adapt_token_limit(sent_max_param, exc.body, exc.message)
+                if token_retry is True:
+                    style_error = exc
+                    attempts = max(0, attempts - 1)
+                    continue
+                if token_retry is False:
+                    raise LLMError(f"OpenAI bad request for model {self.model!r}: {msg}") from exc
                 low = msg.lower()
                 if "reasoning" in low and self._style["use_reasoning"]:
                     self._style["use_reasoning"] = False
@@ -401,11 +450,6 @@ class OpenAIJSONBackend:
                     continue
                 if ("response_format" in low or "json_schema" in low or "schema" in low) and self._style["schema_mode"] == "json_schema":
                     self._style["schema_mode"] = "json_object"
-                    style_error = exc
-                    attempts = max(0, attempts - 1)
-                    continue
-                if ("max_completion_tokens" in low or "max_tokens" in low) and self._style["max_param"] == "max_completion_tokens":
-                    self._style["max_param"] = "max_tokens"
                     style_error = exc
                     attempts = max(0, attempts - 1)
                     continue
@@ -710,12 +754,15 @@ class OpenAIBatchBackend(OpenAIJSONBackend):
             raise  # pragma: no cover
 
     # -- style / request body --------------------------------------------------------------------
-    def _maybe_adapt_style(self, msg: str) -> bool:
+    def _maybe_adapt_style(self, msg: str, body: Any, sent_max_param: str | None) -> bool:
         """Mirror the synchronous backend's parameter-style fallbacks after a 400 error.
 
         Matching is deliberately narrow (unsupported / not supported / invalid parameter ...) so a
         value error such as "temperature must be between 0 and 2" does not flip the request style.
         """
+        token_retry = self._maybe_adapt_token_limit(sent_max_param, body, msg)
+        if token_retry is not None:
+            return token_retry
         low = msg.lower()
         hints = ("unsupported", "not supported", "does not support", "not allowed", "unrecognized",
                  "unknown parameter", "invalid parameter")
@@ -729,10 +776,6 @@ class OpenAIBatchBackend(OpenAIJSONBackend):
         if ("response_format" in low or "json_schema" in low or "schema" in low) and self._style["schema_mode"] == "json_schema":
             if unsupported_param("schema") or unsupported_param("response_format") or unsupported_param("json_schema"):
                 self._style["schema_mode"] = "json_object"
-                return True
-        if ("max_completion_tokens" in low or "max_tokens" in low) and self._style["max_param"] == "max_completion_tokens":
-            if unsupported_param("max_completion_tokens") or unsupported_param("max_tokens"):
-                self._style["max_param"] = "max_tokens"
                 return True
         if ("temperature" in low or "top_p" in low) and self._style.get("use_temperature", True):
             if unsupported_param("temperature") or unsupported_param("top_p"):
@@ -790,6 +833,7 @@ class OpenAIBatchBackend(OpenAIJSONBackend):
             st = pending[rid]
             req: JSONRequest = st["req"]
             body = self._batch_body(req.system, st["user_current"], req.schema_name, req.schema, st["max_tokens"])
+            st["sent_max_param"] = _MODERN_TOKEN_PARAM if _MODERN_TOKEN_PARAM in body else _LEGACY_TOKEN_PARAM
             lines.append(json.dumps({"custom_id": rid, "method": "POST", "url": "/v1/chat/completions", "body": body},
                                     ensure_ascii=False))
         data = ("\n".join(lines) + "\n").encode("utf-8")
@@ -964,7 +1008,7 @@ class OpenAIBatchBackend(OpenAIJSONBackend):
                 continue
             if status_code == 400:
                 emsg = _error_message(body)
-                if self._maybe_adapt_style(emsg):
+                if self._maybe_adapt_style(emsg, body, st.get("sent_max_param")):
                     next_pending[rid] = st  # parameter-style retry, not counted as an attempt
                     continue
                 out[rid] = LLMValidationError(
