@@ -1,0 +1,141 @@
+{
+  "stage": "acquire",
+  "out_dir": "data/pairwise-v1",
+  "clean_merge": {
+    "cap_per_source_tier": 1000,
+    "rows_per_file_by_source": {"multi_eurlex": 5000},
+    "targets_by_source": {"multi_eurlex": {"short": 1000, "medium": 2000, "long": 3000}},
+    "topical": {
+      "pool_per_source": 10000, "batch_size": 16, "max_members": 96, "min_similarity": 0.60, "max_neighbors_per_seed": 128
+    }
+  },
+  "excluded": {"CCAligned": "Upstream-only; this milestone uses Hugging Face files only."},
+  "profile": {
+    "rows_per_file": 2000,
+    "parquet_row_groups": 8,
+    "parquet_batch_size": 16,
+    "json_line_bytes": 8388608,
+    "par3_human_versions_per_row": 3,
+    "long_english_words": 200,
+    "wmt_min_group_segments": 3
+  },
+  "sources": [
+    {
+      "kind": "multi_eurlex",
+      "repo": "coastalcph/multi_eurlex",
+      "revision": "d0318b7f68f43f7d77797437ce172d899254cd0f",
+      "languages": ["en", "de", "fr", "pt", "es"],
+      "files": [
+        ["data/multi_eurlex.tar.gz", 2770050147, "3a2195bc01c7aea0e302bc7af94f2f55f0c15cdeabfe4e086c083196069a2e83"]
+      ]
+    },
+    {
+      "kind": "par3",
+      "repo": "cdomingoenrich/par3-source-target",
+      "revision": "2112992a9e83e304fa6fc872a876c0cefcea8b20",
+      "languages": ["fr", "de", "pt", "es", "zh", "ja", "ru"],
+      "files": [
+        ["data/train-00000-of-00001.parquet", 89077580, "efa01bb38d16eb5ef12973b5935bb97ccb95b069e9383247a4fc3986fa03a76e"]
+      ]
+    },
+    {
+      "kind": "dochplt",
+      "repo": "HPLT/DocHPLT",
+      "revision": "76a591ec3c014d0ac4193a3cbdfc12689616a8d3",
+      "files": [
+        ["en-ja/train-00101-of-00299.parquet", 89090549, "287a68e4f6538a2c5a28ddd67509e4d1e1e934bfd9b2d378b8faee57f0aa71a4"]
+      ]
+    },
+    {
+      "kind": "un_pc",
+      "repo": "Helsinki-NLP/un_pc",
+      "revision": "99a0348ce711ec6b30d5f18d70c0d30c971011c7",
+      "files": [
+        ["en-es/train-00000-of-00017.parquet", 233022663, "43358ee5d690d8d4b868d7a2e0b4b63af0f2de830c4551f76c24120d08cf8880"],
+        ["en-fr/train-00000-of-00020.parquet", 242317573, "bb1436f084629207a97b446c1a5205c6e94b6955f0634f5f0a5c362631515ac8"],
+        ["en-ru/train-00000-of-00023.parquet", 213333442, "3b49de79675cfd006fdb3dc79ccfe9a5f13c385eb282733dedf2d13f23c6e5ee"],
+        ["en-zh/train-00000-of-00010.parquet", 276561678, "8af0c8be718c2faf0b5c1b4f3a5a70e0498d9cbae0c2096413f39789102e2d5f"],
+        ["es-fr/train-00000-of-00019.parquet", 229146596, "cbb67220f011f8a689a009ca66ac5cb7ea620095c75d23b20d2413b4391a901d"],
+        ["es-ru/train-00000-of-00022.parquet", 212367672, "9557d67fd4f4d79ebe5e3b09bea6541ce13489e4a739d0076e974fb8f73607df"],
+        ["es-zh/train-00000-of-00011.parquet", 273734007, "73ca9d23782120a0b621e4ba91f8337802cf2f55508ee2a58f2ad0f5019a5ab4"],
+        ["fr-ru/train-00000-of-00025.parquet", 212655658, "462416096ae269c6df3de5c2a5609c6ddaf863605ae145e7c0dd9f8f90e5f7f9"],
+        ["fr-zh/train-00000-of-00012.parquet", 258534409, "bf6206f8c50df8e6ddf24505e65d09e062182e50a8a31302169c6b6c55ce022e"],
+        ["ru-zh/train-00000-of-00016.parquet", 247135986, "00e4cbc3f561640774d5202451a6cdbf3675329cacad79ccb11477d6b097a785"]
+      ]
+    },
+    {
+      "kind": "scielo",
+      "repo": "community-datasets/scielo",
+      "revision": "b75af86290cdd8b54d582e11c2f388a1055686a0",
+      "files": [
+        ["en-es/train-00000-of-00001.parquet", 39938803, "143ad22a514c530dc56e50346ecacc18447ac1dfffdd2ea085c4d85475fe677a"],
+        ["en-pt/train-00000-of-00003.parquet", 188756689, "7275ed1077c3307c878aee1847d44379b9b826a7510a00ae77e7c8ff1f088924"],
+        ["en-pt-es/train-00000-of-00001.parquet", 80329522, "38e186aad1c4c0c629330055a7540596085ff811bd637bc00bb605da35b9d898"]
+      ]
+    },
+    {
+      "kind": "opus100",
+      "repo": "Helsinki-NLP/opus-100",
+      "revision": "805090dc28bf78897da9641cdf08b61287580df9",
+      "files": [
+        ["de-en/train-00000-of-00001.parquet", 116173753, "496a8ce873740047105f4cc9b503c94f78e8446ad02b48d24d137b54cd8f4aec"],
+        ["en-es/train-00000-of-00001.parquet", 99628776, "f62b9ab638576b8de12375f26b9d2f9162e1b3ac9877f6f97fe29511806ab02c"],
+        ["en-fr/train-00000-of-00001.parquet", 141590671, "ddd10852ab60339e51067ec15876ae1759e4e0bedf6fbba9e8a942a099a8bcc3"],
+        ["en-ja/train-00000-of-00001.parquet", 64537336, "26c3812774074c1197cc2f5b320789e941efd80f94ead09814f483d11bf334ca"],
+        ["en-pt/train-00000-of-00001.parquet", 87224895, "b02431a2521e2eb29e87bfea1dd3e1b3f94fb4875250d59d6ad81f303e54323d"],
+        ["en-ru/train-00000-of-00001.parquet", 123840514, "9b0b9580abef16fa28d74d2eeae359844e5ad372ebbfb6f8c8560add85aa69de"],
+        ["en-zh/train-00000-of-00001.parquet", 142700288, "e48b522a92493526c39bb9417a5ece77cf406b07c59797bc652072b296914dd9"],
+        ["de-fr/test-00000-of-00001.parquet", 311929, "efa534f446148c71fc0f9898e48071197a4dfeaf3a9b281bffa88e61227842e3"],
+        ["de-ru/test-00000-of-00001.parquet", 203225, "fc0f5c583e82cf3a18befdfc981eb81c8450a11f406acccb20593c14c8894a63"],
+        ["de-zh/test-00000-of-00001.parquet", 215301, "e1c97f214981d944ca1a15f4a8bee04eace89fce6f9cc8cb6c1731f1525dfd45"],
+        ["fr-ru/test-00000-of-00001.parquet", 426179, "b7ddcc16837727a54fb245b3d8ad4553296d269160d87df231ed06c4c73c7b6b"],
+        ["fr-zh/test-00000-of-00001.parquet", 418661, "d51908bc37b7a31919de9e5c7033ea3e560a99c6e9d983ca9543c46a01a38206"],
+        ["ru-zh/test-00000-of-00001.parquet", 534430, "6d2c2e22b40d27227ca3f96073f723f4f3fa5a8a259f4f38f14154274e6d2a2a"]
+      ]
+    },
+    {
+      "kind": "wmt24pp",
+      "repo": "google/wmt24pp",
+      "revision": "fd7405c06494bc66a57b25f55d217a72f96e60dc",
+      "files": [
+        ["en-de_DE.jsonl", 844048, "c9364c8e1e089e848b674b9990c0c7ec903e4847"],
+        ["en-es_MX.jsonl", 837846, "252f987fd26192bb869c9ff205f65e34b7806c9c"],
+        ["en-fr_CA.jsonl", 883795, "4eef7a3780ddd0acd2a7ba5c0f4edbd05a759339"],
+        ["en-fr_FR.jsonl", 872013, "19bdea5813055003b7cd04ccf0d40ecdaaa89afc"],
+        ["en-ja_JP.jsonl", 1332480, "576030765949f9bb799621457946d23f72f00395"],
+        ["en-pt_BR.jsonl", 825656, "b34b77514c70b66e145a763d4915f319fd47e050"],
+        ["en-pt_PT.jsonl", 835631, "6d79f5b1cd8cf14bf9bdbe901d77b16cba6cca49"],
+        ["en-ru_RU.jsonl", 2245729, "e0670263a914304c080a1387224450218de5c380"],
+        ["en-zh_CN.jsonl", 1061605, "f3b9e41a187cca4490955223b0e028de80405b60"],
+        ["en-zh_TW.jsonl", 1046003, "b174cd3f00a2adb0acacb8a1343c4e157b7eefba"]
+      ]
+    }
+  ],
+  "pairwise_negatives": {
+    "base": {
+      "manifest_sha256": "31e02a9cf8d813fe207cffc03562eddf1c0cce609ca86e29e0209d0173d57ff7",
+      "rows_sha256": "71a4276ca774324f3c2d0d2d0f636b4d35e761d466630ee23e5f060607cace88",
+      "rows": 11250,
+      "bytes": 162190187
+    },
+    "pilot": {
+      "strategy": "multi_eurlex_native_full_act_en_query",
+      "query_language": "en",
+      "lanes": ["de", "es", "fr", "pt"],
+      "target_per_lane": 25,
+      "seed": 13,
+      "max_side_chars": 100000
+    },
+    "deterministic": {"ops": ["sentence_delete", "sentence_duplicate"]},
+    "rtt": {
+      "provider": "argos",
+      "pivot": "en",
+      "segments": [2, 4],
+      "sentence_fraction": 0.08,
+      "max_attempts": 12,
+      "edit_ratio": [0.01, 0.35],
+      "word_length_ratio": [0.6, 1.7]
+    },
+    "llm": {"enabled": false, "max_variants": 0, "max_cost_usd": 0}
+  }
+}
