@@ -47,8 +47,12 @@ CHAPTER = re.compile(r'^<CHAPTER ID=(?:"([0-9]+)"|([0-9]+))\s*>$', re.ASCII)
 SPEAKER = re.compile(r'^<SPEAKER ID=(?:"([0-9]+)"|([0-9]+))(?:\s[^<>]*)?>$', re.ASCII)
 WORD = re.compile(r"[^\W_]+(?:['’\-][^\W_]+)*")
 THRESHOLDS = (1000, 3000)
+ALIGNER = "sentence-align-corpus.perl"
+UPSTREAM_SPLITTER = b'my $preprocessor = "$Bin/tools/split-sentences.perl -q";\n'
+INTERPRETED_SPLITTER = b'my $preprocessor = "perl -w -- $Bin/tools/split-sentences.perl -q";\n'
+TOOLKIT_RUNTIME_ADAPTATION = "perl-interpreted-splitter-v1"
 TOOL_FILES = (
-    "sentence-align-corpus.perl",
+    ALIGNER,
     "tools/split-sentences.perl",
     *(f"tools/nonbreaking_prefixes/nonbreaking_prefix.{lang}" for lang in LANGUAGES),
 )
@@ -154,10 +158,18 @@ def install_tools(input_path, workspace):
             member = archive.getmember(name)
             if not member.isfile() or member.issparse():
                 raise PilotError("invalid official tool member")
+            contents = archive.extractfile(member).read()
+            if name == ALIGNER:
+                # Preserve noexec: the pinned upstream aligner otherwise starts the splitter by its shebang.
+                lines = contents.splitlines(keepends=True)
+                if lines.count(UPSTREAM_SPLITTER) != 1:
+                    raise PilotError("unexpected official aligner splitter invocation")
+                lines[lines.index(UPSTREAM_SPLITTER)] = INTERPRETED_SPLITTER
+                contents = b"".join(lines)
             out = workspace / name
             out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(archive.extractfile(member).read())
-            out.chmod(0o700)
+            out.write_bytes(contents)
+            out.chmod(0o600)
 
 
 @dataclass
@@ -426,7 +438,7 @@ def profile_pairs(sample, workspace):
             else:
                 eligible.append(name)
         if eligible:
-            run_official(workspace, ["sentence-align-corpus.perl", "en", target])
+            run_official(workspace, [ALIGNER, "en", target])
         for name in eligible:
             aligned = []
             for lang in ("en", target):
@@ -464,6 +476,7 @@ def profile(source, tools, work_dir):
             "source_archive_sha256": reader.digest.hexdigest(),
             "tools_archive_url": BASE + "tools.tgz",
             "tools_archive_sha256": TOOLS_SHA256,
+            "tools_runtime_adjustment": TOOLKIT_RUNTIME_ADAPTATION,
             "split": {
                 "included": "fixed official v7 train-eligible sitting-file sample",
                 "held_out_dates": ["2000-10-01", "2000-12-31"],
@@ -498,6 +511,7 @@ def smoke_test(tools, work_dir):
     return {
         "status": "synthetic_smoke_passed",
         "tools_archive_sha256": TOOLS_SHA256,
+        "tools_runtime_adjustment": TOOLKIT_RUNTIME_ADAPTATION,
         "pairs": {pair: {"bilingual_alignment_rows": 2, "aligned_english_words": 4} for pair in pairs},
     }
 

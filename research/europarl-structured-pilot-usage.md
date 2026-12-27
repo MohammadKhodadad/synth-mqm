@@ -26,7 +26,9 @@ After an authorized operator makes the reviewed code available in their private 
 
 The aligner excludes a pair document if either preprocessed side exceeds 128 physical rows in a paragraph, capping each Church–Gale matrix at 16,641 cells. Toolkit calls have a 180-second wall deadline that kills their process group. The toolkit and its descendants inherit 384 MiB address-space, 8 MiB per-output-file, and 120 CPU-second limits per process. Each phase gets its own systemd service and cgroup with 768 MiB aggregate memory and 32 tasks. `RuntimeMaxSec` stops that cgroup even if Perl created a separate session; after a 15-second stop grace it sends `SIGKILL` to remaining processes. `--wait` with `ExitType=cgroup` waits for the phase, not just Python. On an error or interruption, cleanup first requests a synchronous stop of the named service; if it cannot confirm the stop, it leaves the private files in place.
 
-First smoke-test the actual pinned toolkit on synthetic inputs. The first block needs only the tools archive, no corpus download. It must print `synthetic_smoke_passed` and report two bilingual rows and four English words per pair.
+The workspace can stay on a `noexec` mount. After verifying the original tools archive SHA-256, the installer changes exactly one expected line in the private aligner copy so that it invokes the nested splitter via `perl -w --` rather than its shebang. Unexpected syntax is rejected. The archive, splitter, and alignment algorithm are unchanged, and the extracted files are non-executable (`0600`). The report records the original archive hash and identifies the adjustment as `perl-interpreted-splitter-v1`.
+
+First smoke-test the pinned toolkit with this adjustment on synthetic inputs. The first block needs only the tools archive, no corpus download. It must print `synthetic_smoke_passed` and report two bilingual rows and four English words per pair. Run it under the same mount restrictions as the full pilot.
 
 ```bash
 set -euo pipefail

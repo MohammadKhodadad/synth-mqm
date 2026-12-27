@@ -2,6 +2,7 @@ import gzip
 import hashlib
 import io
 import json
+import stat
 import subprocess
 import sys
 import tarfile
@@ -26,6 +27,51 @@ def source_archive(members):
                 info.size = len(payload)
                 archive.addfile(info, io.BytesIO(payload))
     return buffer.getvalue()
+
+
+UPSTREAM_SPLITTER_LINE = 'my $preprocessor = "$Bin/tools/split-sentences.perl -q";'
+INTERPRETED_SPLITTER_LINE = 'my $preprocessor = "perl -w -- $Bin/tools/split-sentences.perl -q";'
+
+
+def pinned_tool_fixture(tmp_path, monkeypatch, aligner, splitter=""):
+    payload = source_archive([
+        (name, aligner if name == "sentence-align-corpus.perl" else splitter if name == "tools/split-sentences.perl" else "")
+        for name in pilot.TOOL_FILES
+    ])
+    path = tmp_path / "tools.tgz"
+    path.write_bytes(payload)
+    monkeypatch.setattr(pilot, "TOOLS_BYTES", len(payload))
+    monkeypatch.setattr(pilot, "TOOLS_SHA256", hashlib.sha256(payload).hexdigest())
+    return path, payload
+
+
+def test_pinned_tool_install_only_changes_nested_invocation(tmp_path, monkeypatch):
+    aligner = f"# first\n{UPSTREAM_SPLITTER_LINE}\n# last\n"
+    path, payload = pinned_tool_fixture(tmp_path, monkeypatch, aligner, "# unchanged\n")
+    pilot.install_tools(path, tmp_path)
+    rewritten = (tmp_path / "sentence-align-corpus.perl").read_bytes()
+    assert rewritten == aligner.replace(UPSTREAM_SPLITTER_LINE, INTERPRETED_SPLITTER_LINE).encode()
+    splitter = tmp_path / "tools" / "split-sentences.perl"
+    assert splitter.read_bytes() == b"# unchanged\n"
+    assert path.read_bytes() == payload
+    if sys.platform == "linux":
+        assert not (stat.S_IMODE(splitter.stat().st_mode) & 0o111)
+
+
+@pytest.mark.parametrize("aligner", ["# no declaration\n", f"{UPSTREAM_SPLITTER_LINE}\n{UPSTREAM_SPLITTER_LINE}\n"])
+def test_pinned_tool_install_fails_closed_on_unexpected_invocation(tmp_path, monkeypatch, aligner):
+    path, _ = pinned_tool_fixture(tmp_path, monkeypatch, aligner)
+    with pytest.raises(pilot.PilotError, match="unexpected official aligner splitter invocation"):
+        pilot.install_tools(path, tmp_path)
+    assert not (tmp_path / "sentence-align-corpus.perl").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not pilot.shutil.which("perl"), reason="requires Linux and Perl")
+def test_nested_perl_splitter_does_not_need_execute_permission(tmp_path, monkeypatch):
+    aligner = f"use FindBin qw($Bin);\n{UPSTREAM_SPLITTER_LINE}\n" + 'print `$preprocessor`;\nexit($? != 0);\n'
+    path, _ = pinned_tool_fixture(tmp_path, monkeypatch, aligner, '#!/usr/bin/perl -w\nprint "synthetic\\n";\n')
+    pilot.install_tools(path, tmp_path)
+    assert pilot.run_official(tmp_path, ["sentence-align-corpus.perl"], capture=True) == b"synthetic\n"
 
 
 def proceedings(*rows):
