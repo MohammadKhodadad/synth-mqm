@@ -23,6 +23,7 @@
     "rtt_lease_seconds": 90
   },
   "pipeline": {
+    "base_cleaning": {"version": "pairwise-base-cleaning-v1"},
     "long_bundle_policy": {"max_per_source": 2000},
     "original_base": {
       "manifest_sha256": "31e02a9cf8d813fe207cffc03562eddf1c0cce609ca86e29e0209d0173d57ff7",
@@ -32,8 +33,8 @@
     },
     "paths": {
       "original_manifest": "data/pairwise-v1/clean_merge/manifest.json",
-      "expanded_base_dir": "data/pairwise-final-v1-expanded-base",
-      "out_dir": "data/pairwise-final-v1-private",
+      "expanded_base_dir": "data/pairwise-final-v1-cleaned-expanded-base",
+      "out_dir": "data/pairwise-final-v1-cleaned-private",
       "argos_packages_dir": "data/argos-packages",
       "reservation_state_dir": "private-state/pairwise-final-v1",
       "hf_staging_dir": "data/pairwise-final-v1-hf-private"

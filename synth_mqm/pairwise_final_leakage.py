@@ -13,18 +13,22 @@ from .pairwise_final_bundles import ORIGIN
 from .pairwise_negatives import DIGEST, StageError, _private_open, fingerprint
 
 MAX_HOLDOUT_LINE = 8 * 1024 * 1024
-LEAKAGE_POLICY = "exact-content-work-alias-bundle-spans-v3"
+LEAKAGE_POLICY = "exact-content-work-alias-bundle-spans-v4"
 
 
-def _content(sides):
+def _content(sides, *, allow_blank=False):
     if len(sides) != 2:
         raise StageError("holdout or candidate needs exactly two bilingual sides")
     codes = [side["language"].replace("_", "-").casefold() for side in sides]
     texts = [" ".join(unicodedata.normalize("NFC", side["text"]).casefold().split()) for side in sides]
-    if len(set(codes)) != 2 or not all(codes + texts):
+    if len(set(codes)) != 2 or not all(codes):
+        raise StageError("invalid bilingual identity for holdout comparison")
+    if not all(texts):
+        if allow_blank:
+            return set()
         raise StageError("invalid bilingual identity for holdout comparison")
     # A mis-tagged or script-aliased duplicate is still a suspect.
-    return "content:" + fingerprint(sorted(texts))
+    return {"content:" + fingerprint(sorted(texts))}
 
 
 def _work(keys):
@@ -40,7 +44,13 @@ def work_aliases(provenance):
     return _work(keys)
 
 
-def _bundle_aliases(sides, provenance):
+def _member_id(key):
+    if not isinstance(key, str) or not DIGEST.fullmatch(key):
+        raise StageError("bundle member identity must be an exact pair ID")
+    return "member:" + key
+
+
+def _bundle_aliases(sides, provenance, *, allow_blank=False):
     members = provenance["members"]
     separator = provenance["separator"]
     if len(members) < 2 or not isinstance(separator, str) or not separator:
@@ -60,8 +70,11 @@ def _bundle_aliases(sides, provenance):
                 raise StageError("invalid assembled bundle member span")
             ends[index] = end
             rendered.append({"language": side["language"], "text": text[start:end]})
+        aliases.add(_member_id(member["id"]))
         aliases.update(work_aliases(member["provenance"]))
-        aliases.add(_content(rendered))
+        aliases.update(_content(rendered, allow_blank=allow_blank))
+        if member["origin"] in {"topical_bundle", ORIGIN}:
+            aliases.update(_bundle_aliases(rendered, member["provenance"], allow_blank=allow_blank))
     if ends != [len(side["text"]) for side in sides]:
         raise StageError("assembled bundle spans do not cover both sides")
     return aliases
@@ -79,12 +92,12 @@ class _Graph:
         for alias in aliases:
             self.db.executemany("INSERT OR IGNORE INTO edges VALUES (?,?)", ((node, alias), (alias, node)))
 
-    def add(self, row, *, appended=False):
+    def add(self, row, *, appended=False, allow_blank=False):
         provenance = row["provenance"]
         sides = row["sides"]
-        aliases = work_aliases(provenance) | {_content(sides)}
+        aliases = work_aliases(provenance) | _content(sides, allow_blank=allow_blank) | {_member_id(row["id"])}
         if row["origin"] in {"topical_bundle", ORIGIN}:
-            aliases.update(_bundle_aliases(sides, provenance))
+            aliases.update(_bundle_aliases(sides, provenance, allow_blank=allow_blank))
         self._link(row["id"], aliases,
                    protected=row["split"] != "train", appended=appended)
         if not appended and row["split"] == "train":
@@ -107,7 +120,7 @@ class _Graph:
                     raise StageError("external holdout inventory contains an undeclared scope")
                 aliases = _work(entry.get("work_keys", ()))
                 if "sides" in entry:
-                    aliases.add(_content(entry["sides"]))
+                    aliases.update(_content(entry["sides"]))
                 if not aliases:
                     raise StageError("external holdout inventory entry has no comparable identity")
                 self._link(f"holdout:{index}", aliases, protected=True)
@@ -115,6 +128,21 @@ class _Graph:
         if digest.hexdigest() != expected or counts.keys() != set(scopes):
             raise StageError("external holdout inventory SHA-256 or required-scope coverage differs")
         return {"sha256": expected, "rows_by_scope": dict(counts)}
+
+    def protect_aliases(self, aliases):
+        self.db.executemany("INSERT OR IGNORE INTO protected VALUES (?)", ((alias,) for alias in aliases))
+
+    def reached_aliases(self):
+        return (alias for (alias,) in self.db.execute("SELECT node FROM reachable_nodes WHERE instr(node, ':') > 0 "
+                                                      "AND node NOT LIKE 'holdout:%' ORDER BY node"))
+
+    def reached(self, row_id):
+        return self.db.execute("SELECT 1 FROM reachable_nodes WHERE node=?", (row_id,)).fetchone() is not None
+
+    def overlap_aliases(self, row_id):
+        return [node for (node,) in self.db.execute(
+            "SELECT b FROM edges JOIN reachable_nodes ON node=b WHERE a=? ORDER BY b", (row_id,)
+        )]
 
     def report(self):
         self.db.execute("""

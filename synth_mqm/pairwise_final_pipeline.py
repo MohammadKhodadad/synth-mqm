@@ -9,7 +9,8 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .pairwise_final_base import normalize
-from .pairwise_final_bundles import long_bundle_policy, short_pairs
+from .pairwise_final_bundles import ORIGIN, long_bundle_policy, short_pairs
+from .pairwise_final_cleaning import CLEANING_VERSION, cleaning_policy, cleaning_rows
 from .pairwise_final_leakage import LEAKAGE_POLICY, leakage_graph
 from .pairwise_mqm import _write_json
 from .pairwise_mqm_cohort import _verified_rows
@@ -18,12 +19,15 @@ from .pairwise_negatives import (
     INTERNAL,
     Jsonl,
     StageError,
+    _matches_jsonl,
     _prepare_out,
     _private_open,
     _sync_directory,
     encode,
     fingerprint,
 )
+
+IMPORT_CONTRACT = "reviewed-full-source-imports-v2"
 
 
 def pinned_json(path, expected):
@@ -44,6 +48,8 @@ def output_pins(manifest, manifest_sha):
 def _append_policy(pipeline):
     return {key: pipeline[key] for key in ("original_base", "source_imports", "holdout_inventory")} | {
         "leakage_policy": LEAKAGE_POLICY, "long_bundle_policy": long_bundle_policy(pipeline["long_bundle_policy"]),
+        "base_cleaning": cleaning_policy(pipeline["base_cleaning"]),
+        "source_import_contract": IMPORT_CONTRACT,
     }
 
 
@@ -52,12 +58,68 @@ def require_current_leakage_policy(receipt):
         raise StageError("obsolete leakage policy: rebuild the expanded Base in a fresh directory and approve it anew")
 
 
-def _global_voices(settings, protected):
+def _is_digest(value):
+    return isinstance(value, str) and DIGEST.fullmatch(value) is not None
+
+
+def _reviewed_imports(settings):
+    from . import pairwise_global_voices as gv
+    from . import pairwise_wikimedia as wm
+
+    gs, ws = settings["global_voices"], settings["wikimedia_cx"]
+    if not _is_digest(gs.get("review_sha256")) or not _is_digest(ws.get("inventory_pins_sha256")):
+        raise StageError("Base promotion requires non-null exact source review SHA-256 pins")
+    if (gs.keys() != {"cache_dir", "review_file", "review_sha256", "pairs", "max_groups_per_pair"}
+            or ws.keys() != {"dump_dir", "index_file", "evidence_file", "inventory_pins_file", "inventory_pins_sha256"}):
+        raise StageError("source settings differ from the approved full import contract")
+    if gs["max_groups_per_pair"] is not None:
+        raise StageError("Global Voices promotion must scan every selected group without a discovery cap")
+    gv_review = json.loads(pinned_json(Path(gs["review_file"]), gs["review_sha256"]))
+    pairs = tuple(gv.LINK_BYTES if gs["pairs"] is None else gs["pairs"])
+    if not pairs or len(set(pairs)) != len(pairs) or any(pair not in gv.LINK_BYTES for pair in pairs):
+        raise StageError("Global Voices review requires distinct pinned inventory lanes")
+    codes = {code for pair in pairs for code in pair.split("-")}
+    objects = ({f"raw/{code}.zip": gv.gv.RAW_BYTES[code] for code in codes}
+               | {f"xml/{pair}.xml.gz": gv.LINK_BYTES[pair] for pair in pairs})
+    if not all(_is_digest(gv_review["inputs"].get(name)) for name in objects):
+        raise StageError("Global Voices review is missing exact input pins for configured inventory lanes")
+    gv_inputs = {name: {"sha256": gv_review["inputs"][name], "bytes": size, "url": gv.gv.BASE + name}
+                 for name, size in objects.items()}
+    gv_lanes = {"-".join(gv.pair_order(tuple(gv.gv.LANGUAGES[code] for code in pair.split("-")))): pair
+                for pair in pairs}
+    wm_review = json.loads(pinned_json(Path(ws["inventory_pins_file"]), ws["inventory_pins_sha256"]))
+    inventory = wm.parse_inventory(wm_review["release"], pinned_json(Path(ws["index_file"]), wm_review["index_sha256"]))
+    if (wm_review["dumps"].keys() != inventory.sizes.keys()
+            or not all(_is_digest(digest) for digest in wm_review["dumps"].values())
+            or not _is_digest(wm_review["evidence_sha256"])):
+        raise StageError("reviewed Wikimedia evidence and dump pins must cover the entire selected inventory")
+    dump_pins = [wm.DumpPin(inventory.release, name, size, wm_review["dumps"][name])
+                 for name, size in inventory.sizes.items()]
+    wm_lanes = {"-".join(lane): name for lane, name in inventory.lane_files.items()}
+    wm_inputs = {"release": inventory.release, "inventory_sha256": inventory.sha256,
+                 "evidence_sha256": wm_review["evidence_sha256"], "lane_files": wm_lanes,
+                 "dumps": {pin.name: {"sha256": pin.sha256, "size": pin.size, "url": pin.url} for pin in dump_pins}}
+    contracts = {
+        "global_voices": {"review_sha256": gs["review_sha256"], "inputs": gv_inputs, "lanes": gv_lanes,
+                          "scan": {"schema_version": 1, "source": gv.SOURCE, "release": gv.gv.VERSION,
+                                   "opus_inventory": gv.OPUS_INVENTORY, "rights_policy": gv.RIGHTS_POLICY,
+                                   "lingua_policy": gv.LINGUA_POLICY,
+                                   "opus_language_tags": {code: gv.gv.LANGUAGES[code] for code in codes},
+                                   "input_limits": {"article_xml_bytes": gv.gv.MAX_ARTICLE_BYTES,
+                                                    "link_xml_bytes": gv.gv.MAX_LINK_XML_BYTES,
+                                                    "links_per_group": gv.gv.MAX_LINKS_PER_GROUP},
+                                   "min_length": gv.MIN_LENGTH, "max_side_chars": gv.MAX_SIDE_CHARS,
+                                   "max_groups_per_pair": None, "include_staged": False}},
+        "wikimedia_cx": {"review_sha256": ws["inventory_pins_sha256"], "inputs": wm_inputs, "lanes": wm_lanes},
+    }
+    for name, contract in contracts.items():
+        contract["contract_sha256"] = fingerprint([IMPORT_CONTRACT, name, settings[name], contract])
+    return contracts, gv_review, (inventory, dump_pins, wm_review["evidence_sha256"])
+
+
+def _global_voices(settings, protected, reviewed):
     from . import pairwise_global_voices as gv
 
-    reviewed = json.loads(pinned_json(Path(settings["review_file"]), settings["review_sha256"]))
-    if settings["max_groups_per_pair"] is not None:
-        raise StageError("Global Voices promotion must scan every selected group without a discovery cap")
     reviews = {
         key: gv.ExcerptReview(**(value | {"source": gv.Publication(**value["source"]),
                                          "target": gv.Publication(**value["target"])}))
@@ -67,31 +129,21 @@ def _global_voices(settings, protected):
     rows = gv.iter_candidates(Path(settings["cache_dir"]), receipt, pairs=settings["pairs"], fetch=False,
                               expected_sha256=reviewed["inputs"], reviews=reviews,
                               holdout_work_fingerprints=protected, max_groups_per_pair=settings["max_groups_per_pair"])
-    def report():
-        expected = set(settings["pairs"] if settings["pairs"] is not None else gv.LINK_BYTES)
-        if {stats["opus_pair"] for stats in receipt["pairs"].values()} != expected:
-            raise StageError("Global Voices receipt does not cover the configured inventory lanes")
-        return receipt
-
-    return rows, report
+    return rows, lambda: receipt
 
 
-def _wikimedia(settings, protected, scratch):
+def _wikimedia(settings, protected, scratch, reviewed):
     from . import pairwise_wikimedia as wm
 
-    pinned = json.loads(pinned_json(Path(settings["inventory_pins_file"]), settings["inventory_pins_sha256"]))
-    inventory = wm.parse_inventory(pinned["release"], pinned_json(Path(settings["index_file"]), pinned["index_sha256"]))
-    if pinned["dumps"].keys() != inventory.sizes.keys():
-        raise StageError("reviewed Wikimedia dump pins must cover the entire selected inventory")
+    inventory, dump_pins, evidence_sha256 = reviewed
     directory = Path(settings["dump_dir"])
-    dumps = [(directory / name, wm.DumpPin(inventory.release, name, size, pinned["dumps"][name]))
-             for name, size in inventory.sizes.items()]
+    dumps = [(directory / pin.name, pin) for pin in dump_pins]
     receipt = wm.Receipts()
 
     def rows():
         wm.private_workspace(scratch.parent, create=True)
         try:
-            yield from wm.iter_candidates(inventory, dumps, Path(settings["evidence_file"]), pinned["evidence_sha256"],
+            yield from wm.iter_candidates(inventory, dumps, Path(settings["evidence_file"]), evidence_sha256,
                                           scratch=scratch, receipts=receipt, protected_work_keys=protected)
         finally:
             scratch.parent.rmdir()
@@ -99,10 +151,143 @@ def _wikimedia(settings, protected, scratch):
     return rows(), receipt.report
 
 
-def append_base(source, output, pipeline):
-    if output.is_symlink() or output.resolve().is_relative_to(source.resolve().parent):
-        raise StageError("expanded Base must be separate from the immutable original Base")
+def _validate_import(name, stored, contract, *, retained, observed_lanes=None):
+    def fail():
+        raise StageError(f"{name} source receipt is stale, incomplete, or differs from the reviewed import contract")
+
+    def count(value):
+        return type(value) is int and value >= 0
+
+    expected = {"rows", "sha256", "receipt", "review_sha256", "contract_sha256"}
+    if retained:
+        expected.update({"retained_rows", "retained_sha256"})
+    if not isinstance(stored, dict) or stored.keys() != expected:
+        fail()
+    if any(stored[key] != contract[key] for key in ("review_sha256", "contract_sha256")):
+        fail()
+    imported, digest, receipt = stored["rows"], stored["sha256"], stored["receipt"]
+    if (not count(imported) or not imported or not _is_digest(digest) or not isinstance(receipt, dict)
+            or receipt.get("complete") is not True or not count(receipt.get("emitted_rows"))
+            or receipt["emitted_rows"] != imported or receipt.get("emitted_sha256") != digest
+            or receipt.get("inputs") != contract["inputs"]):
+        fail()
+    if retained and (not count(stored["retained_rows"]) or not 0 < stored["retained_rows"] <= imported
+                     or not _is_digest(stored["retained_sha256"])
+                     or stored["retained_rows"] == imported and stored["retained_sha256"] != digest):
+        fail()
+    lanes = receipt.get("pairs" if name == "global_voices" else "lanes")
+    if (not isinstance(lanes, dict) or lanes.keys() != contract["lanes"].keys()
+            or not all(isinstance(stats, dict) for stats in lanes.values())):
+        fail()
+    if name == "global_voices":
+        if (receipt.get("full_scan") is not True or receipt.get("content_pins_verified") is not True
+                or any(key not in receipt or type(receipt[key]) is not type(value) or receipt[key] != value
+                       for key, value in contract["scan"].items())
+                or any(stats.get("opus_pair") != contract["lanes"][lane] or "error" in stats
+                       or stats.get("fully_scanned") is not True or stats.get("group_cap_truncated") is not False
+                       or not count(stats.get("emitted")) for lane, stats in lanes.items())
+                or sum(stats["emitted"] for stats in lanes.values()) != imported):
+            fail()
+        lane_counts = {lane: stats["emitted"] for lane, stats in lanes.items()}
+    else:
+        keys = [f"candidate_{tier}_{origin}" for tier in ("short", "medium", "long")
+                for origin in ("native", "contiguous")]
+        totals = receipt.get("counts")
+        if (receipt.keys() != {"complete", "inputs", "counts", "lanes", "emitted_rows", "emitted_sha256"}
+                or not isinstance(totals, dict)
+                or not all(count(stats.get(key, 0)) for stats in [totals, *lanes.values()] for key in keys)
+                or sum(totals.get(key, 0) for key in keys) != imported
+                or any(totals.get(key, 0) != sum(stats.get(key, 0) for stats in lanes.values()) for key in keys)):
+            fail()
+        lane_counts = {lane: sum(stats.get(key, 0) for key in keys) for lane, stats in lanes.items()}
+    if observed_lanes is not None and lane_counts != {lane: observed_lanes[lane] for lane in lanes}:
+        fail()
+
+
+class _RetainedImports:
+    def __init__(self, sources):
+        self.counts = Counter()
+        self.digests = {name: sha256() for name in sources}
+
+    def add(self, row):
+        name = row["source"]
+        if name not in self.digests or row["split"] != "train":
+            raise StageError("expanded Base has a row outside its original, reviewed import, or bundle lineage")
+        self.counts[name] += 1
+        self.digests[name].update((encode(row) + "\n").encode("utf-8"))
+
+    def receipt(self, name):
+        return {"retained_rows": self.counts[name], "retained_sha256": self.digests[name].hexdigest()}
+
+
+def _prepare_base_workspace(source, output):
+    if (source.is_symlink() or output.is_symlink() or output.resolve().is_relative_to(source.resolve().parent)
+            or source.resolve().is_relative_to(output.resolve())):
+        raise StageError("cleaning workspace must be separate from the immutable original Base")
     _prepare_out(output)
+
+
+def _reached_aliases(graph, target=None):
+    digest, count = sha256(), 0
+
+    def aliases():
+        nonlocal count
+        for alias in graph.reached_aliases():
+            digest.update((alias + "\n").encode("ascii"))
+            count += 1
+            yield alias
+
+    if target is not None:
+        target.protect_aliases(aliases())
+    else:
+        for _ in aliases():
+            pass
+    return {"count": count, "sha256": digest.hexdigest()}
+
+
+def _original_rows(source, pins, graph, candidates, seen):
+    protected = 0
+    for row in _verified_rows(source, pins):
+        seen.add(row["id"])
+        is_protected = row["split"] != "train"
+        protected += is_protected
+        graph.add(row, allow_blank=not is_protected)
+        candidates.add(row)
+    return protected
+
+
+def cleaning_plan(source, output, pipeline):
+    _prepare_base_workspace(source, output)
+    if any(output.iterdir()):
+        raise StageError("use a fresh, empty directory for the diagnostic Base cleaning plan")
+    part = output / f".cleaning-{uuid4().hex}.part"
+    policy = cleaning_policy(pipeline["base_cleaning"])
+    inventory = pipeline["holdout_inventory"]
+    reviewed_inventory = inventory["sha256"] is not None
+    try:
+        with ExitStack() as stack:
+            audit = Jsonl(stack, part)
+            graph = stack.enter_context(leakage_graph(output))
+            candidates = stack.enter_context(cleaning_rows(output))
+            holdouts = graph.add_inventory(inventory) if reviewed_inventory else {
+                "sha256": None, "rows_by_scope": {},
+            }
+            protected = _original_rows(source, pipeline["original_base"], graph, candidates, set())
+            holdouts |= graph.report() | {"protected_original_rows": protected, "reached_aliases": _reached_aliases(graph)}
+            report = candidates.clean(graph, audit, verified_external=reviewed_inventory)
+            reasons = audit.publish(output, "cleaning-reasons")
+        result = {"stage": CLEANING_VERSION, "kind": "original-base-diagnostic", "promotable": False,
+                  "release_status": INTERNAL, "original_base": pipeline["original_base"],
+                  "policy": policy, "leakage_policy": LEAKAGE_POLICY, "holdouts": holdouts,
+                  "cleaning": report | {"reasons": reasons}}
+        _write_json(output, "cleaning-plan.json", result)
+        return result
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def append_base(source, output, pipeline):
+    _prepare_base_workspace(source, output)
     policy = _append_policy(pipeline)
     bundle_policy = policy["long_bundle_policy"]
     identity = fingerprint(policy)
@@ -116,101 +301,148 @@ def append_base(source, output, pipeline):
         return saved
     if any(output.iterdir()):
         raise StageError("rebuild the expanded Base in a fresh, empty directory")
+    settings = policy["source_imports"]
+    contracts, gv_review, wm_review = _reviewed_imports(settings)
     base_pins = policy["original_base"]
-    seen, counts, original_holdout_rows = set(), Counter(), 0
+    seen, counts = set(), Counter()
     part = output / f".append-{uuid4().hex}.part"
+    reasons_part = output / f".cleaning-{uuid4().hex}.part"
     try:
         with ExitStack() as stack:
-            writer = Jsonl(stack, part)
+            candidates = stack.enter_context(cleaning_rows(output))
             graph = stack.enter_context(leakage_graph(output))
-            eligible = stack.enter_context(short_pairs(output, bundle_policy["max_per_source"]))
             holdouts = graph.add_inventory(policy["holdout_inventory"])
-            for row in _verified_rows(source, base_pins):
-                seen.add(row["id"])
-                original_holdout_rows += row["split"] != "train"
-                graph.add(row)
-                eligible.add(row)
-                counts[row["source"]] += 1
-                writer.write(row)
-            settings = policy["source_imports"]
+            original_holdout_rows = _original_rows(source, base_pins, graph, candidates, seen)
             receipts = {}
             for name, stream in (
-                ("global_voices", lambda: _global_voices(settings["global_voices"], ())),
+                ("global_voices", lambda: _global_voices(settings["global_voices"], (), gv_review)),
                 ("wikimedia_cx", lambda: _wikimedia(settings["wikimedia_cx"], (),
-                                                     output / f".wikimedia-{uuid4().hex}" / "import")),
+                                                     output / f".wikimedia-{uuid4().hex}" / "import", wm_review)),
             ):
                 rows, report = stream()
                 stack.callback(rows.close)
-                imported, digest = 0, sha256()
+                imported, digest, observed_lanes = 0, sha256(), Counter()
                 for row in rows:
-                    if row["source"] != name or row["split"] != "train" or row["id"] in seen:
-                        raise StageError("source append would replace a row or add an unexpected source or split")
+                    if (row["source"] != name or row["split"] != "train" or row["id"] in seen or row["origin"] == ORIGIN
+                            or row["pair"] not in contracts[name]["lanes"]):
+                        raise StageError("source append would replace a row or add an unexpected source, split, or lane")
                     normalize(row)  # Verify exact directed roles and lane before publication.
-                    graph.add(row, appended=True)
-                    eligible.add(row)
+                    graph.add(row, appended=True, allow_blank=True)
+                    candidates.add(row, appended=True)
                     seen.add(row["id"])
-                    writer.write(row)
                     digest.update((encode(row) + "\n").encode("utf-8"))
                     imported += 1
-                receipt = report()
-                if not imported or not receipt.get("complete"):
-                    raise StageError(f"{name} import did not verify a complete, nonempty approved append")
-                if name == "global_voices" and (
-                    not receipt.get("full_scan") or not receipt.get("content_pins_verified")
-                    or not receipt["pairs"] or any(not stats.get("fully_scanned") or stats.get("group_cap_truncated")
-                                                  for stats in receipt["pairs"].values())
-                    or imported != receipt["emitted_rows"] or receipt["emitted_sha256"] != digest.hexdigest()
-                ):
-                    raise StageError("Global Voices promotion requires exhaustive, verified lane receipts and exact rows")
-                if name == "wikimedia_cx" and imported != sum(
-                    receipt["counts"].get(f"candidate_{tier}_{origin}", 0)
-                    for tier in ("short", "medium", "long") for origin in ("native", "contiguous")
-                ):
-                    raise StageError("Wikimedia emitted counts differ from the import receipt")
-                receipts[name] = {"rows": imported, "sha256": digest.hexdigest(), "receipt": receipt}
-                counts[name] += imported
+                    observed_lanes[row["pair"]] += 1
+                receipts[name] = {"rows": imported, "sha256": digest.hexdigest(), "receipt": report(),
+                                  **{key: contracts[name][key] for key in ("review_sha256", "contract_sha256")}}
+                _validate_import(name, receipts[name], contracts[name], retained=False, observed_lanes=observed_lanes)
+            input_overlap = graph.report()
+            if input_overlap["appended_holdout_suspect_count"]:
+                _write_json(output, "append-blocked.json", {"reason": "work_or_content_holdout_overlap",
+                                                          "leakage_policy": LEAKAGE_POLICY,
+                                                          "holdouts": holdouts | input_overlap})
+                raise StageError("source append would overlap reviewed holdouts; inspect the private suspect receipt")
+            audit = Jsonl(stack, reasons_part)
+            cleaning = candidates.clean(graph, audit, verified_external=True)
+            final_graph = stack.enter_context(leakage_graph(output))
+            if final_graph.add_inventory(policy["holdout_inventory"]) != holdouts:
+                raise StageError("final holdout inventory differs from the verified input inventory")
+            # Carry exact closure through excluded bridge rows into the final graph.
+            reached_aliases = _reached_aliases(graph, final_graph)
+            writer = Jsonl(stack, part)
+            eligible = stack.enter_context(short_pairs(output, bundle_policy["max_per_source"]))
+            retained_imports = _RetainedImports(receipts)
+            for row, appended in candidates.retained():
+                final_graph.add(row, appended=appended)
+                eligible.add(row)
+                counts[row["source"]] += 1
+                if appended:
+                    retained_imports.add(row)
+                writer.write(row)
+            for name, receipt in receipts.items():
+                retained = retained_imports.receipt(name)
+                if not retained["retained_rows"]:
+                    raise StageError(f"{name} import has no eligible rows after Base cleaning")
+                receipt.update(retained)
             bundle_counts = Counter()
             for row in eligible.bundles():
                 if row["id"] in seen:
                     raise StageError("independent long bundle would replace an approved pair")
                 seen.add(row["id"])
-                graph.add(row, appended=True)
+                final_graph.add(row, appended=True)
                 writer.write(row)
                 bundle_counts[row["source"]] += 1
             counts.update(bundle_counts)
-            holdouts |= graph.report() | {"protected_original_rows": original_holdout_rows}
+            holdouts |= final_graph.report() | {"protected_original_rows": original_holdout_rows,
+                                               "input_overlap": input_overlap, "reached_aliases": reached_aliases}
             if holdouts["appended_holdout_suspect_count"] or holdouts["original_train_holdout_suspect_count"]:
                 _write_json(output, "append-blocked.json", {"reason": "work_or_content_holdout_overlap",
                                                           "leakage_policy": LEAKAGE_POLICY, "holdouts": holdouts})
                 raise StageError("source append would overlap reviewed holdouts; inspect the private suspect receipt")
             artifact = writer.publish(output, "pairs")
+            cleaning |= {"policy": policy["base_cleaning"], "reasons": audit.publish(output, "cleaning-reasons")}
         manifest = {"stage": "clean_merge", "schema_version": 2, "release_status": INTERNAL, "output": artifact,
                     "original_base": base_pins, "append_policy_sha256": identity,
-                    "leakage_policy": LEAKAGE_POLICY,
+                    "leakage_policy": LEAKAGE_POLICY, "base_cleaning": cleaning,
                     "rows_by_source": dict(counts), "source_imports": receipts, "holdouts": holdouts,
+                    "source_imports_sha256": fingerprint(receipts),
                     "long_bundles": {"policy": bundle_policy, "rows_by_source": dict(bundle_counts)}}
         _write_json(output, "manifest.json", manifest)
         return manifest
     finally:
         part.unlink(missing_ok=True)
+        reasons_part.unlink(missing_ok=True)
 
 
 def approve_base(base, digest, pipeline, *, verify_rows=True):
     manifest = json.loads(pinned_json(base, digest))
     require_current_leakage_policy(manifest)
     policy = _append_policy(pipeline)
+    contracts, _, _ = _reviewed_imports(policy["source_imports"])
+    imports = manifest.get("source_imports")
+    cleaning = manifest.get("base_cleaning", {})
+    holdouts = manifest.get("holdouts", {})
     if (manifest.get("original_base") != pipeline["original_base"]
-            or set(manifest.get("source_imports", {})) != set(pipeline["source_imports"])
-            or manifest.get("holdouts", {}).get("appended_holdout_suspect_count") != 0
-            or manifest.get("holdouts", {}).get("original_train_holdout_suspect_count") != 0
+            or not isinstance(imports, dict) or imports.keys() != contracts.keys()
+            or holdouts.get("appended_holdout_suspect_count") != 0
+            or holdouts.get("original_train_holdout_suspect_count") != 0
+            or holdouts.get("sha256") != policy["holdout_inventory"]["sha256"]
+            or set(holdouts.get("rows_by_scope", {})) != set(policy["holdout_inventory"]["required_scopes"])
             or manifest.get("long_bundles", {}).get("policy") != policy["long_bundle_policy"]
             or manifest.get("append_policy_sha256") != fingerprint(policy)):
         raise StageError("reviewed Base must be the expanded output of this exact import configuration")
+    for name, contract in contracts.items():
+        _validate_import(name, imports[name], contract, retained=True)
+    imports_sha = fingerprint(imports)
+    if manifest.get("source_imports_sha256") != imports_sha:
+        raise StageError("Base source receipts differ from the manifest's source import SHA-256")
+    if (cleaning.get("policy") != policy["base_cleaning"] or cleaning.get("verified_external_holdouts") is not True
+            or holdouts.get("input_overlap", {}).get("appended_holdout_suspect_count") != 0
+            or holdouts["input_overlap"].get("original_train_holdout_suspect_count")
+            != cleaning.get("counts", {}).get("holdout_quarantined", 0)
+            or "reached_aliases" not in holdouts):
+        raise StageError("obsolete Base cleaning or holdout receipt: rebuild in a fresh directory and approve anew")
+    reasons = cleaning.get("reasons", {})
+    reason_sha = reasons.get("sha256")
+    reason_path = base.parent / f"cleaning-reasons-{reason_sha}.jsonl"
+    if (not isinstance(reason_sha, str) or not DIGEST.fullmatch(reason_sha)
+            or reasons.get("file") != reason_path.name or not reason_path.is_file()
+            or not _matches_jsonl(reason_path, reasons)):
+        raise StageError("private Base cleaning reasons differ from the approved receipt")
     pins = output_pins(manifest, digest)
     if verify_rows:
-        for _ in _verified_rows(base, pins):
-            pass
-    return pins
+        original = Path(pipeline["paths"]["original_manifest"])
+        original_ids = {row["id"] for row in _verified_rows(original, policy["original_base"])}
+        actual = _RetainedImports(imports)
+        for row in _verified_rows(base, pins):
+            # Bundle origin is reserved at import time; only non-original leaves count.
+            if row["id"] not in original_ids and row["origin"] != ORIGIN:
+                actual.add(row)
+        for name, source in imports.items():
+            if any(source[key] != value for key, value in actual.receipt(name).items()):
+                raise StageError(f"{name} retained import rows do not match the verified expanded Base")
+    return {"base": pins, "base_cleaning_sha256": fingerprint(cleaning), "holdouts_sha256": fingerprint(holdouts),
+            "source_imports_sha256": imports_sha}
 
 
 def _fields(value, keys):

@@ -316,6 +316,8 @@ class Receipts:
     lanes: dict = field(default_factory=lambda: defaultdict(Counter))
     inputs: dict = field(default_factory=dict)
     complete: bool = False
+    emitted_rows: int = 0
+    emitted_sha256: str | None = None
 
     def add(self, reason, lane=None, n=1):
         self.counts[reason] += n
@@ -325,6 +327,7 @@ class Receipts:
     def report(self):
         return {
             "complete": self.complete, "inputs": self.inputs, "counts": dict(sorted(self.counts.items())),
+            "emitted_rows": self.emitted_rows, "emitted_sha256": self.emitted_sha256,
             "lanes": {"-".join(lane): dict(sorted(self.lanes.get("-".join(lane), {}).items())) for lane in LANES},
         }
 
@@ -754,7 +757,12 @@ def iter_candidates(
             dumps={name: {"sha256": pin.sha256, "size": pin.size, "url": pin.url}
                    for name, pin in sorted(pins.items())},
         )
-        yield from _candidates(db, inventory, pins, evidence_sha256, receipts)
+        digest = sha256()
+        for row in _candidates(db, inventory, pins, evidence_sha256, receipts):
+            digest.update((encode(row) + "\n").encode("utf-8"))
+            receipts.emitted_rows += 1
+            yield row
+        receipts.emitted_sha256 = digest.hexdigest()
     receipts.complete = True
 
 

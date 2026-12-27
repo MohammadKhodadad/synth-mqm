@@ -17,8 +17,9 @@ from . import pairwise_mqm_judge as judge
 from .pairwise_final_base import PoolPairs, rtt_order
 from .pairwise_final_budget import allocate
 from .pairwise_final_bundles import ORIGIN, check_bundle_edit, long_bundle_policy
+from .pairwise_final_cleaning import cleaning_policy
 from .pairwise_final_leakage import LEAKAGE_POLICY
-from .pairwise_final_pipeline import append_base, approve_base, export_hf, require_current_leakage_policy
+from .pairwise_final_pipeline import append_base, approve_base, cleaning_plan, export_hf, require_current_leakage_policy
 from .pairwise_final_selection import select
 from .pairwise_final_triplets import build_synthetic
 from .pairwise_negatives import (
@@ -71,7 +72,9 @@ def read_config(path):
         raise StageError("final pool must include its baseline rules and bounded local RTT")
     pipeline = config["pipeline"]
     long_bundle_policy(pipeline.get("long_bundle_policy"))
-    if (pipeline.keys() != {"original_base", "paths", "source_imports", "holdout_inventory", "hf_export", "long_bundle_policy"}
+    cleaning_policy(pipeline.get("base_cleaning"))
+    if (pipeline.keys() != {"original_base", "paths", "source_imports", "holdout_inventory", "hf_export",
+                            "long_bundle_policy", "base_cleaning"}
             or not _valid_pins(pipeline["original_base"])
             or pipeline["paths"].keys() != {"original_manifest", "expanded_base_dir", "out_dir", "argos_packages_dir",
                                            "reservation_state_dir", "hf_staging_dir"}
@@ -92,7 +95,8 @@ def read_config(path):
 def _identity(config, selection):
     names = ("pairwise_final.py", "pairwise_final_base.py", "pairwise_final_selection.py", "pairwise_final_budget.py", "pairwise_final_pool.py",
              "pairwise_final_pipeline.py", "pairwise_final_triplets.py", "pairwise_final_leakage.py",
-             "pairwise_final_bundles.py", "pairwise_assemble.py",
+             "pairwise_final_bundles.py", "pairwise_final_cleaning.py", "pairwise_assemble.py",
+             "pairwise_global_voices.py", "global_voices.py", "pairwise_wikimedia.py",
              "pairwise_mqm.py", "pairwise_mqm_authority.py", "pairwise_mqm_cohort.py", "pairwise_mqm_judge.py", "pairwise_negatives.py",
              "pairwise_rtt.py", "evaluate.py", "perturb.py")
     code = {name: file_digest(Path(__file__).with_name(name)) for name in names}
@@ -368,11 +372,19 @@ def _check_staging(destination, base_path, state_dir):
 def run(config_path, base_path, out, mode, *, packages=None, preview_sha=None, offline_sha=None, plan_sha=None,
         state_dir=None, base_sha=None, synthetic_sha=None, mqm_rights_sha=None, should_stop=lambda: False):
     synthetic_modes = {"build", "verify-synthetic", "export-synthetic"}
-    if mode not in {"append", "verify-base", "select", "plan", "seal", "submit", "verify", "export"} | synthetic_modes:
+    if mode not in {"cleaning-plan", "append", "verify-base", "select", "plan", "seal", "submit", "verify", "export"} | synthetic_modes:
         raise StageError("unknown final-stage mode")
     config, pool_policy = read_config(config_path)
     pipeline = config["pipeline"]
     expanded = Path(pipeline["paths"]["expanded_base_dir"])
+    if mode == "cleaning-plan":
+        if base_path.resolve() != Path(pipeline["paths"]["original_manifest"]).resolve():
+            raise StageError("cleaning-plan requires the pinned original Base from this configuration")
+        private_workspaces = [Path(pipeline["paths"][name]).resolve() for name in
+                              ("expanded_base_dir", "out_dir", "hf_staging_dir", "reservation_state_dir", "argos_packages_dir")]
+        if any(out.resolve().is_relative_to(path) or path.is_relative_to(out.resolve()) for path in private_workspaces):
+            raise StageError("cleaning-plan requires a separate diagnostic output directory")
+        return cleaning_plan(base_path, out, pipeline)
     if mode == "append":
         if (base_path.resolve() != Path(pipeline["paths"]["original_manifest"]).resolve()
                 or out.resolve() != expanded.resolve()):
@@ -392,9 +404,9 @@ def run(config_path, base_path, out, mode, *, packages=None, preview_sha=None, o
     if mode == "verify-base":
         if base_sha is None:
             raise StageError("verify-base requires an explicit reviewed manifest SHA-256")
-        pins = approve_base(base_path, base_sha, pipeline)
+        evidence = approve_base(base_path, base_sha, pipeline)
         _prepare_out(out)
-        receipt = {"base": pins, "config_sha256": fingerprint(config), "leakage_policy": LEAKAGE_POLICY}
+        receipt = evidence | {"config_sha256": fingerprint(config), "leakage_policy": LEAKAGE_POLICY}
         if approval_path.exists() or approval_path.is_symlink():
             if _saved(approval_path) != receipt:
                 raise StageError("existing Base approval is different; use a fresh private run directory")
@@ -403,12 +415,12 @@ def run(config_path, base_path, out, mode, *, packages=None, preview_sha=None, o
         return receipt
     approval = _saved(approval_path)
     require_current_leakage_policy(approval)
-    if (approval.keys() != {"base", "config_sha256", "leakage_policy"} or not _valid_pins(approval["base"])
-            or approval["config_sha256"] != fingerprint(config)):
+    if approval.get("config_sha256") != fingerprint(config) or not _valid_pins(approval.get("base")):
         raise StageError("expanded Base approval does not match this complete configuration")
-    pins = approve_base(base_path, approval["base"]["manifest_sha256"], pipeline, verify_rows=False)
-    if pins != approval["base"]:
-        raise StageError("expanded Base does not match the approved output pins")
+    evidence = approve_base(base_path, approval["base"]["manifest_sha256"], pipeline, verify_rows=False)
+    if approval != evidence | {"config_sha256": fingerprint(config), "leakage_policy": LEAKAGE_POLICY}:
+        raise StageError("expanded Base does not match the approved output pins and cleaning receipts")
+    pins = evidence["base"]
     config = config | {"base": pins}
     pairs, selection = select(base_path, config)
     full_pairs = PoolPairs(base_path, config["base"], pairs)
@@ -556,7 +568,7 @@ def _verify(out, pairs, selection, base, identity, state_dir):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("append", "verify-base", "select", "plan", "build", "verify-synthetic",
+    parser.add_argument("mode", choices=("cleaning-plan", "append", "verify-base", "select", "plan", "build", "verify-synthetic",
                                          "export-synthetic", "seal", "submit", "verify", "export"))
     parser.add_argument("--config", type=Path, required=True, help="single pipeline config; reviewed evidence files are inputs")
     parser.add_argument("--base-manifest", type=Path)
@@ -570,6 +582,8 @@ def main(argv=None):
     parser.add_argument("--confirm-plan-sha256")
     parser.add_argument("--reservation-state-dir", type=Path)
     args = parser.parse_args(argv)
+    if args.mode == "cleaning-plan" and args.out_dir is None:
+        parser.error("cleaning-plan requires --out-dir for the private diagnostic report")
     if (args.mode != "plan" and (args.argos_packages_dir or args.confirm_preview_sha256)
             or args.argos_packages_dir and not args.confirm_preview_sha256
             or (args.mode == "verify-base") != bool(args.confirm_base_sha256)
@@ -591,7 +605,8 @@ def main(argv=None):
         config, _ = read_config(args.config)
         paths = {k: Path(v) for k, v in config["pipeline"]["paths"].items()}
         append = args.mode == "append"
-        base = args.base_manifest or (paths["original_manifest"] if append else paths["expanded_base_dir"] / "manifest.json")
+        original = append or args.mode == "cleaning-plan"
+        base = args.base_manifest or (paths["original_manifest"] if original else paths["expanded_base_dir"] / "manifest.json")
         out = args.out_dir or paths["expanded_base_dir" if append else "out_dir"]
         packages = (args.argos_packages_dir or paths["argos_packages_dir"]) if args.confirm_preview_sha256 else None
         state = (args.reservation_state_dir or paths["reservation_state_dir"]
@@ -604,6 +619,11 @@ def main(argv=None):
                      plan_sha=args.confirm_plan_sha256, state_dir=state, synthetic_sha=args.confirm_synthetic_sha256,
                      mqm_rights_sha=args.confirm_mqm_rights_sha256,
                      should_stop=lambda: stopped)
+        if args.mode == "cleaning-plan":
+            print(encode({"report_sha256": file_digest(out / "cleaning-plan.json"), "promotable": False,
+                          "verified_external_holdouts": result["cleaning"]["verified_external_holdouts"],
+                          "counts": result["cleaning"]["counts"]}))
+            return 0
         if args.mode == "append":
             print(encode({"manifest_sha256": file_digest(out / "manifest.json"), "rows_by_source": result["rows_by_source"]}))
             return 0
