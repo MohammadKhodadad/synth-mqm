@@ -25,6 +25,11 @@ ASSET_FILES = {
 }
 
 
+def pinned_splitter(lang):
+    """Argos uses the generic zh package code for its verified Simplified Chinese splitter."""
+    return MINISBD.get("zh-hans" if lang == "zh" else lang)
+
+
 def file_digest(path):
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
@@ -92,7 +97,7 @@ class LocalRtt:
                         raise ValueError("offline splitter not bound")
                     if path not in digests:
                         digests[path] = file_digest(path)
-                    if digests[path] != MINISBD[direction.split("->")[0]]:
+                    if digests[path] != pinned_splitter(direction.split("->")[0]):
                         raise ValueError("splitter is not the pinned source-language model")
                     splitters[direction] = digests[path]
                 self.lanes[lang] = {
