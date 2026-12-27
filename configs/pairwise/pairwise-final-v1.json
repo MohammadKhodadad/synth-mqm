@@ -1,0 +1,69 @@
+{
+  "stage": "pairwise-final-v1",
+  "source": "multi_eurlex",
+  "lanes": ["de", "es", "fr", "pt"],
+  "quotas": {"short": 100, "medium": 200, "long": 300},
+  "seed": 13,
+  "global_work_cap": 6,
+  "tier_work_caps": [
+    {"short": 6, "medium": 1, "long": 1},
+    {"short": 6, "medium": 1, "long": 2},
+    {"short": 6, "medium": 2, "long": 2}
+  ],
+  "max_pair_utf8_bytes": 120000,
+  "judge_cap_nanousd": 5000000000,
+  "pool": {
+    "rule_slots": [
+      ["sentence_delete", 2], ["sentence_duplicate", 2], ["sentence_truncate", 1],
+      ["num_swap", 1], ["word_drop", 2], ["span_repeat", 2], ["punct_delete", 1], ["char_typo", 1]
+    ],
+    "rule_attempts": 8,
+    "strengths": ["light", "medium", "heavy"],
+    "rtt_budget_seconds": 72000,
+    "rtt_lease_seconds": 90
+  },
+  "pipeline": {
+    "original_base": {
+      "manifest_sha256": "31e02a9cf8d813fe207cffc03562eddf1c0cce609ca86e29e0209d0173d57ff7",
+      "rows_sha256": "71a4276ca774324f3c2d0d2d0f636b4d35e761d466630ee23e5f060607cace88",
+      "rows": 11250,
+      "bytes": 162190187
+    },
+    "paths": {
+      "original_manifest": "data/pairwise-v1/clean_merge/manifest.json",
+      "expanded_base_dir": "data/pairwise-final-v1-expanded-base",
+      "out_dir": "data/pairwise-final-v1-private",
+      "argos_packages_dir": "data/argos-packages",
+      "reservation_state_dir": "private-state/pairwise-final-v1",
+      "hf_staging_dir": "data/pairwise-final-v1-hf-private"
+    },
+    "source_imports": {
+      "global_voices": {
+        "cache_dir": "data/global-voices-reviewed-cache",
+        "review_file": "data/source-review/global-voices-reviewed.json",
+        "review_sha256": null,
+        "pairs": null,
+        "max_groups_per_pair": null
+      },
+      "wikimedia_cx": {
+        "dump_dir": "data/wikimedia-cx-reviewed-dumps",
+        "index_file": "data/wikimedia-cx-reviewed-dumps/index.html",
+        "evidence_file": "data/source-review/wikimedia-cx-evidence.jsonl",
+        "inventory_pins_file": "data/source-review/wikimedia-cx-pins.json",
+        "inventory_pins_sha256": null
+      }
+    },
+    "holdout_inventory": {
+      "file": "data/source-review/pairwise-external-holdouts.jsonl",
+      "sha256": null,
+      "required_scopes": ["multi_eurlex_dev_test", "opus100_test", "wmt24pp_all"]
+    },
+    "hf_export": {
+      "synthetic": {"repo_id": null, "format": "jsonl", "visibility": "private", "publish": false},
+      "mqm": {
+        "repo_id": null, "format": "jsonl", "visibility": "private", "publish": false,
+        "rights_receipt_file": "data/source-review/pairwise-mqm-export-rights.json"
+      }
+    }
+  }
+}
