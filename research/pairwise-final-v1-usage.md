@@ -16,6 +16,8 @@ The pinned [Global Voices review file](pairwise-global-voices-importer.md) is JS
 
 Provision a separately reviewed, SHA-256-pinned external holdout JSONL inventory for `multi_eurlex_dev_test`, `opus100_test`, and `wmt24pp_all`. Each entry carries its `scope` and at least one of `work_keys` (exact alias digests) or `sides` (two `language`/`text` identities). The original published Base was all train; it cannot supply this inventory. Promotion checks normalized undirected exact content and transitive work aliases across both append inputs, the original Base, and the external inventory. For assembled topical bundles it also checks nested member work identities and the exact bilingual text recovered from each member's two output character spans. A suspected overlap blocks promotion and produces a private digest-only rejection receipt. These are exact identity checks, not a semantic leakage guarantee; external inventory completeness is subject to separate review.
 
+`append` also adds independent long bundles after both source-evidence gates, without replacing any approved pair (including genuine long pairs). It groups eligible train shorts by source, directed language lane and roles, and split. Within each group, ascending pair IDs determine membership; it emits each group of consecutive unused members as soon as their measured length reaches 1,000 units, discards an undersized tail, and stops at `pipeline.long_bundle_policy.max_per_source` new bundles per source across all lanes. This required config value is an integer from `0` to `2000`, set to `2000` in the final config; `0` disables new bundles without skipping source or holdout checks. No topical model or similarity is used. Length is measured with the members' existing language-specific policy (including CJK units when applicable) and excludes the matched `[PAIRWISE_LONG_BUNDLE_BOUNDARY]` markers. Each bundle keeps ordered member IDs, original side order, provenance and exact bilingual character spans. Both the joined bilingual text and inherited member texts and work aliases must clear the same holdout checks before promotion. The append receipt lists the separately added counts and their policy. Changing the cap changes the append identity and requires a new expanded Base and independent approval.
+
 ```bash
 umask 077
 CONF=configs/pairwise/pairwise-final-v1.json
@@ -26,7 +28,7 @@ uv run --locked --offline python -m synth_mqm.pairwise_final verify-base \
 
 Run `verify-base` only after independent approval of the exact expanded manifest. It stores approval of that manifest and the complete configuration in `base-approval.json`. Every downstream mode requires that receipt for the configured expanded Base; inline Base pins and the original unexpanded Base are not accepted.
 
-The append manifest and approval receipt must both name the current leakage policy, `exact-content-work-alias-bundle-spans-v2`. Earlier manifests and approvals are rejected even if they report zero suspects. Preserve them unchanged, set `expanded_base_dir` and `out_dir` to fresh private directories, re-run `append`, and obtain independent approval of the new manifest SHA-256 before `verify-base`. Do not copy old approvals or checkpoints to the new run directories.
+The append manifest and approval receipt must both name the current leakage policy, `exact-content-work-alias-bundle-spans-v3`. Earlier manifests and approvals are rejected even if they report zero suspects. Preserve them unchanged, set `expanded_base_dir` and `out_dir` to fresh private directories, re-run `append`, and obtain independent approval of the new manifest SHA-256 before `verify-base`. Do not copy old approvals or checkpoints to the new run directories.
 
 ## Offline: select and check the minimum before running RTT
 
@@ -60,6 +62,8 @@ uv run --locked --offline python -m synth_mqm.pairwise_final verify-synthetic --
 ```
 
 The private synthetic artifact projects every replayable rule candidate into an exact source/unchanged-positive/one-negative triplet, even when source release rights are unresolved. It never includes RTT variants or claims MQM scores or preferences. It can be built from a complete rules preview even if the MQM budget blocks paid work.
+
+For an independent long bundle, each rule or local RTT candidate edits only one deterministically chosen target passage. The selected member ID and bundle-relative offsets make the edits replayable; the unchanged source, untouched passages, and boundary markers are preserved. Rule evidence points to the exact span in the resulting negative. These bundles are not native legal documents, never enter the MQM cohort, and remain private without bundle-level rights clearance.
 
 ## Paid submission requires approval of the sealed plan
 

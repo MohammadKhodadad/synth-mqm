@@ -17,6 +17,7 @@ from synth_mqm import pairwise_final_pipeline as pipeline
 from synth_mqm.pairwise_assemble import file_candidates, topical_record
 from synth_mqm.pairwise_final_base import normalize, rtt_order
 from synth_mqm.pairwise_final_budget import allocate
+from synth_mqm.pairwise_final_bundles import ORIGIN, SEPARATOR, short_pairs
 from synth_mqm.pairwise_final_leakage import leakage_graph
 from synth_mqm.pairwise_final_selection import match
 from synth_mqm.pairwise_negatives import StageError, encode, fingerprint
@@ -69,6 +70,167 @@ def _par3_rows(path):
                 ]} for i in (1, 2)]
     ref = pinned(path, "par3", "data/train-00000-of-00001.parquet", parquet_payload(records), ("fr",))
     return [item for item, _ in file_candidates(ref, path, PROFILE_DEFAULTS, {})]
+
+
+def _bundle_short(work, count=400, **kwargs):
+    item = row("short", work, **kwargs)
+    item["sides"][1]["text"] = work + " word" * (count - 1)
+    item["length"]["count"] = count
+    item["id"] = fingerprint(([item["source"], item["pair"]],
+                              sorted((s["language"], s["text"]) for s in item["sides"])))
+    return item
+
+
+@pytest.mark.parametrize("settings", [
+    None, {}, {"max_per_source": -1}, {"max_per_source": 2001}, {"max_per_source": True},
+    {"max_per_source": "2000"}, {"max_per_source": 1.0}, {"max_per_source": 1, "ignored": True},
+])
+def test_config_rejects_invalid_long_bundle_cap(tmp_path, settings):
+    config = json.loads(CONFIG.read_bytes())
+    config["pipeline"]["long_bundle_policy"] = settings
+    config_path = tmp_path / "final.json"
+    config_path.write_bytes(encode(config).encode())
+    with pytest.raises(StageError, match=r"max_per_source in 0\.\.2000"):
+        final.read_config(config_path)
+
+
+def test_long_bundles_cap_order_and_nonreuse(tmp_path):
+    inputs = [_bundle_short(f"de{i}") for i in range(3)] + [_bundle_short(f"fr{i}", lang="fr") for i in range(9)]
+    inputs += [_bundle_short(f"other{i}", source="scielo") for i in range(6)]
+
+    def assemble(items):
+        with short_pairs(tmp_path, max_per_source=2) as candidates:
+            for item in items:
+                candidates.add(item)
+            return list(candidates.bundles())
+
+    bundles = assemble(inputs)
+    assert assemble(reversed(inputs)) == bundles
+    assert Counter(item["source"] for item in bundles) == {"multi_eurlex": 2, "scielo": 2}
+    assert {item["pair"] for item in bundles if item["source"] == "multi_eurlex"} == {"en-de", "en-fr"}
+    members = [m["id"] for bundle in bundles for m in bundle["provenance"]["members"]]
+    assert len(members) == len(set(members)) == 12
+    assert all([m["id"] for m in bundle["provenance"]["members"]] ==
+               sorted(m["id"] for m in bundle["provenance"]["members"]) for bundle in bundles)
+    assert not list(tmp_path.iterdir())
+
+
+def test_bundle_grouping_uses_roles_direction_split_and_verified_units(tmp_path):
+    approved = [_bundle_short("one", 400), _bundle_short("two", 400), _bundle_short("three", 200)]
+    wrong_role = _bundle_short("differentrole", 499)
+    wrong_role["sides"][1]["role"] = "original_source"
+    invalid_length = _bundle_short("unverified", 499)
+    invalid_length["length"]["count"] = 498
+    gv = [_bundle_short(f"forward{i}", 400, source="global_voices") for i in range(2)]
+    gv += [_bundle_short(f"backward{i}", 400, source="global_voices") for i in range(2)]
+    for i, item in enumerate(gv):
+        roles = ["human_translation", "source_publication"]
+        for side, role in zip(item["sides"], roles if i < 2 else reversed(roles), strict=True):
+            side["role"] = role
+    with short_pairs(tmp_path, max_per_source=2000) as candidates:
+        for item in [*approved, wrong_role, invalid_length, _bundle_short("heldout", 499, split="test"), *gv]:
+            candidates.add(item)
+        bundle, = candidates.bundles()
+    assert bundle["length"] == {"side": "en", "unit": "english_words", "count": 1000}
+    assert bundle["tier"] == "long" and bundle["origin"] == ORIGIN and bundle["split"] == "train"
+    original = {item["id"]: item for item in approved}
+    for member in bundle["provenance"]["members"]:
+        item = original.pop(member["id"])
+        assert member["provenance"] == item["provenance"]
+        assert [s["language"] for s in member["input_sides"]] == ["de", "en"]
+        for side, (start, end) in zip(bundle["sides"], member["output_char_spans"], strict=True):
+            assert side["text"][start:end] == next(s["text"] for s in item["sides"] if s["language"] == side["language"])
+    assert not original
+    assert [s["text"].count(SEPARATOR) for s in bundle["sides"]] == [2, 2]
+
+
+def test_long_bundles_use_script_tagged_cjk_measurement(tmp_path):
+    with short_pairs(tmp_path, max_per_source=2000) as candidates:
+        for i, n in enumerate((499, 499, 2)):
+            item = _bundle_short(f"story{i}", source="global_voices", lang="ja")
+            item.update(pair="ja-zh-hans", sides=[
+                {"language": "ja", "role": "human_translation", "text": "日" * n + " ASCII" * 600},
+                {"language": "zh-hans", "role": "source_publication", "text": "中文"},
+            ], length={"side": "ja", "unit": "cjk_units", "count": n})
+            candidates.add(item)
+        bundle, = candidates.bundles()
+    assert bundle["length"] == {"side": "ja", "unit": "cjk_units", "count": 1000}
+    assert [side["language"] for side in bundle["sides"]] == ["zh-hans", "ja"]
+
+
+@pytest.mark.parametrize("crossing", ["member_work", "whole_bilingual_content"])
+def test_append_bundles_keeps_native_long_and_requires_holdout_clearance(tmp_path, monkeypatch, crossing):
+    original = [*(_bundle_short(f"short{i}") for i in range(3)), row("long", "native-long")]
+    original_path, base, out = prepare(tmp_path, monkeypatch, original)
+    cfg = json.loads(CONFIG.read_bytes())
+    expanded = tmp_path / "expanded"
+    cfg["pipeline"]["original_base"] = json.loads(original_path.read_bytes())["pairwise_negatives"]["base"]
+    cfg["pipeline"]["paths"].update(original_manifest=str(base), out_dir=str(out), expanded_base_dir=str(expanded))
+    cfg_path = tmp_path / "final.json"
+    holdouts = tmp_path / "holdouts.jsonl"
+    _pin_holdouts(cfg, holdouts)
+    cfg_path.write_bytes(encode(cfg).encode())
+    gv = row("short", "story", "fr", source="global_voices")
+    wiki = row("short", "article", "es", source="wikimedia_cx")
+    gv["sides"][0]["role"], gv["sides"][1]["role"] = "human_translation", "source_publication"
+    wiki["sides"][0]["role"], wiki["sides"][1]["role"] = "published_target", "original_source"
+    _mock_imports(monkeypatch, gv, wiki)
+    receipt = final.run(cfg_path, base, expanded, "append")
+    published = [json.loads(line) for line in (expanded / receipt["output"]["file"]).read_bytes().splitlines()]
+    assert published[:-1] == [*original, gv, wiki]
+    bundle = published[-1]
+    assert bundle["origin"] == ORIGIN
+    assert receipt["long_bundles"]["rows_by_source"] == {"multi_eurlex": 1}
+    _approve(cfg_path, expanded / "manifest.json", out)
+    selected = final.run(cfg_path, expanded / "manifest.json", out, "select")["selection"]
+    assert original[-1]["id"] in {pair["pair_id"] for pair in selected["selected"]}
+    assert bundle["id"] not in {pair["pair_id"] for pair in selected["selected"]}
+
+    blocked = tmp_path / "blocked"
+    cfg["pipeline"]["paths"]["expanded_base_dir"] = str(blocked)
+    identity = ({"work_keys": [original[0]["provenance"]["work_fingerprint"]]} if crossing == "member_work"
+                else {"sides": bundle["sides"]})
+    _pin_holdouts(cfg, holdouts, identity)
+    cfg_path.write_bytes(encode(cfg).encode())
+    with pytest.raises(StageError, match="overlap reviewed holdouts"):
+        final.run(cfg_path, base, blocked, "append")
+    assert not (blocked / "manifest.json").exists()
+    rejection = json.loads((blocked / "append-blocked.json").read_bytes())
+    assert bundle["id"] in rejection["holdouts"]["appended_suspect_pair_ids_sample"]
+
+
+def test_configured_bundle_cap_and_zero_bind_the_append_and_approval(tmp_path, monkeypatch):
+    original = [_bundle_short(f"short{lane}{i}", lang=lane) for lane in ("de", "fr") for i in range(3)]
+    original_config, base, out = prepare(tmp_path, monkeypatch, original)
+    config = json.loads(CONFIG.read_bytes())
+    settings = config["pipeline"]
+    settings["original_base"] = json.loads(original_config.read_bytes())["pairwise_negatives"]["base"]
+    _pin_holdouts(config, tmp_path / "holdouts.jsonl")
+    gv = row("short", "story", "fr", source="global_voices")
+    wiki = row("short", "article", "es", source="wikimedia_cx")
+    gv["sides"][0]["role"], gv["sides"][1]["role"] = "human_translation", "source_publication"
+    wiki["sides"][0]["role"], wiki["sides"][1]["role"] = "published_target", "original_source"
+    _mock_imports(monkeypatch, gv, wiki)
+    config_path = tmp_path / "final.json"
+    receipts = {}
+    for cap in (0, 1, 2):
+        expanded = tmp_path / f"expanded-{cap}"
+        settings["paths"].update(original_manifest=str(base), out_dir=str(out), expanded_base_dir=str(expanded))
+        settings["long_bundle_policy"]["max_per_source"] = cap
+        config_path.write_bytes(encode(config).encode())
+        receipt = final.run(config_path, base, expanded, "append")
+        assert receipt["long_bundles"]["policy"]["max_per_source"] == cap
+        assert receipt["long_bundles"]["rows_by_source"] == ({"multi_eurlex": cap} if cap else {})
+        published = [json.loads(line) for line in (expanded / receipt["output"]["file"]).read_bytes().splitlines()]
+        assert published[:len(original) + 2] == [*original, gv, wiki]
+        assert len(published) == len(original) + 2 + cap
+        manifest = expanded / "manifest.json"
+        pipeline.approve_base(manifest, file_digest(manifest), settings)
+        other_cap = {"long_bundle_policy": {"max_per_source": (cap + 1) % 3}}
+        with pytest.raises(StageError, match="exact import configuration"):
+            pipeline.approve_base(manifest, file_digest(manifest), settings | other_cap)
+        receipts[cap] = receipt["append_policy_sha256"]
+    assert len(set(receipts.values())) == 3
 
 
 @pytest.mark.parametrize("crossing", ["nested_work", "nested_detail_alias", "member_content"])

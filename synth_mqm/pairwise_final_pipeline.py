@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .pairwise_final_base import normalize
+from .pairwise_final_bundles import long_bundle_policy, short_pairs
 from .pairwise_final_leakage import LEAKAGE_POLICY, leakage_graph
 from .pairwise_mqm import _write_json
 from .pairwise_mqm_cohort import _verified_rows
@@ -42,7 +43,7 @@ def output_pins(manifest, manifest_sha):
 
 def _append_policy(pipeline):
     return {key: pipeline[key] for key in ("original_base", "source_imports", "holdout_inventory")} | {
-        "leakage_policy": LEAKAGE_POLICY,
+        "leakage_policy": LEAKAGE_POLICY, "long_bundle_policy": long_bundle_policy(pipeline["long_bundle_policy"]),
     }
 
 
@@ -103,6 +104,7 @@ def append_base(source, output, pipeline):
         raise StageError("expanded Base must be separate from the immutable original Base")
     _prepare_out(output)
     policy = _append_policy(pipeline)
+    bundle_policy = policy["long_bundle_policy"]
     identity = fingerprint(policy)
     target = output / "manifest.json"
     if target.is_symlink():
@@ -121,11 +123,13 @@ def append_base(source, output, pipeline):
         with ExitStack() as stack:
             writer = Jsonl(stack, part)
             graph = stack.enter_context(leakage_graph(output))
+            eligible = stack.enter_context(short_pairs(output, bundle_policy["max_per_source"]))
             holdouts = graph.add_inventory(policy["holdout_inventory"])
             for row in _verified_rows(source, base_pins):
                 seen.add(row["id"])
                 original_holdout_rows += row["split"] != "train"
                 graph.add(row)
+                eligible.add(row)
                 counts[row["source"]] += 1
                 writer.write(row)
             settings = policy["source_imports"]
@@ -143,6 +147,7 @@ def append_base(source, output, pipeline):
                         raise StageError("source append would replace a row or add an unexpected source or split")
                     normalize(row)  # Verify exact directed roles and lane before publication.
                     graph.add(row, appended=True)
+                    eligible.add(row)
                     seen.add(row["id"])
                     writer.write(row)
                     digest.update((encode(row) + "\n").encode("utf-8"))
@@ -164,6 +169,15 @@ def append_base(source, output, pipeline):
                     raise StageError("Wikimedia emitted counts differ from the import receipt")
                 receipts[name] = {"rows": imported, "sha256": digest.hexdigest(), "receipt": receipt}
                 counts[name] += imported
+            bundle_counts = Counter()
+            for row in eligible.bundles():
+                if row["id"] in seen:
+                    raise StageError("independent long bundle would replace an approved pair")
+                seen.add(row["id"])
+                graph.add(row, appended=True)
+                writer.write(row)
+                bundle_counts[row["source"]] += 1
+            counts.update(bundle_counts)
             holdouts |= graph.report() | {"protected_original_rows": original_holdout_rows}
             if holdouts["appended_holdout_suspect_count"] or holdouts["original_train_holdout_suspect_count"]:
                 _write_json(output, "append-blocked.json", {"reason": "work_or_content_holdout_overlap",
@@ -173,7 +187,8 @@ def append_base(source, output, pipeline):
         manifest = {"stage": "clean_merge", "schema_version": 2, "release_status": INTERNAL, "output": artifact,
                     "original_base": base_pins, "append_policy_sha256": identity,
                     "leakage_policy": LEAKAGE_POLICY,
-                    "rows_by_source": dict(counts), "source_imports": receipts, "holdouts": holdouts}
+                    "rows_by_source": dict(counts), "source_imports": receipts, "holdouts": holdouts,
+                    "long_bundles": {"policy": bundle_policy, "rows_by_source": dict(bundle_counts)}}
         _write_json(output, "manifest.json", manifest)
         return manifest
     finally:
@@ -183,11 +198,13 @@ def append_base(source, output, pipeline):
 def approve_base(base, digest, pipeline, *, verify_rows=True):
     manifest = json.loads(pinned_json(base, digest))
     require_current_leakage_policy(manifest)
+    policy = _append_policy(pipeline)
     if (manifest.get("original_base") != pipeline["original_base"]
             or set(manifest.get("source_imports", {})) != set(pipeline["source_imports"])
             or manifest.get("holdouts", {}).get("appended_holdout_suspect_count") != 0
             or manifest.get("holdouts", {}).get("original_train_holdout_suspect_count") != 0
-            or manifest.get("append_policy_sha256") != fingerprint(_append_policy(pipeline))):
+            or manifest.get("long_bundles", {}).get("policy") != policy["long_bundle_policy"]
+            or manifest.get("append_policy_sha256") != fingerprint(policy)):
         raise StageError("reviewed Base must be the expanded output of this exact import configuration")
     pins = output_pins(manifest, digest)
     if verify_rows:

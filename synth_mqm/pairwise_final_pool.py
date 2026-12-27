@@ -11,12 +11,14 @@ import sys
 from collections import Counter
 from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from random import Random
 from time import monotonic_ns
 from unicodedata import decimal
 from uuid import uuid4
 
+from .pairwise_final_bundles import check_bundle_edit, render_in_member
 from .pairwise_negatives import (
     INTERNAL,
     Checkpoint,
@@ -210,7 +212,7 @@ def _legacy_seed(seed, pair_id, method):
 
 def _candidate(pair, slot, op, result):
     is_rtt = slot.startswith("argos_rtt:")
-    return {key: result[key] for key in ("text", "edits", "rule_evidence", "rtt") if key in result} | {
+    return {key: result[key] for key in ("text", "edits", "rule_evidence", "rtt", "bundle_member_id") if key in result} | {
         "negative_id": fingerprint([STAGE, pair["pair_id"], slot, result["text"]]),
         "method": slot if is_rtt else op, "slot": slot,
         "family": "roundtrip" if is_rtt else FAMILIES[op], "language": pair["positive_side"]["language"],
@@ -223,21 +225,23 @@ def baseline_rule_candidates(pair, seed):
     base, existing = _pair_text(pair)
     candidates = []
     for method in ("sentence_delete", "sentence_duplicate"):
-        result = _finalize(base, _render_rule(base, method, _legacy_seed(seed, pair["pair_id"], method)), existing)
+        rng_seed = _legacy_seed(seed, pair["pair_id"], method)
+        result = _finalize(base, render_in_member(pair, rng_seed, partial(_render_rule, method=method, seed=rng_seed)), existing)
         if result["status"] == "generated":
             candidates.append(_candidate(pair, f"{method}:1", method, result))
             existing.add(_canonical_text(result["text"]))
     return candidates
 
 
-def _rules_for_slot(base, existing, policy, pair_id, slot, method):
+def _rules_for_slot(pair, base, existing, policy, slot, method):
+    pair_id = pair["pair_id"]
     reasons = Counter()
     for attempt in range(policy.rule_attempts):
         seed = (_legacy_seed(policy.seed, pair_id, method)
                 if not attempt and slot in ("sentence_delete:1", "sentence_duplicate:1")
                 else _seed(policy, pair_id, slot, attempt))
         try:
-            result = _finalize(base, _render_rule(base, method, seed), existing)
+            result = _finalize(base, render_in_member(pair, seed, partial(_render_rule, method=method, seed=seed)), existing)
         except AssertionError:
             raise StageError("rule renderer produced invalid offsets") from None
         if result["status"] == "generated":
@@ -395,8 +399,8 @@ class _RttBudget:
         self._write(0)
 
 
-def _read_slot(checkpoint, pair_id, slot, base, existing):
-    result = checkpoint.load(pair_id, slot)
+def _read_slot(checkpoint, pair, slot, base, existing):
+    result = checkpoint.load(pair["pair_id"], slot)
     if result is not None and result["status"] == "generated":
         # Store only local edit evidence in SQLite; reconstruct one pair's texts at a time.
         chunks, pos = [], 0
@@ -409,6 +413,7 @@ def _read_slot(checkpoint, pair_id, slot, base, existing):
         result["text"] = text
         if _finalize(base, result, existing)["status"] != "generated":
             raise StageError("checkpoint contains an unchanged or duplicate candidate")
+        check_bundle_edit(pair, result)
         existing.add(_canonical_text(result["text"]))
     return result
 
@@ -487,7 +492,8 @@ def _run_rtt(checkpoint, budget, pair, slot, strength, seed, backend, clock, sho
     base, lang = pair["positive_side"]["text"], _argos_language(pair["positive_side"]["language"])
     try:
         remaining()
-        result = render_rtt(base, lang, _LeaseBackend(backend, remaining, started + reserved), options, seed)
+        leased = _LeaseBackend(backend, remaining, started + reserved)
+        result = render_in_member(pair, seed, lambda text: render_rtt(text, lang, leased, options, seed))
         result = _finalize(base, result, existing)
         remaining()
     except _RttTimeout:
@@ -578,7 +584,8 @@ def build_pool(pairs, out_dir, *, policy=None, packages=None, expected_rtt_ident
     first = ("sentence_delete:1", "sentence_duplicate:1")
     rules = tuple(sorted(rules, key=lambda slot: first.index(slot[0]) if slot[0] in first else len(first)))
     rtt = tuple((f"argos_rtt:{s}", s) for s in policy.strengths)
-    policy_sha256 = fingerprint([_policy_digest(asdict(policy)), file_digest(Path(__file__))])
+    policy_sha256 = fingerprint([_policy_digest(asdict(policy)), file_digest(Path(__file__)),
+                                 file_digest(Path(__file__).with_name("pairwise_final_bundles.py"))])
     with ExitStack() as stack:
         db = stack.enter_context(closing(sqlite3.connect(db_path, timeout=0)))
         checkpoint = Checkpoint(db, fingerprint([STAGE, cohort_sha256, policy_sha256, rtt_schedule_sha256]))
@@ -590,9 +597,9 @@ def build_pool(pairs, out_dir, *, policy=None, packages=None, expected_rtt_ident
                 if should_stop():
                     stopped = True
                     break
-                result = _read_slot(checkpoint, pair["pair_id"], slot, base, existing)
+                result = _read_slot(checkpoint, pair, slot, base, existing)
                 if result is None:
-                    result = _rules_for_slot(base, existing, policy, pair["pair_id"], slot, method)
+                    result = _rules_for_slot(pair, base, existing, policy, slot, method)
                     _save_slot(checkpoint, pair["pair_id"], slot, result)
                     if result["status"] == "generated":
                         existing.add(_canonical_text(result["text"]))
@@ -649,8 +656,8 @@ def build_pool(pairs, out_dir, *, policy=None, packages=None, expected_rtt_ident
                         pair_id = pair["pair_id"]
                         base, existing = _pair_text(pair)
                         for checked, _ in (*rules, *rtt[:strength_index]):
-                            _read_slot(checkpoint, pair_id, checked, base, existing)
-                        prior = _read_slot(checkpoint, pair_id, slot, base, existing)
+                            _read_slot(checkpoint, pair, checked, base, existing)
+                        prior = _read_slot(checkpoint, pair, slot, base, existing)
                         if prior is None or (prior.get("reason") in RTT_RETRY_PENDING
                                              and prior["attempts"] < policy.rtt_max_attempts):
                             attempt = 1 if prior is None else prior["attempts"] + 1
@@ -700,7 +707,7 @@ def _publish(stack, checkpoint, directory, manifest_path, pairs, rules, rtt, bud
         for slot, op in (*rules, *rtt):
             is_rtt = slot.startswith("argos_rtt:")
             method = slot if is_rtt else op
-            result = _read_slot(checkpoint, pair["pair_id"], slot, base, existing)
+            result = _read_slot(checkpoint, pair, slot, base, existing)
             if result is None:
                 reason = "interrupted" if stopped and not rtt_deferred.startswith("rtt_preflight_") else rtt_deferred
                 result = {"status": "pending" if stopped else "not_generated", "reason": reason}

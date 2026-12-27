@@ -6,6 +6,7 @@ from contextlib import ExitStack
 from hashlib import sha256
 from uuid import uuid4
 
+from .pairwise_final_bundles import ORIGIN, check_bundle_edit
 from .pairwise_final_pool import FAMILIES
 from .pairwise_mqm import _write_json
 from .pairwise_negatives import DIGEST, INTERNAL, Jsonl, StageError, _check_edits, encode, fingerprint
@@ -39,7 +40,10 @@ def _rows(pool_path):
                     continue
                 if not negative.get("rule_evidence"):
                     raise StageError("synthetic rule candidate lacks replayable rule evidence")
-                _check_edits(target["text"], negative)
+                if group.get("origin") == ORIGIN:
+                    check_bundle_edit(group, negative)
+                else:
+                    _check_edits(target["text"], negative)
                 annotation = {"status": "unscored", "reason": "rule_evidence_only_not_machine_annotated"}
                 yield {k: group[k] for k in ("pair_id", "pair", "tier", "split", "work_fingerprint",
                                              "source_kind", "provenance", "comparison_orientation")} | {

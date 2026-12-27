@@ -9,10 +9,11 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
+from .pairwise_final_bundles import ORIGIN
 from .pairwise_negatives import DIGEST, StageError, _private_open, fingerprint
 
 MAX_HOLDOUT_LINE = 8 * 1024 * 1024
-LEAKAGE_POLICY = "exact-content-work-alias-bundle-spans-v2"
+LEAKAGE_POLICY = "exact-content-work-alias-bundle-spans-v3"
 
 
 def _content(sides):
@@ -82,7 +83,7 @@ class _Graph:
         provenance = row["provenance"]
         sides = row["sides"]
         aliases = work_aliases(provenance) | {_content(sides)}
-        if row["origin"] == "topical_bundle":
+        if row["origin"] in {"topical_bundle", ORIGIN}:
             aliases.update(_bundle_aliases(sides, provenance))
         self._link(row["id"], aliases,
                    protected=row["split"] != "train", appended=appended)

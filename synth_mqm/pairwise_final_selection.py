@@ -6,6 +6,7 @@ from heapq import heappop, heappush
 
 from . import pairwise_mqm_cohort as cohort
 from . import pairwise_mqm_judge as judge
+from .pairwise_final_bundles import ORIGIN
 from .pairwise_final_pool import baseline_rule_candidates
 from .pairwise_negatives import fingerprint
 
@@ -139,6 +140,9 @@ def select(base_path, policy):
     raw, within_bytes, test_works, rejected, screened = [], [], set(), Counter(), []
     max_bytes = policy["max_pair_utf8_bytes"]
     for row in cohort._verified_rows(base_path, policy["base"]):
+        if row["origin"] == ORIGIN:
+            rejected["not_native_bundle"] += 1
+            continue
         if row["source"] == source and row["split"] != "train":
             provenance = row["provenance"]
             test_works.add(provenance.get("work_fingerprint"))

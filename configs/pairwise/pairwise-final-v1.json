@@ -23,6 +23,7 @@
     "rtt_lease_seconds": 90
   },
   "pipeline": {
+    "long_bundle_policy": {"max_per_source": 2000},
     "original_base": {
       "manifest_sha256": "31e02a9cf8d813fe207cffc03562eddf1c0cce609ca86e29e0209d0173d57ff7",
       "rows_sha256": "71a4276ca774324f3c2d0d2d0f636b4d35e761d466630ee23e5f060607cace88",

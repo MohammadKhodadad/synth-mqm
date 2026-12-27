@@ -9,6 +9,9 @@ import pytest
 
 from synth_mqm import pairwise_final_pool as pool
 from synth_mqm import pairwise_rtt
+from synth_mqm.pairwise_final_base import normalize
+from synth_mqm.pairwise_final_bundles import SEPARATOR, check_bundle_edit, short_pairs
+from synth_mqm.pairwise_final_triplets import _rows as synthetic_rows
 from synth_mqm.pairwise_negatives import StageError, _canonical_text, _check_edits
 from synth_mqm.pairwise_rtt import file_digest
 
@@ -99,6 +102,49 @@ def test_rules_replay_and_preserve_frozen_groups(tmp_path, capsys):
     assert len(baseline) == 2 and groups[0]["negatives"][:2] == baseline
     assert pool.build_pool(pairs, tmp_path, policy=policy)["artifacts"] == manifest["artifacts"]
     assert "Private fixed source" not in capsys.readouterr().out
+
+
+def test_bundle_rules_and_rtt_replay_in_one_passage_with_exact_eval_alignment(tmp_path):
+    with short_pairs(tmp_path, max_per_source=2000) as candidates:
+        for i in range(3):
+            candidates.add({
+                "id": f"pair-{i}", "pair": "en-fr", "source": "scielo", "split": "train",
+                "tier": "short", "origin": "excerpt", "merged": False, "alignment_evidence": "fixture",
+                "length": {"side": "en", "unit": "english_words", "count": 400},
+                "provenance": {"work_fingerprint": None},
+                "sides": [{"language": "en", "role": "released_side", "text": f"Unique{i}" + " word" * 399},
+                          {"language": "fr", "role": "released_side", "text": f"Acte {i}. " + TEXT}],
+            })
+        pair = normalize(next(candidates.bundles()))
+    clock = _Clock()
+    backend = _ToyArgos(clock)
+    policy = pool.PoolPolicy(seed=107, rtt_budget_seconds=30, rtt_lease_seconds=10)
+    manifest = pool.build_pool([pair], tmp_path, policy=policy, backend=backend, clock=clock)
+    group, = _rows(tmp_path, manifest)
+    assert {"roundtrip", "omission", "repetition"} <= {n["family"] for n in group["negatives"]}
+    fixed = pair["positive_side"]["text"]
+    for negative in group["negatives"]:
+        member, = [m for m in pair["provenance"]["members"] if m["id"] == negative["bundle_member_id"]]
+        start, end = member["output_char_spans"][1]
+        assert all(start <= edit["start"] <= edit["end"] <= end for edit in negative["edits"])
+        assert negative["text"].startswith(fixed[:start]) and negative["text"].endswith(fixed[end:])
+        assert negative["text"].count(SEPARATOR) == 2
+        _check_edits(fixed, negative)
+    triplets = list(synthetic_rows(tmp_path / manifest["artifacts"]["grouped"]["file"]))
+    assert triplets and all(row["positive"]["text"] == fixed and row["source"] == pair["source_side"]
+                            and row["rights_status"] == "unverified_for_export" for row in triplets)
+    for triplet in triplets:
+        negative = triplet["negative"]
+        evidence = negative["rule_evidence"]
+        assert negative["text"][evidence["span_start"]:evidence["span_end"]] == evidence["span_text"]
+    rtt = next(n for n in group["negatives"] if n["family"] == "roundtrip")
+    first, second, _ = pair["provenance"]["members"]
+    stop, next_start = first["output_char_spans"][1][1], second["output_char_spans"][1][0]
+    tampered = rtt | {"bundle_member_id": first["id"], "text": fixed[:stop] + fixed[next_start:],
+                      "edits": [{"start": stop, "end": next_start, "replacement": ""}]}
+    with pytest.raises(StageError, match="cross a member boundary"):
+        check_bundle_edit(pair, tampered)
+    assert pool.build_pool([pair], tmp_path, policy=policy, backend=backend, clock=clock) == manifest
 
 
 def test_source_dedup_and_checkpoint_rejects_changed_frozen_input(tmp_path):

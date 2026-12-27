@@ -16,6 +16,7 @@ from . import pairwise_mqm as mqm
 from . import pairwise_mqm_judge as judge
 from .pairwise_final_base import PoolPairs, rtt_order
 from .pairwise_final_budget import allocate
+from .pairwise_final_bundles import ORIGIN, check_bundle_edit, long_bundle_policy
 from .pairwise_final_leakage import LEAKAGE_POLICY
 from .pairwise_final_pipeline import append_base, approve_base, export_hf, require_current_leakage_policy
 from .pairwise_final_selection import select
@@ -69,7 +70,8 @@ def read_config(path):
             or not pool_policy.strengths or not pool_policy.rtt_budget_seconds):
         raise StageError("final pool must include its baseline rules and bounded local RTT")
     pipeline = config["pipeline"]
-    if (pipeline.keys() != {"original_base", "paths", "source_imports", "holdout_inventory", "hf_export"}
+    long_bundle_policy(pipeline.get("long_bundle_policy"))
+    if (pipeline.keys() != {"original_base", "paths", "source_imports", "holdout_inventory", "hf_export", "long_bundle_policy"}
             or not _valid_pins(pipeline["original_base"])
             or pipeline["paths"].keys() != {"original_manifest", "expanded_base_dir", "out_dir", "argos_packages_dir",
                                            "reservation_state_dir", "hf_staging_dir"}
@@ -90,6 +92,7 @@ def read_config(path):
 def _identity(config, selection):
     names = ("pairwise_final.py", "pairwise_final_base.py", "pairwise_final_selection.py", "pairwise_final_budget.py", "pairwise_final_pool.py",
              "pairwise_final_pipeline.py", "pairwise_final_triplets.py", "pairwise_final_leakage.py",
+             "pairwise_final_bundles.py", "pairwise_assemble.py",
              "pairwise_mqm.py", "pairwise_mqm_authority.py", "pairwise_mqm_cohort.py", "pairwise_mqm_judge.py", "pairwise_negatives.py",
              "pairwise_rtt.py", "evaluate.py", "perturb.py")
     code = {name: file_digest(Path(__file__).with_name(name)) for name in names}
@@ -137,6 +140,9 @@ def _pool_groups(directory, manifest, pairs):
                 raise StageError("pool contains a different source, target or provenance from the pinned Base")
             sources[fixed["source_kind"]] += 1
             generated += len(negatives)
+            if fixed["origin"] == ORIGIN:
+                for negative in negatives:
+                    check_bundle_edit(fixed, negative)
             if fixed["pair_id"] not in pairs.judge_ids:
                 continue
             target = fixed["positive_side"]["text"]
