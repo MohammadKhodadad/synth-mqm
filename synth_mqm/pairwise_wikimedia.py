@@ -452,7 +452,25 @@ def _section_corroboration(proof, texts):
     return {"method": proof["method"], "evidence_sha256": proof["evidence_sha256"]}
 
 
-def _sections(group, positions, corroborations, receipts, lane):
+def _paired_section(row):
+    texts = (_content(row, "source"), _content(row, "target"))
+    mt, mt_blob = _content(row, "mt"), row.get("mt")
+    if not all(texts):
+        reason = "section_unpaired"
+    elif not all(any(char.isalpha() for char in text) for text in texts):
+        reason = "section_nonlexical"
+    elif "mt" not in row or (mt_blob is not None and (not isinstance(mt_blob, dict) or not mt)):
+        reason = "section_mt_unverifiable"
+    elif mt and _score_key(mt) == _score_key(texts[1]):
+        reason = "section_raw_mt_identity"
+    elif _score_key(texts[0]) == _score_key(texts[1]):
+        reason = "section_source_copy"
+    else:
+        return texts, mt_blob.get("engine") if mt else None, "recorded_mt_differs" if mt else "raw_mt_not_recorded", None
+    return None, None, None, reason
+
+
+def _sections(group, positions, corroborations, receipts, lane, *, private_discovery=False):
     seen = set()
     duplicates = set()
     paired = []
@@ -462,31 +480,15 @@ def _sections(group, positions, corroborations, receipts, lane):
             receipts.add("section_duplicate_id", lane)
             continue
         seen.add(sid)
-        row = json.loads(payload)
-        texts = (_content(row, "source"), _content(row, "target"))
-        mt = _content(row, "mt")
-        mt_blob = row.get("mt")
-        if not all(texts):
-            reason = "section_unpaired"
-        elif not all(any(char.isalpha() for char in text) for text in texts):
-            reason = "section_nonlexical"
-        elif "mt" not in row or (mt_blob is not None and (
-            not isinstance(mt_blob, dict) or not mt
-        )):
-            reason = "section_mt_unverifiable"
-        elif mt and _score_key(mt) == _score_key(texts[1]):
-            reason = "section_raw_mt_identity"
-        elif _score_key(texts[0]) == _score_key(texts[1]):
-            reason = "section_source_copy"
-        else:
+        texts, engine, status, reason = _paired_section(json.loads(payload))
+        if reason is None:
             indices = tuple(pos.get(text) for pos, text in zip(positions, texts, strict=True))
             if any(index is _SHADOW_OCCURRENCE for index in indices):
                 reason = "section_shadow_occurrence_ambiguous"
             elif any(index is None for index in indices):
                 reason = "section_not_unique_in_both_revisions"
             else:
-                paired.append((indices, sid, filename, location, texts, mt_blob.get("engine") if mt else None,
-                               "recorded_mt_differs" if mt else "raw_mt_not_recorded"))
+                paired.append((indices, sid, filename, location, texts, engine, status))
                 continue
         receipts.add(reason, lane)
     usable = [item for item in paired if item[1] not in duplicates]
@@ -500,6 +502,8 @@ def _sections(group, positions, corroborations, receipts, lane):
                 yield (*item, proof)
             else:
                 receipts.add("section_independent_human_corroboration_unverified", lane)
+                if private_discovery:
+                    yield (*item, None)
 
 
 def _runs(sections, receipts, lane):
@@ -733,6 +737,20 @@ def iter_candidates(
     *, scratch: Path, receipts: Receipts, protected_work_keys: Iterable[str] = (),
 ) -> Iterator[dict]:
     """Yield eligible Base candidates from pinned files; see the scoped importer guide for evidence JSONL."""
+    with _scan_inventory(inventory, dumps, evidence_path, evidence_sha256, scratch, receipts, protected_work_keys) as (
+        db, pins
+    ):
+        digest = sha256()
+        for row in _candidates(db, inventory, pins, evidence_sha256, receipts):
+            digest.update((encode(row) + "\n").encode("utf-8"))
+            receipts.emitted_rows += 1
+            yield row
+        receipts.emitted_sha256 = digest.hexdigest()
+    receipts.complete = True
+
+
+@contextmanager
+def _scan_inventory(inventory, dumps, evidence_path, evidence_sha256, scratch, receipts, protected_work_keys=()):
     if receipts.complete or receipts.counts or receipts.inputs:
         raise ValueError("expected a fresh Wikimedia CX Receipts")
     with _scratch(scratch) as path, closing(sqlite3.connect(path)) as db:
@@ -742,8 +760,6 @@ def iter_candidates(
             PRAGMA temp_store=MEMORY;
             CREATE TABLE meta(tid TEXT PRIMARY KEY, payload BLOB, conflict INTEGER DEFAULT 0) WITHOUT ROWID;
             CREATE TABLE publication_refs(tid TEXT, ref TEXT, PRIMARY KEY(tid, ref)) WITHOUT ROWID;
-            CREATE TABLE sections(tid TEXT, sid TEXT, name TEXT, idx INTEGER, lane TEXT, payload BLOB,
-                                  PRIMARY KEY(tid, sid, name, idx)) WITHOUT ROWID;
             CREATE TABLE seen(id TEXT PRIMARY KEY) WITHOUT ROWID;
             CREATE TABLE works(key TEXT PRIMARY KEY, tid TEXT) WITHOUT ROWID;
             CREATE TABLE protected(key TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -751,19 +767,8 @@ def iter_candidates(
         db.executemany("INSERT OR IGNORE INTO protected VALUES (?)", ((key,) for key in protected_work_keys))
         _stage_evidence(db, evidence_path, evidence_sha256, receipts)
         pins = _stage_dumps(db, inventory, dumps, receipts)
-        receipts.inputs.update(
-            release=inventory.release, inventory_sha256=inventory.sha256, evidence_sha256=evidence_sha256,
-            lane_files={"-".join(lane): inventory.lane_files[lane] for lane in LANES},
-            dumps={name: {"sha256": pin.sha256, "size": pin.size, "url": pin.url}
-                   for name, pin in sorted(pins.items())},
-        )
-        digest = sha256()
-        for row in _candidates(db, inventory, pins, evidence_sha256, receipts):
-            digest.update((encode(row) + "\n").encode("utf-8"))
-            receipts.emitted_rows += 1
-            yield row
-        receipts.emitted_sha256 = digest.hexdigest()
-    receipts.complete = True
+        receipts.inputs["evidence_sha256"] = evidence_sha256
+        yield db, pins
 
 
 def _evidence_parts(row):
@@ -813,6 +818,8 @@ def _stage_evidence(db, path, digest, receipts):
 
 
 def _stage_dumps(db, inventory, dumps, receipts):
+    db.execute("""CREATE TABLE sections(tid TEXT, sid TEXT, name TEXT, idx INTEGER, lane TEXT, payload BLOB,
+                  PRIMARY KEY(tid, sid, name, idx)) WITHOUT ROWID""")
     pins = {}
     for path, pin in dumps:
         if (pin.release != inventory.release or pin.size != inventory.sizes.get(pin.name) or pin.name in pins
@@ -838,10 +845,16 @@ def _stage_dumps(db, inventory, dumps, receipts):
                                (*match.groups(), pin.name, i, "-".join(lane), encode(row)))
     if set(pins) != inventory.sizes.keys():
         raise ValueError("Wikimedia CX input does not include all inventoried project shards")
+    receipts.inputs.update(
+        release=inventory.release, inventory_sha256=inventory.sha256,
+        lane_files={"-".join(lane): name for lane, name in inventory.lane_files.items()},
+        dumps={name: {"sha256": pin.sha256, "size": pin.size, "url": pin.url}
+               for name, pin in sorted(pins.items())},
+    )
     return pins
 
 
-def _candidates(db, inventory, pins, evidence_sha256, receipts):
+def _translation_groups(db, receipts):
     rows = db.execute("SELECT tid,sid,name,idx,payload,lane FROM sections ORDER BY tid,sid,name,idx")
     for tid, group in groupby(rows, key=lambda row: row[0]):
         receipts.add("translation_in_scope")
@@ -861,6 +874,11 @@ def _candidates(db, inventory, pins, evidence_sha256, receipts):
         if size > _MAX_TRANSLATION:
             receipts.add("translation_oversized", lane)
             continue
+        yield lane, tid, parts
+
+
+def _revision_runs(db, inventory, receipts, *, private_discovery=False):
+    for lane, tid, parts in _translation_groups(db, receipts):
         found = db.execute("SELECT payload,conflict FROM meta WHERE tid=?", (tid,)).fetchone()
         if not found or found[1]:
             receipts.add("translation_conflicting_publication" if found else "translation_missing_publication", lane)
@@ -894,26 +912,32 @@ def _candidates(db, inventory, pins, evidence_sha256, receipts):
         if any(db.execute("SELECT 1 FROM protected WHERE key=?", (key,)).fetchone() for key in keys):
             receipts.add("translation_protected_work_overlap", lane)
             continue
-        sections = _sections(parts, positions, _corroborations(evidence), receipts, lane)
+        sections = _sections(parts, positions, _corroborations(evidence), receipts, lane,
+                             private_discovery=private_discovery)
         for run in _runs(sections, receipts, lane):
-            pin = pins[run[0][2]]
-            row, reversed_id = _base_row(lane, tid, run, source[0], target[0], keys, meta, pin,
-                                         inventory.sha256, evidence_sha256, captures)
-            if not row:
-                receipts.add("candidate_zero_base_length", lane)
-                continue
-            if db.execute("INSERT OR IGNORE INTO seen VALUES (?)", (row["id"],)).rowcount == 0:
-                receipts.add("candidate_duplicate_directed_content", lane)
-                continue
-            if db.execute("SELECT 1 FROM seen WHERE id=?", (reversed_id,)).fetchone():
-                receipts.add("candidate_reversed_content_retained", lane)
-            if any(db.execute("SELECT 1 FROM works WHERE key=? AND tid<>?", (key, tid)).fetchone() for key in keys):
-                receipts.add("candidate_same_work_retained", lane)
-            db.executemany("INSERT OR IGNORE INTO works VALUES (?,?)", ((key, tid) for key in keys))
-            receipts.add(f"candidate_{row['tier']}_{'contiguous' if row['merged'] else 'native'}", lane)
-            for section in run:
-                receipts.add(f"section_{section[-2]}", lane)
-            yield row
+            yield lane, tid, run, source[0], target[0], keys, meta, captures
+
+
+def _candidates(db, inventory, pins, evidence_sha256, receipts):
+    for lane, tid, run, source, target, keys, meta, captures in _revision_runs(db, inventory, receipts):
+        pin = pins[run[0][2]]
+        row, reversed_id = _base_row(lane, tid, run, source, target, keys, meta, pin,
+                                     inventory.sha256, evidence_sha256, captures)
+        if not row:
+            receipts.add("candidate_zero_base_length", lane)
+            continue
+        if db.execute("INSERT OR IGNORE INTO seen VALUES (?)", (row["id"],)).rowcount == 0:
+            receipts.add("candidate_duplicate_directed_content", lane)
+            continue
+        if db.execute("SELECT 1 FROM seen WHERE id=?", (reversed_id,)).fetchone():
+            receipts.add("candidate_reversed_content_retained", lane)
+        if any(db.execute("SELECT 1 FROM works WHERE key=? AND tid<>?", (key, tid)).fetchone() for key in keys):
+            receipts.add("candidate_same_work_retained", lane)
+        db.executemany("INSERT OR IGNORE INTO works VALUES (?,?)", ((key, tid) for key in keys))
+        receipts.add(f"candidate_{row['tier']}_{'contiguous' if row['merged'] else 'native'}", lane)
+        for section in run:
+            receipts.add(f"section_{section[-2]}", lane)
+        yield row
 
 
 def _base_row(lane, tid, run, source, target, keys, meta, pin, inventory_sha256, evidence_sha256, captures):
@@ -924,30 +948,35 @@ def _base_row(lane, tid, run, source, target, keys, meta, pin, inventory_sha256,
         return None, None
     pair = "-".join(lane)
     directed = tuple(zip(lane, texts, strict=True))
-    work = fingerprint((SOURCE, sorted((article["language"], article["page_id"]) for article in (source, target))))
     row = {
         "id": fingerprint((SOURCE, directed)), "source": SOURCE, "pair": pair, "tier": tier_for(count),
         "split": "train", "origin": "excerpt", "merged": len(run) > 1, "alignment_evidence": EVIDENCE,
         "length": {"side": lane[side], "unit": unit, "count": count},
         "sides": [{"language": lang, "role": role, "text": text} for (lang, text), role in
                   zip(directed, ("original_source", "published_target"), strict=True)],
-        "provenance": {
-            "repo": DUMP_ROOT, "revision": pin.release, "path": pin.name,
-            "raw_location": [section[3] for section in run], "work_fingerprint": work,
-            "source_detail": {
-                "translation_id": tid, "cx_publication": meta, "original_source": source, "published_target": target,
-                "dump_url": pin.url, "dump_sha256": pin.sha256, "dump_size": pin.size,
-                "inventory_sha256": inventory_sha256, "evidence_sha256": evidence_sha256, "work_keys": keys,
-                "publication_capture_ref_sha256": captures,
-                "human_verified": False, "ordered_positions": "zero_based_verified_revision_block_index",
-                "human_corroboration_scope": "section_origin_or_post_edit_only_not_translation_quality",
-                "undirected_content_fingerprint": fingerprint(sorted(directed)),
-            },
-            "constituents": [
-                {"key": section[1], "spans": [[index, index + 1] for index in section[0]],
-                 "dump_record": section[3], "mt_engine": section[5], "mt_status": section[6],
-                 "human_corroboration": section[7]} for section in run
-            ],
-        },
+        "provenance": _revision_provenance(tid, run, source, target, keys, meta, pin, inventory_sha256,
+                                           evidence_sha256, captures, directed),
     }
     return row, fingerprint((SOURCE, directed[::-1]))
+
+
+def _revision_provenance(tid, run, source, target, keys, meta, pin, inventory_sha256, evidence_sha256, captures, directed):
+    work = fingerprint((SOURCE, sorted((article["language"], article["page_id"]) for article in (source, target))))
+    return {
+        "repo": DUMP_ROOT, "revision": pin.release, "path": pin.name,
+        "raw_location": [section[3] for section in run], "work_fingerprint": work,
+        "source_detail": {
+            "translation_id": tid, "cx_publication": meta, "original_source": source, "published_target": target,
+            "dump_url": pin.url, "dump_sha256": pin.sha256, "dump_size": pin.size,
+            "inventory_sha256": inventory_sha256, "evidence_sha256": evidence_sha256, "work_keys": keys,
+            "publication_capture_ref_sha256": captures,
+            "human_verified": False, "ordered_positions": "zero_based_verified_revision_block_index",
+            "human_corroboration_scope": "section_origin_or_post_edit_only_not_translation_quality",
+            "undirected_content_fingerprint": fingerprint(sorted(directed)),
+        },
+        "constituents": [
+            {"key": section[1], "spans": [[index, index + 1] for index in section[0]],
+             "dump_record": section[3], "mt_engine": section[5], "mt_status": section[6],
+             "human_corroboration": section[7]} for section in run
+        ],
+    }

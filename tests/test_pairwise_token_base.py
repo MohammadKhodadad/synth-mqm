@@ -1,0 +1,338 @@
+import gzip
+import json
+import tarfile
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+
+import pytest
+from test_pairwise_wikimedia import AGGREGATE, RELEASE, _section
+
+from synth_mqm import pairwise_token_base as base
+from synth_mqm import pairwise_wikimedia as cx
+from synth_mqm.pairwise_negatives import StageError, encode
+from synth_mqm.pairwise_token_base_inputs import SCOPES, SOURCES, config_settings
+
+CX_TEXTS = ("Seltener deutscher Ausschnitt", "Extrait français de Wikipédia")
+
+
+def _count(text):
+    return 2 + len(text.split())
+
+
+def _words(term, n):
+    return " ".join([term] * n)
+
+
+def _json(path, value):
+    payload = (encode(value) + "\n").encode()
+    path.write_bytes(payload)
+    return sha256(payload).hexdigest()
+
+
+def _jsonl(path, rows):
+    payload = "".join(encode(row) + "\n" for row in rows).encode()
+    path.write_bytes(payload)
+    return sha256(payload).hexdigest()
+
+
+def _dump_inputs(root, rows):
+    dump = gzip.compress(encode(rows).encode(), mtime=0)
+    (root / AGGREGATE).write_bytes(dump)
+    html = f'<a href="{AGGREGATE}">{AGGREGATE}</a> 25-Dec-2026 15:37 {len(dump)}'.encode()
+    (root / "index.html").write_bytes(html)
+    return {"release": RELEASE, "index_sha256": sha256(html).hexdigest(),
+            "dumps": {AGGREGATE: sha256(dump).hexdigest()}}
+
+
+@pytest.fixture
+def supplied(tmp_path, monkeypatch, request):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    monkeypatch.setattr(base, "tokenizer_input", lambda _: (_count, {"implementation": "deterministic-fixture"}))
+    workspace = tmp_path / "p"
+    cx.private_workspace(workspace, create=True)
+    raw_root = tmp_path / "r"
+    sources = {}
+    raw_paths = {}
+
+    def raw(kind, relative, *, rows=None, langs=None, members=None, jsonl=False):
+        repo, revision = f"f/{kind}", "a" * 40
+        path = raw_root / "raw" / repo / revision / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if members:
+            with tarfile.open(path, "w:gz") as tar:
+                for name, values in members.items():
+                    payload = "".join(json.dumps(value) + "\n" for value in values).encode()
+                    member = tarfile.TarInfo(name)
+                    member.size = len(payload)
+                    tar.addfile(member, BytesIO(payload))
+        elif jsonl:
+            _jsonl(path, rows)
+        else:
+            pq.write_table(pa.Table.from_pylist(rows), path)
+        payload = path.read_bytes()
+        source = sources.setdefault(kind, {"kind": kind, "repo": repo, "revision": revision, "files": []})
+        source["files"].append([relative, len(payload), sha256(payload).hexdigest()])
+        if langs:
+            source["languages"] = langs
+        raw_paths[kind, relative] = path
+
+    def act(key, label):
+        return {"celex_id": key, "text": {"en": f"Article 1\nRegulation governs {label}",
+                                         "fr": f"Article 1\nDisposition française {label}"}}
+
+    raw("multi_eurlex", "data/legal.tar.gz", langs=["en", "fr"],
+        members={"train.jsonl": [act("retained", "alpha"), act("held", "different")],
+                 "dev.jsonl": [act("held", "original")], "test.jsonl": [act("test", "protected")]})
+    raw("par3", "data/train-00000-of-00001.parquet", langs=["fr", "en"],
+        rows=[{"book": "book", "para_id": 3, "source_lang": "fr", "target_lang": "en",
+               "source": "Une phrase du livre", "human_translations": ["An accepted literary line", _words("oversized", 8191)]}])
+    raw("dochplt", "en-ja/train-00000-of-00001.parquet",
+        rows=[{"src_doc_id": "left", "tgt_doc_id": "right", "lang_pair": "en-ja",
+               "src_doc": {"ids": ["x"], "sentences": ["A contemporary bilingual web page"]},
+               "tgt_doc": {"ids": ["y"], "sentences": ["当代日本語のページ"]}, "alignment": [{"src": ["x"], "tgt": ["y"]}]}])
+    wmt_pair = {"en": "A protected WMT excerpt", "fr": "Un extrait WMT protégé"}
+    opus_pair = {"en": "OPUS protected translation", "fr": "Traduction OPUS protégée"}
+    boundaries = [512, 513, 2048, 2049, 8192, 8193]
+    raw("un_pc", "en-fr/train-00000-of-00001.parquet", rows=[
+        {"translation": {"en": f"United Nations {n}", "fr": _words(f"français{n}", n - 2)}} for n in boundaries
+    ] + [{"translation": wmt_pair}])
+    raw("un_pc", "en-pt/train-00000-of-00001.parquet", rows=[{"translation": {"en": "", "pt": ""}}])
+    raw("scielo", "en-es/train-00000-of-00001.parquet", rows=[
+        {"translation": {"en": _words(f"article{i}", 510), "es": _words(f"artículo{i}", 400)}}
+        for i in range(getattr(request, "param", 5))
+    ] + [{"translation": {"en": "Independent scholarly excerpt", "es": "Extracto académico independiente"}}])
+    raw("opus100", "en-fr/train-00000-of-00001.parquet", rows=[
+        {"translation": opus_pair}, {"translation": {"en": "A legitimate training excerpt", "fr": "Un exemple légitime"}}
+    ])
+    raw("opus100", "en-fr/test-00000-of-00001.parquet", rows=[{"translation": opus_pair}])
+    raw("wmt24pp", "en-fr_FR.jsonl", jsonl=True, rows=[{"source": wmt_pair["en"], "target": wmt_pair["fr"]}])
+    raw_config = tmp_path / "i.json"
+    raw_sha = _json(raw_config, {"stage": "acquire", "sources": list(sources.values())})
+
+    wiki_root = tmp_path / "w"
+    wiki_root.mkdir()
+    wiki_pin = _dump_inputs(wiki_root, [_section(1, "0", *CX_TEXTS)])
+    capture = wiki_root / "capture-checksums.json"
+    hold = tmp_path / "h.jsonl"
+    reviewed_rows = [{"scope": scope, "work_keys": [str(i) * 64]} for i, scope in enumerate(sorted(SCOPES))]
+    hold_sha = _jsonl(hold, reviewed_rows)
+    config = {
+        "schema": base.CONTRACT, "out": str(workspace / "a"),
+        "raw": {"root": str(raw_root), "inventory_file": str(raw_config), "inventory_sha256": raw_sha,
+                "scan": {"rows_per_file": 20, "parquet_row_groups": 8, "parquet_batch_size": 8,
+                         "par3_human_versions_per_row": 3, "json_line_bytes": 8388608}},
+        "wikimedia": {"dump_dir": str(wiki_root), "index_file": str(wiki_root / "index.html"),
+                      "capture_file": str(capture), "capture_sha256": _json(capture, wiki_pin)},
+        "holdout": {"file": str(hold), "sha256": hold_sha},
+        "tokenizer": {"snapshot": "stub", "revision": "stub", "sha256": "stub", "package_version": "stub"},
+        "selection": {"targets": {"short": 1, "medium": 2, "long": 2},
+                      "max_bundles_per_source": {"medium": 2, "long": 2}, "surplus_shorts_per_source": 20},
+    }
+    return config, tmp_path / "c.json", reviewed_rows, wiki_pin, raw_paths
+
+
+def _build(supplied):
+    config, config_path, *_ = supplied
+    _json(config_path, config)
+    digest, output = base._run(config_path, "build")
+    directory = Path(config["out"])
+    manifest = json.loads((directory / base.MANIFEST).read_bytes())
+    rows = [row for row, _ in base._read_rows(directory / base.ROWS)]
+    assert sha256((directory / base.MANIFEST).read_bytes()).hexdigest() == digest
+    assert sha256((directory / base.ROWS).read_bytes()).hexdigest() == output["sha256"]
+    return digest, manifest, rows
+
+
+def test_new_seven_source_base_replays_from_pins_and_counts_exact_boundaries(supplied, capsys):
+    config, config_path, _, _, raw_paths = supplied
+    digest, manifest, rows = _build(supplied)
+    assert set(manifest["training_sources"]) == {row["source"] for row in rows} == set(SOURCES)
+    assert {row["split"] for row in rows} == {"train"}
+    assert manifest["status"] == "built_not_independently_approved"
+    assert manifest["holdout"]["pinned_raw_rows_by_scope"] == {
+        "multi_eurlex_dev_test": 2, "opus100_test": 1, "wmt24pp_all": 1,
+    }
+    assert manifest["holdout"]["final_selected_overlaps"] == 0
+    assert manifest["source_eligibility"]["un_pc"]["over_8192_excluded"] == 1
+    assert manifest["source_eligibility"]["un_pc"]["holdout_short"] == 1
+    assert manifest["source_eligibility"]["multi_eurlex"]["holdout_short"] >= 1
+    assert manifest["source_eligibility"]["opus100"]["holdout_short"] == 1
+    un = {row["length"]["count"]: row["tier"] for row in rows if row["source"] == "un_pc"}
+    assert un == {512: "short", 513: "medium", 2048: "medium", 2049: "long", 8192: "long"}
+    assert all(row["length"]["sides"] == [_count(side["text"]) for side in row["sides"]] for row in rows)
+    assert {"fr-en", "de-fr"} == {row["pair"] for row in rows if row["source"] in {"par3", "wikimedia_cx"}}
+    bundle, = [row for row in rows if row["origin"] == base.BUNDLE]
+    assert bundle["tier"] == "long"
+    member_keys = {leaf["id"] for leaf in bundle["provenance"]["members"]}
+    assert len(member_keys) == 5 and member_keys.isdisjoint(row["id"] for row in rows)
+    assert manifest["wikimedia_scan"]["counts"]["paired_dump_section"] == 1
+    lanes = manifest["ordered_pair_yields"]
+    assert lanes["un_pc"]["en-pt"] == {
+        tier: dict.fromkeys(lanes["un_pc"]["en-fr"][tier], 0) for tier in ("short", "medium", "long")
+    }
+    assert set(lanes["par3"]) == {"fr-en"}
+    assert set(lanes["opus100"]) == {"en-fr"}
+    assert len(lanes["wikimedia_cx"]) == 56
+    assert lanes["wikimedia_cx"]["de-fr"]["short"]["retained_genuine"] == 1
+    assert lanes["wikimedia_cx"]["fr-de"]["short"]["eligible_genuine"] == 0
+    assert lanes["un_pc"]["en-fr"]["short"] == {
+        "eligible_genuine": 2, "eligible_bundled": 0, "available_genuine": 1,
+        "retained_genuine": 1, "retained_bundled": 0,
+        "available_genuine_not_retained": 0, "eligible_bundled_not_retained": 0,
+    }
+    assert lanes["scielo"]["en-es"]["short"]["available_genuine_not_retained"] == 5
+    assert lanes["scielo"]["en-es"]["long"]["eligible_bundled"] == lanes["scielo"]["en-es"]["long"]["retained_bundled"] == 1
+    assert manifest["source_eligibility"]["scielo"]["shortage_long"] == 1
+    base.main(["verify", "--config", str(config_path), "--manifest-sha256", digest])
+    assert json.loads(capsys.readouterr().out)["output"] == manifest["output"]
+    assert not list(Path(config["raw"]["root"]).glob("*.json*"))  # no old manifest or rows were supplied
+    path = raw_paths["opus100", "en-fr/test-00000-of-00001.parquet"]
+    path.write_bytes(path.read_bytes() + b"tampered fixture bytes")
+    with pytest.raises(StageError, match="pinned original raw input invalid"):
+        base._run(config_path, "verify", digest)
+
+
+@pytest.mark.parametrize(("supplied", "medium_count"), [(12, 2), (8, 1)], indirect=["supplied"])
+def test_seven_source_bundle_caps_are_separate_but_surplus_is_shared(supplied, medium_count):
+    config, path, *_ = supplied
+    settings = config["selection"]
+    settings["targets"]["medium"] = 3
+    settings["max_bundles_per_source"] = {"medium": 2, "long": 1}
+    digest, manifest, rows = _build(supplied)
+    bundles = [row for row in rows if row["origin"] == base.BUNDLE]
+    assert all(row["source"] == "scielo" for row in bundles)
+    assert sorted(row["tier"] for row in bundles) == ["long", *(["medium"] * medium_count)]
+    members = [leaf["id"] for bundle in bundles for leaf in bundle["provenance"]["members"]]
+    assert len(members) == len(set(members)) == 5 + 2 * medium_count
+    assert set(members).isdisjoint(row["id"] for row in rows)
+    assert manifest["policies"]["selection"] == settings
+    assert base._run(path, "verify", digest)[1] == manifest["output"]
+
+
+@pytest.mark.parametrize("caps", [{"long": 1}, {"medium": True, "long": 1},
+                                  {"medium": 1, "long": 2001}, {"medium": 1, "long": -1}])
+def test_config_requires_both_bounded_bundle_caps(supplied, caps):
+    config, path, *_ = supplied
+    config["selection"]["max_bundles_per_source"] = caps
+    _json(path, config)
+    with pytest.raises(StageError, match="bundle limits"):
+        config_settings(path)
+
+
+@pytest.mark.parametrize("bad", ["missing_wikimedia_pin", "missing_holdout_pin", "candidate_capture", "missing_shard_pin",
+                                 "bad_dump_digest", "candidate_holdout", "missing_scope", "all_wikimedia_held"])
+def test_required_dump_and_holdout_pins_do_not_allow_fallback(supplied, bad):
+    config, path, held, wiki_pin, _ = supplied
+    wiki, hold = config["wikimedia"], config["holdout"]
+    if bad == "missing_wikimedia_pin":
+        wiki["capture_sha256"] = None
+        reason = "Wikimedia dump capture requires"
+    elif bad == "missing_holdout_pin":
+        hold["sha256"] = None
+        reason = "external holdout requires"
+    elif bad == "candidate_capture":
+        wiki["capture_sha256"] = _json(Path(wiki["capture_file"]), {"candidate_only": True})
+        reason = "not candidates"
+    elif bad == "missing_shard_pin":
+        wiki["capture_sha256"] = _json(Path(wiki["capture_file"]), wiki_pin | {"dumps": {}})
+        reason = "cover every inventoried local dump"
+    elif bad == "bad_dump_digest":
+        wiki["capture_sha256"] = _json(Path(wiki["capture_file"]), wiki_pin | {"dumps": {AGGREGATE: "a" * 64}})
+        reason = "Wikimedia CX input size or hash mismatch"
+    elif bad == "candidate_holdout":
+        held[0]["candidate_only"] = True
+        hold["sha256"] = _jsonl(Path(hold["file"]), held)
+        reason = "candidate artifacts are not holdout evidence"
+    elif bad == "missing_scope":
+        hold["sha256"] = _jsonl(Path(hold["file"]), held[1:])
+        reason = "required-scope coverage differs"
+    else:
+        held[0]["sides"] = [{"language": lang, "text": text} for lang, text in zip(("de", "fr"), CX_TEXTS, strict=True)]
+        hold["sha256"] = _jsonl(Path(hold["file"]), held)
+        reason = "zero Wikimedia dump rows retained"
+    _json(path, config)
+    with pytest.raises((StageError, ValueError), match=reason):
+        base._run(path, "build")
+    assert not (Path(config["out"]) / base.MANIFEST).exists()
+
+
+def test_cx_dump_groups_alignment_filters_and_unverified_provenance(supplied):
+    config, path, held, _, _ = supplied
+    config["selection"]["targets"]["short"] = 2
+    wiki = config["wikimedia"]
+    sections = [
+        _section(1, "mwZ", *CX_TEXTS),
+        _section(2, "mwLang", "日本語の直接翻訳", "中文直接翻译", lane=("ja", "zh")),
+        _section(1, "mwA", " ".join(["Eigenständig"] * 512), " ".join(["Autonome"] * 512), mt="Différent"),
+        _section(1, "raw", "Deutscher Artikel", "Entrée française", mt="ENTRÉE française !"),
+        _section(1, "copy", "Copied text", "copied text."),
+        _section(1, "unpaired", "Einseitig", ""),
+        _section(1, "malformed", "Guter Ausgang", "Bonne traduction") | {"mt": {"content": []}},
+        _section(1, "dup", "Eins", "Un"),
+        _section(1, "dup", "Zwei", "Deux"),
+    ]
+    capture = _dump_inputs(Path(wiki["dump_dir"]), sections)
+    wiki["capture_sha256"] = _json(Path(wiki["capture_file"]), capture)
+    _, manifest, rows = _build(supplied)
+    cx_rows = [row for row in rows if row["source"] == cx.SOURCE]
+    assert {(row["pair"], row["tier"]) for row in cx_rows} == {("de-fr", "short"), ("de-fr", "medium"), ("ja-zh", "short")}
+    for row in cx_rows:
+        provenance = row["provenance"]
+        detail = provenance["source_detail"]
+        assert provenance["path"] == AGGREGATE and detail["dump_sha256"] == capture["dumps"][AGGREGATE]
+        assert detail["target_editing_origin"] == "unknown"
+        assert not {"license", "revision_id", "human_corroboration"} & detail.keys()
+        assert row["sides"][1]["role"] == "cx_user_target" and row["merged"] is False
+        source, = provenance["raw_location"]
+        assert provenance["constituents"][0]["key"] == sections[source - 1]["id"].split("/")[1]
+        if row["pair"] == "ja-zh":
+            assert source == 2 and provenance["constituents"][0]["mt_status"] == "raw_mt_not_recorded"
+    counts = manifest["wikimedia_scan"]["counts"]
+    assert {key: counts[key] for key in ("section_duplicate_id", "section_raw_mt_identity", "section_source_copy",
+                                         "section_unpaired", "section_mt_unverifiable")} == {
+        "section_duplicate_id": 2, "section_raw_mt_identity": 1, "section_source_copy": 1, "section_unpaired": 1,
+        "section_mt_unverifiable": 1,
+    }
+    # A protected section quarantines its compatible sibling from the same translation, not another direction.
+    hold = config["holdout"]
+    held[0]["sides"] = [{"language": lang, "text": text} for lang, text in zip(("de", "fr"), CX_TEXTS, strict=True)]
+    hold["sha256"] = _jsonl(Path(hold["file"]), held)
+    config["out"] = str(Path(config["out"]).with_name("b"))
+    _, _, filtered = _build(supplied)
+    assert [row["pair"] for row in filtered if row["source"] == cx.SOURCE] == ["ja-zh"]
+
+
+def test_marker_free_bundle_is_held_and_forged_lineage_is_rejected(supplied):
+    config, path, held, _, _ = supplied
+    _, manifest, rows = _build(supplied)
+    bundle, = [row for row in rows if row["origin"] == base.BUNDLE]
+    out = Path(config["out"])
+    held[0]["sides"] = [side | {"text": side["text"].replace(base.SEPARATOR, " \n ")} for side in bundle["sides"]]
+    bundle["provenance"]["members"][0]["output_char_spans"][0][0] += 1
+    rows_path = out / base.ROWS
+    manifest["output"]["sha256"] = _jsonl(rows_path, rows)
+    manifest["output"]["bytes"] = rows_path.stat().st_size
+    forged = _json(out / base.MANIFEST, manifest)
+    with pytest.raises(StageError, match="member span or explicit boundary"):
+        base._run(path, "verify", forged)
+    config["out"] = str(out.with_name("b"))
+    config["holdout"]["sha256"] = _jsonl(Path(config["holdout"]["file"]), held)
+    digest, limited, rows = _build(supplied)
+    assert not any(row["origin"] == base.BUNDLE for row in rows)
+    assert limited["source_eligibility"]["scielo"]["selected_quarantined_after_join"] == 1
+    yields = limited["ordered_pair_yields"]["scielo"]["en-es"]["long"]
+    assert (yields["eligible_bundled"], yields["retained_bundled"], yields["eligible_bundled_not_retained"]) == (1, 0, 1)
+    assert base._run(path, "verify", digest)[1] == limited["output"]
+
+
+def test_verify_rejects_re_pinned_boolean_in_numeric_manifest_field(supplied):
+    config, path, *_ = supplied
+    digest, manifest, _ = _build(supplied)
+    assert type(manifest["holdout"]["final_selected_overlaps"]) is int
+    manifest["holdout"]["final_selected_overlaps"] = False
+    forged = _json(Path(config["out"]) / base.MANIFEST, manifest)
+    assert forged != digest
+    with pytest.raises(StageError, match="replay from pinned evidence differs"):
+        base._run(path, "verify", forged)

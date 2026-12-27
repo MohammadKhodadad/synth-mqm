@@ -144,7 +144,9 @@ class _Graph:
             "SELECT b FROM edges JOIN reachable_nodes ON node=b WHERE a=? ORDER BY b", (row_id,)
         )]
 
-    def report(self):
+    def report(self, *, refresh=False):
+        if refresh:
+            self.db.execute("DROP TABLE reachable_nodes")
         self.db.execute("""
             CREATE TABLE reachable_nodes AS
             WITH RECURSIVE reachable(node) AS (

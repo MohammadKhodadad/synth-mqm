@@ -53,6 +53,9 @@ JSON capture SHA-256 was `b6b3355ed290118cf092b0116a5431e1f917ac0c547f5a0522526a
 
 ## Integration API
 
+For the separate offline, token-tier diagnostic, see [private Wikimedia token candidates](pairwise-wikimedia-token-candidates.md).
+It does not produce files accepted by Base append or approval; the requirements for `iter_candidates` below are unchanged.
+
 ```python
 from pathlib import Path
 from synth_mqm.pairwise_wikimedia import Receipts, iter_candidates, parse_inventory

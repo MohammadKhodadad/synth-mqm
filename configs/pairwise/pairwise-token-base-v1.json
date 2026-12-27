@@ -1,0 +1,37 @@
+{
+  "schema": "seven-source-token-base-v1",
+  "raw": {
+    "root": "data/pairwise-v1",
+    "inventory_file": "configs/pairwise/pairwise-v1.json",
+    "inventory_sha256": "31f622e9f04312b8d2cb6a5f54f29edb124964f97d7bfbaefbac39956bcc60de",
+    "scan": {
+      "rows_per_file": 20000,
+      "parquet_row_groups": 64,
+      "parquet_batch_size": 64,
+      "par3_human_versions_per_row": 3,
+      "json_line_bytes": 8388608
+    }
+  },
+  "wikimedia": {
+    "dump_dir": "data/step2-captures/wikimedia/dumps",
+    "index_file": "data/step2-captures/wikimedia/index.html",
+    "capture_file": "data/step2-captures/wikimedia/capture-checksums.json",
+    "capture_sha256": "f68e94979406fd7190a8d755362dae78a5c049f813efdcbcf89267c49ef7da1a"
+  },
+  "holdout": {
+    "file": "data/step2-captures/holdout-inclusive.jsonl",
+    "sha256": "4234db198728384c43cd2ae0769c6c760fa7378d87664a10d1fee54f01fe7305"
+  },
+  "tokenizer": {
+    "snapshot": "data/c23d21b0620b635a76227c604d44e43a9f0ee389",
+    "revision": "c23d21b0620b635a76227c604d44e43a9f0ee389",
+    "sha256": "a898ea75433890f6610f4e470b8ebeb0c21dce5c8dd61f892eb09eb5919d2e2c",
+    "package_version": "0.22.2"
+  },
+  "selection": {
+    "targets": {"short": 1000, "medium": 3000, "long": 3000},
+    "max_bundles_per_source": {"medium": 2000, "long": 2000},
+    "surplus_shorts_per_source": 40000
+  },
+  "out": "data/token-base-private/seven-source-v1"
+}

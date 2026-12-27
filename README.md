@@ -54,6 +54,14 @@ This runs `base -> convert -> better (skipped) -> deterministic -> llm -> rtt ->
 
 Older research reports describe historical configurations, not current run instructions. The old `synth-mqm build-triplets` CLI and `synth_mqm.triplets.build_triplets_dataset()` refuse to run. The training validator requires strict CX provenance and checks length bounds and anchor quotas; classic/anchored commands remain auxiliary workflows (`build-anchored` requires your own config).
 
+## Offline seven-source pairwise token base
+
+This separate build uses pinned local raw inputs and holdouts, including the full captured Wikimedia
+CX release. It keeps direct CX section pairs and labels the target editing origin unknown. It does
+not call models, reuse an older base, or assert article-level license or revision evidence for CX
+dump rows. See the [token-base runbook](research/pairwise-token-base-v1-usage.md) for Hetzner build and
+replay verification.
+
 ## Pipeline stages
 
 | Stage | Behavior |
