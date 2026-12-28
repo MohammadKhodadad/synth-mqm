@@ -32,6 +32,11 @@ def clean(text):
     return " ".join(normalize("NFC", text).split()) if isinstance(text, str) else ""
 
 
+def clean_lines(text):
+    """Keep released line boundaries without inferring paragraphs from sentence IDs."""
+    return "\n".join(map(clean, text.splitlines())).strip() if isinstance(text, str) else ""
+
+
 def usable(text):
     return any(char.isalnum() for char in text)
 
@@ -178,11 +183,11 @@ class LegalText:
     ambiguous: bool = False
 
 
-def legal_text(raw, lang):
+def legal_text(raw, lang, *, v2=False):
     if not isinstance(raw, str) or lang not in ARTICLE:
         return LegalText("", 0, (), (), frozenset(), {})
     lines = [clean(line) for line in raw.splitlines()]
-    full = " ".join(filter(None, lines))
+    full = "\n".join(lines).strip() if v2 else " ".join(filter(None, lines))
     headings, structure, body_keys, closed = [], [], set(), {}
     active = None
     after_articles = False
@@ -194,7 +199,8 @@ def legal_text(raw, lang):
             if BODY_WORD.search(body):
                 body_keys.add(number)
                 if safe_boundary:
-                    closed[number] = (" ".join((lines[start], body)), (start, stop))
+                    text = "\n".join(lines[start:stop]).rstrip() if v2 else " ".join((lines[start], body))
+                    closed[number] = (text, (start, stop))
 
     for i, line in enumerate(lines):
         if marker := structure_marker(line):
@@ -224,13 +230,13 @@ def legal_text(raw, lang):
     return LegalText(full, len(lines), tuple(headings), tuple(structure), frozenset(body_keys), closed)
 
 
-def legal_units(file, row, rejected, merge):
+def legal_units(file, row, rejected, merge, *, v2=False):
     celex = row.get("celex_id")
     text = row.get("text")
     if not isinstance(celex, str) or not celex.strip() or not isinstance(text, dict):
         rejected["invalid_act_row"] += 1
         return
-    versions = {lang: legal_text(text.get(lang), lang) for lang in file.languages}
+    versions = {lang: legal_text(text.get(lang), lang, v2=v2) for lang in file.languages}
 
     def pair_units(pair):
         left, right = (versions[lang] for lang in pair)
@@ -268,7 +274,7 @@ def legal_units(file, row, rejected, merge):
     yield from round_robin(pair_units(pair) for pair in pairs_for(file))
 
 
-def document(doc):
+def document(doc, *, v2=False):
     if not isinstance(doc, dict):
         return None
     ids, sentences = doc.get("ids"), doc.get("sentences")
@@ -276,7 +282,7 @@ def document(doc):
         return None
     if not all(isinstance(key, str) and key for key in ids) or len(set(ids)) != len(ids):
         return None
-    return {key: i for i, key in enumerate(ids)}, tuple(map(clean, sentences))
+    return {key: i for i, key in enumerate(ids)}, tuple(map(clean_lines if v2 else clean, sentences))
 
 
 def page_blocks(left, right, links):
@@ -306,13 +312,13 @@ def page_blocks(left, right, links):
     return tuple(blocks)
 
 
-def website_units(file, row, rejected, merge):
+def website_units(file, row, rejected, merge, *, v2=False):
     pair = ("en", "ja")
     if row.get("lang_pair") != file.config_name:
         rejected["unexpected_lang_pair"] += 1
         return
     pages = row.get("src_doc_id"), row.get("tgt_doc_id")
-    left, right = document(row.get("src_doc")), document(row.get("tgt_doc"))
+    left, right = document(row.get("src_doc"), v2=v2), document(row.get("tgt_doc"), v2=v2)
     if not all(isinstance(page, str) and page.strip() for page in pages) or left is None or right is None:
         rejected["invalid_page_or_ids"] += 1
         return
@@ -338,7 +344,7 @@ def website_units(file, row, rejected, merge):
                      exclude_span=(0, len(left[1]), 0, len(right[1])) if complete else None)
 
 
-def paragraph_units(file, row, limits, rejected, count):
+def paragraph_units(file, row, limits, rejected, count, *, v2=False):
     langs = row.get("source_lang"), row.get("target_lang")
     if langs[0] not in file.languages or langs[0] == "en" or langs[1] != "en":
         rejected["out_of_scope_direction"] += 1
@@ -347,7 +353,8 @@ def paragraph_units(file, row, limits, rejected, count):
     if not isinstance(book, str) or not book.strip() or type(paragraph) is not int or paragraph < 0:
         rejected["invalid_book_or_paragraph_id"] += 1
         return
-    source = clean(row.get("source"))
+    render = clean_lines if v2 else clean
+    source = render(row.get("source"))
     alternatives = row.get("human_translations")
     if not usable(source) or not isinstance(alternatives, list):
         rejected["empty_or_nontext_side"] += 1
@@ -355,7 +362,7 @@ def paragraph_units(file, row, limits, rejected, count):
     cap = limits["par3_human_versions_per_row"]
     if len(alternatives) > cap:
         rejected["alternative_slots_above_cap"] += len(alternatives) - cap
-    options = [(slot, text) for slot, alt in enumerate(alternatives[:cap]) if usable(text := clean(alt))]
+    options = [(slot, text) for slot, alt in enumerate(alternatives[:cap]) if usable(text := render(alt))]
     if not options:
         rejected["no_usable_human_alternative"] += 1
         return
@@ -369,17 +376,18 @@ def paragraph_units(file, row, limits, rejected, count):
     yield Unit(langs, roles, (source, target), "excerpt", "released_human_alternative", work=book, detail=detail)
 
 
-def segment_units(file, row, rejected):
+def segment_units(file, row, rejected, *, v2=False):
     translations = row.get("translation")
+    render = clean_lines if v2 else clean
     for pair in pairs_for(file):
-        texts = tuple(clean(translations.get(lang)) for lang in pair) if isinstance(translations, dict) else ("", "")
+        texts = tuple(render(translations.get(lang)) for lang in pair) if isinstance(translations, dict) else ("", "")
         if not all(usable(text) for text in texts):
             rejected["empty_or_nontext_side"] += 1
             continue
         yield Unit(pair, ("released_side", "released_side"), texts, "segment", "released_translation_row")
 
 
-def normalize_file(file, path, limits, counts, merge, count):
+def normalize_file(file, path, limits, counts, merge, count, *, v2=False):
     """Yield (location, bilingual unit) from an already verified training input."""
     rejected = Counter()
     counts.update(rows_sampled=0, screened_out=rejected)
@@ -396,7 +404,7 @@ def normalize_file(file, path, limits, counts, merge, count):
                     for index, row in islice(json_rows(stream, limits["json_line_bytes"]), limits["rows_per_file"]):
                         counts["rows_sampled"] += 1
                         if row is not None:
-                            for unit in legal_units(file, row, rejected, merge):
+                            for unit in legal_units(file, row, rejected, merge, v2=v2):
                                 yield {"member": "train.jsonl", "row": index}, unit
                         else:
                             rejected["invalid_act_row"] += 1
@@ -405,10 +413,10 @@ def normalize_file(file, path, limits, counts, merge, count):
     for location, row in parquet_rows(file, path, limits, columns=ASSEMBLY_COLUMNS.get(file.kind, ("translation",))):
         counts["rows_sampled"] += 1
         if file.kind == "par3":
-            candidates = paragraph_units(file, row, limits, rejected, count)
+            candidates = paragraph_units(file, row, limits, rejected, count, v2=v2)
         elif file.kind == "dochplt":
-            candidates = website_units(file, row, rejected, merge)
+            candidates = website_units(file, row, rejected, merge, v2=v2)
         else:
-            candidates = segment_units(file, row, rejected)
+            candidates = segment_units(file, row, rejected, v2=v2)
         for unit in candidates:
             yield location, unit

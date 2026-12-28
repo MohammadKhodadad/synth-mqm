@@ -29,9 +29,10 @@
     "package_version": "0.22.2"
   },
   "selection": {
+    "packing_targets": {"medium": [768, 1536], "long": [2560, 3584, 5120, 7168]},
     "targets": {"short": 1000, "medium": 3000, "long": 3000},
     "max_bundles_per_source": {"medium": 2000, "long": 2000},
     "surplus_shorts_per_source": 40000
   },
-  "out": "data/token-base-private/seven-source-v1"
+  "out": "data/token-base-private/seven-source-v2"
 }

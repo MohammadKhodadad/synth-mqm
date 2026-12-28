@@ -1,6 +1,6 @@
 # synth-mqm
 
-`synth-mqm` builds long-document translation datasets. The two active configurations are the [seven-source token Base](configs/pairwise/pairwise-token-base-v1.json) ([runbook](research/pairwise-token-base-v1-usage.md)) and the [GLASS v1 downstream specification](configs/pairwise/glass-v1.json). GLASS generation is not yet implemented.
+`synth-mqm` builds long-document translation datasets. The two active configurations are the [seven-source token Base](configs/pairwise/pairwise-token-base-v1.json) ([runbook](research/pairwise-token-base-v1-usage.md)) and [offline GLASS v1 generation](configs/pairwise/glass-v1.json).
 
 The legacy Wikimedia Content Translation (CX) runner has separate rules:
 
@@ -66,9 +66,19 @@ replay verification.
 
 ## GLASS v1 downstream configuration
 
-[GLASS v1](configs/pairwise/glass-v1.json) specifies a downstream experiment, not an input
-accepted by the current CX or pairwise-final runners. The GLASS runner is not implemented yet.
-The Base manifest path and SHA-256 remain unset until a verified seven-source Base is approved.
+[GLASS v1](configs/pairwise/glass-v1.json) uses a separate offline runner. After independent
+Base approval, set `base.manifest` and `base.manifest_sha256` in a private config copy.
+Use the exact build config and the successful `verify` command's JSON stdout:
+
+```sh
+uv run --offline python -m synth_mqm.glass --config "$GLASS_CONFIG" --base-config "$CONFIG" \
+  --verification "$VERIFY_RECEIPT" --out "$PRIVATE_OUT" --packages "$LOCAL_ARGOS_PACKAGES"
+```
+
+Provision Argos packages and splitters locally or explicitly disable `rtt_perturbation.enabled`.
+The runner writes `groups.jsonl` (assumed originals, split, group and candidate outcomes),
+`mqm-plan.json` (offline estimates only) and `manifest.json` (hashes and achieved counts).
+Rerun unchanged to resume interrupted generation. Review shortfalls and blocked plans before use.
 
 The target is 18,000 pairs across all available directions, split by work before perturbation.
 Request one rule candidate per strength per pair (54,000 total) and up to 6,000 local RTT
@@ -80,7 +90,7 @@ The candidate quotas partition those same 600 groups. Score the original and one
 per group. Report shortfalls without substituting other sources, splits or tiers.
 Paid judging requires a pricing check against the $5 cap and explicit approval.
 
-## Pipeline stages
+## Legacy CX pipeline stages
 
 | Stage | Behavior |
 |---|---|

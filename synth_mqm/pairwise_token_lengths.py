@@ -171,3 +171,40 @@ def pack_surplus(pool, count_tokens, deficits, cap, *, separator, counts_of, tex
                     pending = []
                     if cap <= 0 or remaining[name] <= 0:
                         break
+
+
+def pack_stream(entries, name, count_tokens, *, target, separator, load, texts_of, on_overflow):
+    """Pack one ordered lane/work stream, leaving unaccepted observations available for later passes."""
+    from itertools import chain
+
+    pending = []
+    left = right = 2
+    minimum, maximum = BOUNDS[name]
+    for entry in chain(entries, [None]):
+        if entry is not None:
+            node, a, b = entry
+            pending.append(entry)
+            # Estimate only when to try encoding. Each standalone count includes both specials.
+            left += a - 2
+            right += b - 2
+            if max(left, right) < target():
+                continue
+        if len(pending) < 2:
+            continue
+        members = [(node, load(node)) for node, _, _ in pending]
+        while len(members) >= 2:
+            texts = join_pairs([texts_of(row) for _, row in members], separator)
+            measured = counts(texts, count_tokens)
+            actual = max(measured)
+            if actual > maximum:
+                on_overflow()
+                members.pop()
+                continue
+            if actual >= minimum and (entry is None or actual >= target() or len(members) < len(pending)):
+                yield members, texts, measured
+                pending = pending[len(members):]
+                left = right = 2
+                for _, a, b in pending:
+                    left += a - 2
+                    right += b - 2
+            break

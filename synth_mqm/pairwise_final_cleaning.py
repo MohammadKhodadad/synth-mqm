@@ -42,6 +42,9 @@ PROSE_WORDS = {
     "pt": frozenset("dos das uma para com por que esta este não são pelo".split()),
 }
 WORD_COUNT_LANGS = PROSE_WORDS.keys() | {"it", "nl", "ru"}
+MULTILINGUAL_END = re.compile(r"[.!?؟।](?=\s|$)|[。！？]")
+EAST_ASIAN = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7a3]")
+RUSSIAN_PROSE_WORDS = frozenset("в и не на с что это как по для из от о при к который или были также".split())
 
 
 def cleaning_policy(settings):
@@ -65,10 +68,28 @@ def _prose(text, langs):
     return (len(words) >= CLEANING_POLICY["copied_prose_min_words"]
             and len(set(word.casefold() for word in words)) >= 12
             and len(SENTENCE_END.findall(text)) >= 2
-            and any(len(grammar & PROSE_WORDS.get(lang, ())) >= 4 for lang in langs))
+            and any(len(grammar & PROSE_WORDS[lang]) >= 4 for lang in langs if lang in PROSE_WORDS))
 
 
-def _inspect(sides):
+def _multilingual_prose(text):
+    """Fallback for exact copies where declared languages lack a grammar list."""
+    if len(MULTILINGUAL_END.findall(text)) < 2:
+        return False
+    characters = EAST_ASIAN.findall(text)
+    if len(characters) >= 80 and len(set(characters)) >= 32:
+        return True
+    words = WORD.findall(text)
+    if len(words) < CLEANING_POLICY["copied_prose_min_words"] or len({word.casefold() for word in words}) < 12:
+        return False
+    grammar = set(words)
+    if any(len(grammar & markers) >= 4 for markers in (*PROSE_WORDS.values(), RUSSIAN_PROSE_WORDS)):
+        return True
+    # Exclude title/name lists; require recurring short words as evidence of running prose.
+    ordinary = Counter(word for word in words if word == word.lower())
+    return len(ordinary) >= 12 and sum(len(word) <= 5 and n >= 2 for word, n in ordinary.items()) >= 2
+
+
+def _inspect(sides, *, v2=False):
     langs = [_language(side).split("-", 1)[0] for side in sides]
     texts = [_text(side["text"]) for side in sides]
     hard, flags = [], []
@@ -79,8 +100,11 @@ def _inspect(sides):
     if any(side_lines and all(REFERENCE.fullmatch(line) for line in side_lines) for side_lines in lines):
         hard.append("reference_only_side")
     left, right = texts
-    if langs[0] != langs[1] and left.casefold() == right.casefold() and any(_prose(t, langs) for t in texts):
-        hard.append("copied_cross_language_prose")
+    if langs[0] != langs[1] and left.casefold() == right.casefold():
+        if any(_prose(t, langs) for t in texts) or (
+            v2 and any(lang not in PROSE_WORDS for lang in langs) and any(_multilingual_prose(t) for t in texts)
+        ):
+            hard.append("copied_cross_language_prose")
     metric = ("cjk_units" if all(lang in CJK for lang in langs) else
               "non_cjk_word_tokens" if all(lang in WORD_COUNT_LANGS for lang in langs) else None)
     if metric:
@@ -94,14 +118,14 @@ def _inspect(sides):
     return hard, flags
 
 
-def _assess(row):
+def _assess(row, *, v2=False):
     hard, flags = set(), set()
 
     def inspect(sides, origin, provenance):
-        rejects, warnings = _inspect(sides)
+        rejects, warnings = _inspect(sides, v2=v2)
         hard.update(rejects)
         flags.update(warnings)
-        if origin in {"topical_bundle", ORIGIN}:
+        if origin in {"topical_bundle", ORIGIN} or (v2 and origin == "token_base_noncontiguous_bundle"):
             for member in provenance["members"]:
                 rendered = [side | {"text": side["text"][start:end]} for side, (start, end)
                             in zip(sides, member["output_char_spans"], strict=True)]

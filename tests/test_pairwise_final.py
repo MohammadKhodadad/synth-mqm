@@ -20,7 +20,7 @@ from synth_mqm.pairwise_assemble import file_candidates, topical_record
 from synth_mqm.pairwise_final_base import normalize, rtt_order
 from synth_mqm.pairwise_final_budget import allocate
 from synth_mqm.pairwise_final_bundles import ORIGIN, SEPARATOR, short_pairs
-from synth_mqm.pairwise_final_cleaning import cleaning_rows
+from synth_mqm.pairwise_final_cleaning import _inspect, cleaning_rows
 from synth_mqm.pairwise_final_leakage import leakage_graph
 from synth_mqm.pairwise_final_selection import match
 from synth_mqm.pairwise_negatives import Jsonl, StageError, encode, fingerprint
@@ -391,6 +391,15 @@ def test_duplicate_uses_actual_direction_not_importer_lane_label(tmp_path):
     rejected = json.loads((tmp_path / audit_ref["file"]).read_bytes())
     assert rejected["pair_id"] == wiki["id"] and rejected["canonical_id"] == gv["id"]
     assert rejected["lane"] == "de-en"
+
+
+@pytest.mark.parametrize("langs, expected", [
+    (("ru", "en"), ["copied_cross_language_prose"]),
+    (("ja", "zh"), []),
+])
+def test_copied_prose_uses_only_available_language_markers(langs, expected):
+    rejects, _ = _inspect([{"language": lang, "text": TEXT} for lang in langs])
+    assert rejects == expected
 
 
 def test_cleaned_append_preserves_protected_and_quarantines_nested_alias_closure(tmp_path, monkeypatch):

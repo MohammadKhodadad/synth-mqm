@@ -167,20 +167,30 @@ class _Graph:
 
 
 @contextmanager
-def leakage_graph(directory):
-    path = directory / f".holdout-{uuid4().hex}.sqlite"
+def leakage_graph(directory, *, checkpoint=None, resume=False):
+    path = checkpoint or directory / f".holdout-{uuid4().hex}.sqlite"
     try:
-        _private_open(path).close()
+        if resume:
+            if not checkpoint or path.is_symlink() or not path.is_file():
+                raise StageError("missing or invalid token Base checkpoint")
+        else:
+            _private_open(path).close()
         with closing(sqlite3.connect(path)) as db:
-            db.executescript("""
-                PRAGMA journal_mode=OFF;
-                PRAGMA temp_store=MEMORY;
-                PRAGMA cache_size=-8192;
-                CREATE TABLE edges(a TEXT,b TEXT,PRIMARY KEY(a,b)) WITHOUT ROWID;
-                CREATE TABLE protected(node TEXT PRIMARY KEY) WITHOUT ROWID;
-                CREATE TABLE appended(node TEXT PRIMARY KEY) WITHOUT ROWID;
-                CREATE TABLE original_train(node TEXT PRIMARY KEY) WITHOUT ROWID;
-            """)
+            if checkpoint:
+                db.execute("PRAGMA journal_mode=DELETE")
+                db.execute("PRAGMA temp_store=FILE")
+                db.execute("PRAGMA cache_size=-131072")
+                db.execute("BEGIN EXCLUSIVE")
+                db.execute("PRAGMA locking_mode=EXCLUSIVE")
+            else:
+                db.execute("PRAGMA journal_mode=OFF")
+                db.execute("PRAGMA temp_store=MEMORY")
+                db.execute("PRAGMA cache_size=-8192")
+            if not resume:
+                db.execute("CREATE TABLE edges(a TEXT,b TEXT,PRIMARY KEY(a,b)) WITHOUT ROWID")
+                for name in ("protected", "appended", "original_train"):
+                    db.execute(f"CREATE TABLE {name}(node TEXT PRIMARY KEY) WITHOUT ROWID")
             yield _Graph(db)
     finally:
-        path.unlink(missing_ok=True)
+        if not checkpoint:
+            path.unlink(missing_ok=True)

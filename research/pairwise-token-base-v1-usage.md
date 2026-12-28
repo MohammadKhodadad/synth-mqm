@@ -29,7 +29,7 @@ and output from the [strict revision importer](pairwise-wikimedia-cx-importer.md
   for Parquet. The build reads no weights and records the exact tokenizer and PyArrow versions.
   Create or verify the configured output parent with `pairwise_wikimedia.private_workspace(path,
   create=True)`. It must be Git-excluded and private (owner-only on POSIX; owner/SYSTEM on Windows).
-  `out` must be new for `build`; do not reuse output from a partial build. The server run uses
+  `out` must be new for `build` unless explicitly resuming a checkpoint. The server run uses
   SQLite scratch under the private output parent. Allow ample free disk for staging, graph,
   ranking and replay; put SQLite temporary files under the same private parent.
 
@@ -42,7 +42,9 @@ CONFIG=configs/pairwise/pairwise-token-base-v1.json
 "$PY" -c 'from pathlib import Path; from synth_mqm.pairwise_wikimedia import private_workspace; private_workspace(Path("data/token-base-private"), create=True)'
 export SQLITE_TMPDIR="$PWD/data/token-base-private"
 "$PY" -m synth_mqm.pairwise_token_base build --config "$CONFIG"
-"$PY" -m synth_mqm.pairwise_token_base verify --config "$CONFIG" --manifest-sha256 REVIEWED_MANIFEST_SHA256
+VERIFY_RECEIPT="$SQLITE_TMPDIR/verify-receipt.json"
+"$PY" -m synth_mqm.pairwise_token_base verify --config "$CONFIG" --manifest-sha256 REVIEWED_MANIFEST_SHA256 > "$VERIFY_RECEIPT.partial" &&
+  mv "$VERIFY_RECEIPT.partial" "$VERIFY_RECEIPT"
 ```
 
 ```powershell
@@ -51,6 +53,20 @@ uv run --offline --locked --no-sync python -m synth_mqm.pairwise_token_base buil
 uv run --offline --locked --no-sync python -m synth_mqm.pairwise_token_base verify `
   --config configs\pairwise\pairwise-token-base-v1.json --manifest-sha256 REVIEWED_MANIFEST_SHA256
 ```
+
+## Recovery and selection policy
+
+The shipped `selection.packing_targets` enables v2 processing while keeping the v1 row contract.
+Progress goes to stderr. After interruption, append `--resume` to the same build or verify
+command with unchanged code, inputs, runtime and config. Never run concurrent writers. Private
+SQLite checkpoints cover holdouts, every 250,000 CX observations, completed CX, each original
+file and the indexed graph. Partial CX recovery restages dumps and skips ingested observations.
+Before the first checkpoint, start a fresh build in a new private directory instead.
+
+V2 preserves available paragraph breaks, rotates language directions within a source and tier,
+and prioritizes longer fitting rows. Packing prefers one work before mixing works, aiming for
+768/1,536 medium and 2,560/3,584/5,120/7,168 long tokens. These are goals, not further cutoffs.
+Source receipts report native and bundled counts in 512-token bins and single-work bundle counts.
 
 ## Selection and verification
 
@@ -81,8 +97,8 @@ sets independent `medium` and `long` caps (2,000 each by default); an unused bud
 does not carry into the other. Long bundles are packed first from the same bounded surplus pool
 used for medium bundles, so unused medium capacity does not guarantee enough leftover passages
 to meet its target. Reserved shorts are not reused in bundles. Bundles use disjoint short leaves
-with the same source, ordered language/role layout and split. Visible boundaries count toward
-token length; explicit character spans identify both rendered leaves. For Wikimedia, longer fitting
+with the same source, ordered language/role layout and split. V2 uses blank lines instead of
+legacy markers and recounts both joined sides; character spans identify each leaf. For Wikimedia, longer fitting
 shorts are considered first so the bounded pool is not dominated by very short headings. Exact
 section records and duplicate directed text cannot be reused. The final closure checks bundle text with *and without* markers
 and all member/work aliases. Newly discovered overlap is quarantined without backfill. A negative

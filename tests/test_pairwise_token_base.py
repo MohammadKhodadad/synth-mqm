@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from test_pairwise_wikimedia import AGGREGATE, RELEASE, _section
 
+from synth_mqm import glass
 from synth_mqm import pairwise_token_base as base
 from synth_mqm import pairwise_token_base_inputs as inputs
 from synth_mqm import pairwise_wikimedia as cx
@@ -151,6 +152,71 @@ def _build(supplied):
     assert sha256((directory / base.MANIFEST).read_bytes()).hexdigest() == digest
     assert sha256((directory / base.ROWS).read_bytes()).hexdigest() == output["sha256"]
     return digest, manifest, rows
+
+
+def test_v2_checkpoint_resumes_and_replays_without_reusing_partial_output(supplied, monkeypatch):
+    config, path, *_ = supplied
+    config["selection"]["packing_targets"] = {"medium": [768], "long": [2560]}
+    _json(path, config)
+    out = Path(config["out"])
+    original = base.original_rows
+
+    def interrupt(file, *args, **kwargs):
+        yield next(original(file, *args, **kwargs))
+        raise RuntimeError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(base, "original_rows", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            base._run(path, "build")
+    assert (out / ".build.sqlite").exists() and not (out / base.MANIFEST).exists()
+    path.write_bytes(path.read_bytes() + b" ")
+    with pytest.raises(StageError, match="checkpoint inputs"):
+        base._run(path, "build", resume=True)
+    _json(path, config)
+    with monkeypatch.context() as patch:
+        patch.setattr(base, "wikipedia_sections", lambda *_a, **_k: pytest.fail("CX was already ingested"))
+        digest, pin = base._run(path, "build", resume=True)
+    assert not (out / ".build.sqlite").exists()
+    assert base._run(path, "verify", digest) == (digest, pin)
+    assert not (out / ".verify.sqlite").exists()
+    with pytest.raises(StageError, match="completed Base"):
+        base._run(path, "build", resume=True)
+
+
+def test_glass_consumes_only_verified_base_and_reports_unfilled_quotas(supplied):
+    config, path, *_ = supplied
+    config["selection"]["packing_targets"] = {"medium": [768], "long": [2560]}
+    digest, manifest, rows = _build(supplied)
+    out = Path(config["out"])
+    settings = glass.read_config(Path("configs/pairwise/glass-v1.json"))
+    settings["base"].update(manifest=str(out / base.MANIFEST), manifest_sha256=digest)
+    settings["rtt_perturbation"]["enabled"] = False
+    cfg, receipt = out / "glass.json", out / "receipt.json"
+    _json(cfg, settings)
+    _json(receipt, {"action": "build", "manifest_sha256": digest, "output": manifest["output"]})
+    with pytest.raises(StageError, match="replay verification"):
+        glass.run(cfg, path, receipt, out / "groups")
+    _, verified = base._run(path, "verify", digest)
+    _json(receipt, {"action": "verify", "manifest_sha256": digest, "output": verified})
+    glass.run(cfg, path, receipt, out / "groups")
+    report = json.loads((out / "groups" / "manifest.json").read_bytes())
+    assert report["mqm_blocked"] and report["pool"]["rows"] == len(rows)
+    assert sum(report["shortfalls"].values()) == 18000 - len(rows)
+    assert sum(report["outcomes"].values()) == len(rows) * 4
+
+
+def test_glass_split_preserves_transitive_work_and_shared_passages():
+    config = glass.read_config(Path("configs/pairwise/glass-v1.json"))
+    rows = []
+    for i in range(40):
+        sides = inputs.sides_for(("de", "fr"), inputs.CX_ROLES, ("shared " * 12 if i in (1, 2) else f"left {i}", f"right {i}"))
+        rows.append(base._record(cx.SOURCE, sides, "segment", inputs.CX_ALIGNMENT,
+                                 {"work_fingerprint": base.fingerprint(max(1, i))}, False, (20, 12)))
+    chosen = glass.select(rows, config)
+    assert len({chosen[r["id"]] for r in rows[:3]}) == 1
+    assert {split for _, split in chosen.values()} == {"train", "validation", "test"}
+    assert chosen == glass.select(reversed(rows), config)
 
 
 @pytest.mark.parametrize("extra_holdout_text", [{"de": "x" * (8 * 1024 * 1024)}], indirect=True)
@@ -329,7 +395,8 @@ def test_marker_free_bundle_is_held_and_forged_lineage_is_rejected(supplied):
     _, manifest, rows = _build(supplied)
     bundle, = [row for row in rows if row["origin"] == base.BUNDLE]
     out = Path(config["out"])
-    held[0]["sides"] = [side | {"text": side["text"].replace(base.SEPARATOR, " \n ")} for side in bundle["sides"]]
+    separator = bundle["provenance"]["separator"]
+    held[0]["sides"] = [side | {"text": side["text"].replace(separator, " \n ")} for side in bundle["sides"]]
     bundle["provenance"]["members"][0]["output_char_spans"][0][0] += 1
     rows_path = out / base.ROWS
     manifest["output"]["sha256"] = _jsonl(rows_path, rows)

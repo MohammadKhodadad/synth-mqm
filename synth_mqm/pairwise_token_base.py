@@ -2,11 +2,15 @@
 
 import argparse
 import os
+import sqlite3
+import sys
+import time
 from collections import Counter, defaultdict
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from importlib.metadata import version
-from itertools import chain
+from itertools import islice
 from pathlib import Path
+from uuid import uuid4
 
 from . import pairwise_wikimedia as cx
 from .pairwise_adapters import excluded_file, pairs_for
@@ -33,7 +37,8 @@ CONTRACT = "seven-source-token-base-v1"
 ROWS = "token-base-rows.jsonl"
 MANIFEST = "token-base-manifest.json"
 BUNDLE = "token_base_noncontiguous_bundle"
-SEPARATOR = "\n\n[PAIRWISE_TOKEN_BASE_BOUNDARY]\n\n"
+SEPARATOR = "\n\n"
+LEGACY_SEPARATOR = "\n\n[PAIRWISE_TOKEN_BASE_BOUNDARY]\n\n"
 LENGTH_UNIT = "xlmr_tokens_with_specials"
 MAX_ROW = 16 << 20
 IMPLEMENTATION = (
@@ -98,7 +103,7 @@ def _is_cx_dump_section(row):
     )
 
 
-def _make_bundle(members, texts, measured):
+def _make_bundle(members, texts, measured, *, separator=SEPARATOR):
     _, first = members[0]
     offsets = [0, 0]
     lineage = []
@@ -107,12 +112,12 @@ def _make_bundle(members, texts, measured):
         for i, text in enumerate(_texts(member)):
             end = offsets[i] + len(text)
             spans.append([offsets[i], end])
-            offsets[i] = end + len(SEPARATOR)
+            offsets[i] = end + len(separator)
         lineage.append({key: member[key] for key in ("id", "origin", "merged", "provenance", "alignment_evidence")}
                        | {"output_char_spans": spans})
     sides = [side | {"text": text} for side, text in zip(first["sides"], texts, strict=True)]
     return _record(first["source"], sides, BUNDLE, "disjoint_eligible_short_pairs_with_explicit_boundaries",
-                   {"separator": SEPARATOR, "members": lineage}, True, measured)
+                   {"separator": separator, "members": lineage}, True, measured)
 
 
 def _validate_row(row, counter, member_ids):
@@ -144,11 +149,12 @@ def _validate_row(row, counter, member_ids):
             return
         provenance = row["provenance"]
         members = provenance["members"]
-        if (len(members) < 2 or provenance["separator"] != SEPARATOR or row["tier"] == "short"
+        separator = provenance["separator"]
+        if (len(members) < 2 or separator not in (SEPARATOR, LEGACY_SEPARATOR) or row["tier"] == "short"
                 or row["merged"] is not True
                 or row["alignment_evidence"] != "disjoint_eligible_short_pairs_with_explicit_boundaries"):
             raise StageError("invalid token Base bundle lineage")
-        for member, rendered in zip(members, bundle_passages(sides, members, SEPARATOR), strict=True):
+        for member, rendered in zip(members, bundle_passages(sides, members, separator), strict=True):
             key = member["id"]
             if key in member_ids or key == row["id"] or member["origin"] == BUNDLE:
                 raise StageError("reused, self-referential or nested token Base bundle member")
@@ -225,15 +231,15 @@ def _select(graph, counter, selection, receipt, pair_counts):
         by_group = {group: items for (kind, group), items in pools.items() if kind == source}
         packed = pack_surplus(
             by_group, counter, {name: targets[name] - kept[source, name] for name in ("long", "medium")},
-            selection["max_bundles_per_source"], separator=SEPARATOR, counts_of=lambda item: item[1]["length"]["sides"],
+            selection["max_bundles_per_source"], separator=LEGACY_SEPARATOR, counts_of=lambda item: item[1]["length"]["sides"],
             texts_of=lambda item: _texts(item[1]), key_of=lambda item: item[1]["id"], rank=lambda item: item[1]["id"],
             on_overflow=lambda name, _, source=source: receipt[source].update([f"bundle_{name}_trial_over_limit"]),
         )
         for _, members, texts, measured in packed:
-            bundle = _make_bundle(members, texts, measured)
+            bundle = _make_bundle(members, texts, measured, separator=LEGACY_SEPARATOR)
             node = fingerprint(("bundle-observation", bundle["id"]))
             sides = bundle["sides"]
-            passages = bundle_passages(sides, bundle["provenance"]["members"], SEPARATOR)
+            passages = bundle_passages(sides, bundle["provenance"]["members"], LEGACY_SEPARATOR)
             graph._link(node, _content(sides) | _content(marker_free_bundle(sides, passages))
                         | {native_node for native_node, _ in members})
             pair_counts[source][bundle["pair"]][bundle["tier"]]["eligible_bundled"] += 1
@@ -257,38 +263,82 @@ def _ordered_pair_counts(files, inventory):
     return counts
 
 
-def _plan(config, config_sha, out, counter, tokenizer):
+def _progress(stage, **fields):
+    if os.name == "posix":
+        import resource
+        fields["peak_rss"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    print(encode({"stage": stage, "time": int(time.time()), **fields}), file=sys.stderr, flush=True)
+
+
+def _implementation(v2):
+    names = IMPLEMENTATION + (("pairwise_token_selection.py",) if v2 else ())
+    return {name: sha256(Path(__file__).with_name(name).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+            for name in names}
+
+
+def _plan(config, config_sha, out, counter, tokenizer, *, checkpoint=None, resume=False):
+    v2 = "packing_targets" in config["selection"]
+    implementation = _implementation(v2)
+    _progress("verify_inputs")
     wiki = wikipedia_inputs(config["wikimedia"])
     files, root, raw_pins = original_inputs(config["raw"])
     receipts = {source: Counter() for source in SOURCES}
     pair_counts = _ordered_pair_counts(files, wiki[0])
     cx_receipt, scans = cx.Receipts(), []
+    binding = fingerprint((config_sha, implementation, raw_pins, tokenizer, version("pyarrow")))
+    with leakage_graph(out, checkpoint=checkpoint, resume=resume) as graph:
+        db = graph.db
+        held = {}
+        completed = 0
+        indexed = False
+        wiki_report = None
 
-    with leakage_graph(out) as graph:
-        graph.db.execute("PRAGMA temp_store=FILE")
-        held = pinned_holdouts(graph, config["holdout"])
-        held["pinned_raw_rows_by_scope"] = raw_holdouts(graph, files, root)
-        graph.db.executescript("""
-            CREATE TABLE fitting(obs TEXT PRIMARY KEY, source TEXT, pair TEXT, tier TEXT, rank INTEGER, merged INTEGER,
-                                 id TEXT, payload TEXT) WITHOUT ROWID;
-        """)
+        def save():
+            if checkpoint:
+                state = {"binding": binding, "held": held, "receipts": receipts, "lanes": pair_counts,
+                         "wiki": wiki_report, "scans": scans, "completed": completed, "indexed": indexed}
+                db.execute("INSERT OR REPLACE INTO progress VALUES (1,?)", (encode(state),))
+                db.commit()
+                db.execute("BEGIN EXCLUSIVE")
+            _progress("checkpoint" if checkpoint else "processed", inputs=completed, indexed=indexed)
+
+        if resume:
+            saved = db.execute("SELECT payload FROM progress WHERE id=1").fetchone()
+            if not saved:
+                raise StageError("missing ingestion checkpoint")
+            state = cx._load(saved[0])
+            if state["binding"] != binding:
+                raise StageError("checkpoint inputs, config, implementation or environment changed")
+            for path, pin in wiki[1]:
+                with path.open("rb") as src:
+                    cx._verified(src, pin.size, pin.sha256)
+            hold = config["holdout"]
+            with Path(hold["file"]).open("rb") as src:
+                if file_digest(src, "sha256").hexdigest() != hold["sha256"]:
+                    raise StageError("checkpoint holdout digest changed")
+            held, scans, wiki_report = state["held"], state["scans"], state["wiki"]
+            completed, indexed = state["completed"], state["indexed"]
+            receipts = {key: Counter(value) for key, value in state["receipts"].items()}
+            for source, lanes in state["lanes"].items():
+                pair_counts[source].update(lanes)
+            _progress("resuming", inputs=completed, indexed=indexed)
+        else:
+            if not checkpoint:
+                db.execute("PRAGMA temp_store=FILE")
+            db.execute("CREATE TABLE progress(id INTEGER PRIMARY KEY, payload TEXT)")
+            db.execute("""CREATE TABLE fitting(obs TEXT PRIMARY KEY, source TEXT, pair TEXT, tier TEXT,
+                          rank INTEGER, merged INTEGER, id TEXT, payload TEXT) WITHOUT ROWID""")
+            _progress("holdouts")
+            held = pinned_holdouts(graph, config["holdout"])
+            held["pinned_raw_rows_by_scope"] = raw_holdouts(graph, files, root)
+            save()
 
         def observe(sides, provenance, constituent_sides):
             node = fingerprint(("observed-span", sides, provenance))
             graph._link(node, _observation_aliases(sides, provenance, constituent_sides))
             return node
 
-        def original():
-            if not any(receipts[cx.SOURCE][f"eligible_{name}"] for name in BOUNDS):
-                raise StageError("zero paired Wikimedia dump sections fit the token and quality policy")
-            for file in files:
-                if not excluded_file(file):
-                    local = {"source": file.kind, "path": file.path}
-                    yield from original_rows(file, file.local(root), config["raw"]["scan"], counter, local)
-                    scans.append(local)
-
-        stream = chain(wikipedia_sections(wiki, out / "w", cx_receipt), original())
-        for source, sides, origin, evidence, provenance, merged, constituent_sides in stream:
+        def ingest(source, sides, origin, evidence, provenance, merged, constituent_sides):
             obs = observe(sides, provenance, constituent_sides)
             receipt = receipts[source]
             receipt["observed"] += 1
@@ -297,15 +347,15 @@ def _plan(config, config_sha, out, counter, tokenizer):
             lane = pair_counts[source][row["pair"]]
             if row["tier"] is None:
                 receipt["over_8192_excluded"] += 1
-                continue
-            hard, flags = _assess(row)
+                return
+            hard, flags = _assess(row, v2=v2)
             receipt.update(f"quality_flag_{reason}" for reason in flags)
             if hard:
                 receipt.update(f"quality_exclusion_{reason}" for reason in hard)
-                continue
+                return
             inserted = graph.db.execute("INSERT OR IGNORE INTO fitting VALUES (?,?,?,?,?,?,?,?)",
                                         (obs, source, row["pair"], row["tier"],
-                                         max(measured) if row["tier"] == "short" and source != cx.SOURCE
+                                         max(measured) if not v2 and row["tier"] == "short" and source != cx.SOURCE
                                          else -max(measured), merged, row["id"],
                                          encode(row))).rowcount
             if inserted:
@@ -314,9 +364,49 @@ def _plan(config, config_sha, out, counter, tokenizer):
             else:
                 receipt["identical_observation"] += 1
 
-        graph.report()
-        graph.db.execute("CREATE INDEX fitting_rank ON fitting(source,tier,rank,merged,id,obs,pair)")
-        selected, bundles = _select(graph, counter, config["selection"], receipts, pair_counts)
+        if not completed:
+            offset = receipts[cx.SOURCE]["observed"]
+            _progress("wikimedia", skip_previously_ingested=offset)
+            stream = wikipedia_sections(wiki, out / f"w-{uuid4().hex}", cx_receipt, v2=v2)
+            for item in islice(stream, offset, None):
+                ingest(*item)
+                observed = receipts[cx.SOURCE]["observed"]
+                if observed % 25000 == 0:
+                    _progress("wikimedia", **receipts[cx.SOURCE])
+                if checkpoint and observed % 250000 == 0:
+                    save()
+            if not any(receipts[cx.SOURCE][f"eligible_{name}"] for name in BOUNDS):
+                raise StageError("zero paired Wikimedia dump sections fit the token and quality policy")
+            wiki_report = cx_receipt.report()
+            del wiki_report["emitted_rows"], wiki_report["emitted_sha256"]
+            completed = 1
+            save()
+        training = [file for file in files if not excluded_file(file)]
+        for file in training[completed - 1:]:
+            local = {"source": file.kind, "path": file.path}
+            _progress("ingest", **local)
+            for item in original_rows(file, file.local(root), config["raw"]["scan"], counter, local, v2=v2):
+                ingest(*item)
+                if receipts[file.kind]["observed"] % 25000 == 0:
+                    _progress("ingest", source=file.kind, **receipts[file.kind])
+            scans.append(local)
+            completed += 1
+            save()
+
+        if not indexed:
+            _progress("leakage_closure")
+            graph.report()
+            columns = "source,tier,pair,rank,merged,id,obs" if v2 else "source,tier,rank,merged,id,obs,pair"
+            db.execute(f"CREATE INDEX fitting_rank ON fitting({columns})")
+            indexed = True
+            save()
+        _progress("select_and_pack")
+        select = _select
+        if v2:
+            from .pairwise_token_selection import select_v2
+            select = select_v2
+        selected, bundles = select(graph, counter, config["selection"], receipts, pair_counts)
+        _progress("final_closure", genuine=len(selected), bundles=len(bundles))
         graph.report(refresh=True)
         retained = []
         for node, row in (*selected, *bundles):
@@ -339,17 +429,30 @@ def _plan(config, config_sha, out, counter, tokenizer):
     for receipt in receipts.values():
         for name, target in config["selection"]["targets"].items():
             receipt[f"shortage_{name}"] = target - receipt[f"retained_genuine_{name}"] - receipt[f"retained_bundled_{name}"]
+    if v2:
+        for row in rows:
+            receipt = receipts[row["source"]]
+            kind = "bundle" if row["origin"] == BUNDLE else "native"
+            upper = ((row["length"]["count"] + 511) // 512) * 512
+            receipt[f"{kind}_tokens_{upper - 511}_{upper}"] += 1
+            if kind == "bundle":
+                members = row["provenance"]["members"]
+                works = {m["provenance"].get("work_fingerprint") for m in members}
+                receipt["bundle_members"] += len(members)
+                if len(works) == 1 and None not in works:
+                    receipt["single_work_bundles"] += 1
+            elif "\n\n" in row["sides"][1]["text"]:
+                receipt["native_target_with_paragraphs"] += 1
     for lanes in pair_counts.values():
         for yields in lanes.values():
             for results in yields.values():
                 results["available_genuine_not_retained"] = results["available_genuine"] - results["retained_genuine"]
                 results["eligible_bundled_not_retained"] = results["eligible_bundled"] - results["retained_bundled"]
-    wiki_report = cx_receipt.report()
-    del wiki_report["emitted_rows"], wiki_report["emitted_sha256"]
+    if implementation != _implementation(v2):
+        raise StageError("implementation changed during token Base processing")
     return rows, {
         "schema": CONTRACT, "status": "built_not_independently_approved", "config_sha256": config_sha,
-        "implementation_sha256": {name: sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-                                  for name in IMPLEMENTATION},
+        "implementation_sha256": implementation,
         "parquet_reader": {"package": "pyarrow", "version": version("pyarrow")},
         "tokenizer": tokenizer, "tier_rules": {name: list(bounds) for name, bounds in BOUNDS.items()},
         "policies": {"leakage": LEAKAGE_POLICY, "cleaning": CLEANING_VERSION, "selection": config["selection"]},
@@ -396,7 +499,7 @@ def _encoded_rows(rows):
     return ((row, (encode(row) + "\n").encode()) for row in rows)
 
 
-def _run(config_path, action, manifest_sha=None):
+def _run(config_path, action, manifest_sha=None, *, resume=False):
     config, config_sha = config_settings(config_path)
     out = Path(config["out"])
     counter, tokenizer = tokenizer_input(config)
@@ -410,30 +513,46 @@ def _run(config_path, action, manifest_sha=None):
             raise StageError("token Base manifest does not bind this exact config and build contract")
         if _row_pin(_read_rows(out / ROWS), counter) != expected.get("output"):
             raise StageError("token Base artifact bytes differ from the pinned manifest")
+    elif resume:
+        cx.private_workspace(out)
+        if cx._unlinked_info(out / MANIFEST) is not None:
+            raise StageError("completed Base cannot be resumed; run verify")
     else:
         if cx._unlinked_info(out) is not None:
             raise StageError("token Base output directory must be new")
         cx.private_workspace(out.parent)
         cx._create_private_dir(out)
         cx.private_workspace(out)
-    rows, manifest = _plan(config, config_sha, out, counter, tokenizer)
+    checkpoint = out / f".{action}.sqlite" if "packing_targets" in config["selection"] else None
+    if resume and not checkpoint:
+        raise StageError("resume requires the v2 packing policy")
+    rows, manifest = _plan(config, config_sha, out, counter, tokenizer, checkpoint=checkpoint, resume=resume)
+    _progress("validate_output", rows=len(rows))
     if expected is not None:
         manifest["output"] = _row_pin(_encoded_rows(rows), counter)
         if (encode(manifest) + "\n").encode() != expected_bytes:
             raise StageError("token Base replay from pinned evidence differs from the artifact or manifest")
+        if checkpoint:
+            checkpoint.unlink()
         return manifest_sha, manifest["output"]
-    with _private_open(out / ROWS) as dest:
+    temp_rows = out / f".{uuid4().hex}.rows"
+    with _private_open(temp_rows) as dest:
         manifest["output"] = _row_pin(_encoded_rows(rows), counter, dest)
         dest.flush()
         os.fsync(dest.fileno())
-    if _row_pin(_read_rows(out / ROWS), counter) != manifest["output"]:
+    if _row_pin(_read_rows(temp_rows), counter) != manifest["output"]:
         raise StageError("written token Base did not match calculated row count, bytes and SHA-256")
     payload = (encode(manifest) + "\n").encode()
-    with _private_open(out / MANIFEST) as dest:
+    temp_manifest = out / f".{uuid4().hex}.manifest"
+    with _private_open(temp_manifest) as dest:
         dest.write(payload)
         dest.flush()
         os.fsync(dest.fileno())
+    temp_rows.replace(out / ROWS)
+    temp_manifest.replace(out / MANIFEST)
     _sync_directory(out)
+    if checkpoint:
+        checkpoint.unlink()
     return sha256(payload).hexdigest(), manifest["output"]
 
 
@@ -443,13 +562,16 @@ def main(argv=None):
     for action in ("build", "verify"):
         command = actions.add_parser(action)
         command.add_argument("--config", type=Path, required=True)
+        command.add_argument("--resume", action="store_true", help="resume this action's matching v2 checkpoint")
         if action == "verify":
             command.add_argument("--manifest-sha256", required=True)
     args = parser.parse_args(argv)
     try:
-        digest, output = _run(args.config, args.action, getattr(args, "manifest_sha256", None))
-    except (ImportError, KeyError, OSError, RuntimeError, StageError, TypeError, ValueError) as exc:
-        parser.exit(1, f"token Base {args.action} failed: {exc}\n")
+        digest, output = _run(args.config, args.action, getattr(args, "manifest_sha256", None), resume=args.resume)
+    except (ImportError, KeyError, OSError, RuntimeError, StageError, TypeError, ValueError, sqlite3.Error) as exc:
+        import traceback
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        parser.exit(1, f"token Base {args.action} failed at {Path(frame.filename).name}:{frame.lineno}: {exc}\n")
     print(encode({"action": args.action, "manifest_sha256": digest, "output": output}))
 
 

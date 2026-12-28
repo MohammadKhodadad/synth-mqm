@@ -10,7 +10,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from . import pairwise_wikimedia as cx
-from .pairwise_adapters import Unit, blocks_text, clean, excluded_file, normalize_file, pairs_for
+from .pairwise_adapters import SEGMENT_SOURCES, Unit, blocks_text, clean, clean_lines, excluded_file, normalize_file, pairs_for
 from .pairwise_final_leakage import MAX_HOLDOUT_LINE, _content, _work
 from .pairwise_final_pipeline import pinned_json
 from .pairwise_negatives import StageError, fingerprint
@@ -49,7 +49,18 @@ def config_settings(path):
     _keys(config["wikimedia"], "dump_dir index_file capture_file capture_sha256", "Wikimedia")
     _keys(config["holdout"], "file sha256", "external holdout")
     _keys(config["tokenizer"], "snapshot revision sha256 package_version", "tokenizer")
-    _keys(config["selection"], "targets max_bundles_per_source surplus_shorts_per_source", "selection")
+    selection_keys = "targets max_bundles_per_source surplus_shorts_per_source"
+    if isinstance(config["selection"], dict) and "packing_targets" in config["selection"]:
+        selection_keys += " packing_targets"
+        packing = config["selection"]["packing_targets"]
+        _keys(packing, "medium long", "packing targets")
+        for name, values in packing.items():
+            lo, hi = BOUNDS[name]
+            if (not isinstance(values, list) or not values
+                    or any(type(n) is not int or not lo <= n <= hi for n in values)
+                    or values != sorted(set(values))):
+                raise StageError(f"invalid {name} packing targets")
+    _keys(config["selection"], selection_keys, "selection")
     raw, wiki, hold = (config[key] for key in ("raw", "wikimedia", "holdout"))
     _pin(wiki["capture_sha256"], "Wikimedia dump capture")
     _pin(hold["sha256"], "external holdout")
@@ -201,9 +212,36 @@ def raw_holdouts(graph, files, root):
     return dict(tallies)
 
 
-def _token_merge(count_tokens, langs, roles, evidence, runs, work, detail, *, exclude_span=None):
+def _article_chunks(blocks, count_tokens):
+    # Each excerpt is trimmed, but its raw line span still includes any trailing blank lines.
+    start = 0
+    texts = ()
+    for i, block in enumerate(blocks):
+        if texts:
+            previous = blocks[i - 1]
+            trial = tuple(
+                text + "\n" * (end - begin - prior.count("\n")) + following
+                for text, (begin, end), prior, following in zip(
+                    texts, previous.spans, previous.texts, block.texts, strict=True
+                )
+            )
+            if max(counts(trial, count_tokens)) <= BOUNDS["long"][1]:
+                texts = trial
+                continue
+            if i - start > 1:
+                yield blocks[start:i], texts
+        start, texts = i, block.texts
+    if len(blocks) - start > 1:
+        yield blocks[start:], texts
+
+
+def _token_merge(count_tokens, langs, roles, evidence, runs, work, detail, *, exclude_span=None, v2=False):
     for blocks in runs:
         if len(blocks) < 2:
+            continue
+        if v2 and detail["coordinate"] == "raw_line":
+            for chunk, fitted in _article_chunks(blocks, count_tokens):
+                yield Unit(langs, roles, fitted, "excerpt", evidence, tuple(chunk), work, detail, True)
             continue
         texts = blocks_text(blocks)
         for chunk, fitted, _ in split_aligned(blocks, texts, counts(texts, count_tokens), count_tokens,
@@ -214,23 +252,28 @@ def _token_merge(count_tokens, langs, roles, evidence, runs, work, detail, *, ex
                 yield Unit(langs, roles, fitted, "excerpt", evidence, tuple(chunk), work, detail, True)
 
 
-def original_rows(file, path, limits, count_tokens, receipt):
+def original_rows(file, path, limits, count_tokens, receipt, *, v2=False):
     def score(text, _):
         size = count_tokens(text)
         return size if size <= BOUNDS["long"][1] else -1
 
-    merge = partial(_token_merge, count_tokens)
-    for location, unit in normalize_file(file, path, limits, receipt, merge, score):
+    merge = partial(_token_merge, count_tokens, v2=v2)
+    for location, unit in normalize_file(file, path, limits, receipt, merge, score, v2=v2):
         langs, roles, texts = unit.langs, unit.roles, unit.texts
+        work = fingerprint((file.kind, unit.work)) if unit.work is not None else None
+        detail = unit.detail or {}
+        if v2 and file.kind in SEGMENT_SOURCES:
+            work = fingerprint((file.kind, "raw_row", file.repo, file.revision, file.path, location))
+            detail = detail | {"work_scope": "raw_row"}
         provenance = {"repo": file.repo, "revision": file.revision, "path": file.path, "raw_location": location,
-                      "work_fingerprint": fingerprint((file.kind, unit.work)) if unit.work is not None else None,
-                      "source_detail": unit.detail or {}, "constituents": [block.metadata() for block in unit.constituents]}
+                      "work_fingerprint": work, "source_detail": detail,
+                      "constituents": [block.metadata() for block in unit.constituents]}
         yield file.kind, sides_for(langs, roles, texts), unit.origin, unit.evidence, provenance, unit.merged, [
             sides_for(langs, roles, block.texts) for block in unit.constituents
         ]
 
 
-def wikipedia_sections(source, scratch, receipt):
+def wikipedia_sections(source, scratch, receipt, *, v2=False):
     inventory, dumps = source
     with cx._scratch(scratch) as path, closing(sqlite3.connect(path)) as db:
         db.executescript("PRAGMA cache_size=-8192; PRAGMA journal_mode=OFF; PRAGMA temp_store=FILE;")
@@ -242,10 +285,13 @@ def wikipedia_sections(source, scratch, receipt):
                 if duplicates[sid] > 1:
                     receipt.add("section_duplicate_id", lane)
                     continue
-                texts, engine, status, reason = cx._paired_section(json.loads(payload))
+                record = json.loads(payload)
+                texts, engine, status, reason = cx._paired_section(record)
                 if reason:
                     receipt.add(reason, lane)
                     continue
+                if v2:
+                    texts = tuple(clean_lines(record[key]["content"]) for key in ("source", "target"))
                 pin = pins[filename]
                 provenance = {
                     "repo": cx.DUMP_ROOT, "revision": pin.release, "path": pin.name,
