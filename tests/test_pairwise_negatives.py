@@ -16,7 +16,7 @@ TEXT = (
     "The competent national service shall retain all applications for seven years after receipt."
 )
 QUERY = "Exact fixed comparison query — preserve its trailing space. "
-CONFIG = Path(__file__).resolve().parents[1] / "configs" / "pairwise" / "pairwise-v1.json"
+CONFIG = Path(__file__).resolve().parents[1] / "inventories" / "pairwise-v1.json"
 
 
 def _row(lang, work, *, source="multi_eurlex", **changes):

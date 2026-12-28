@@ -69,7 +69,7 @@ All four lanes should report `ok`; this checks that the models run, not that gen
 BASE_MANIFEST=/root/pairwise-acquire-v1/data/pairwise-v1/clean_merge/manifest.json
 OUT="$PWD/data/pairwise-negatives-v1"
 uv run --locked --offline python -m synth_mqm.pairwise_negatives \
-    --config configs/pairwise/pairwise-v1.json \
+    --config inventories/pairwise-v1.json \
     --base-manifest "$BASE_MANIFEST" \
     --argos-packages-dir "$ARGOS_PACKAGES" \
     --out-dir "$OUT"

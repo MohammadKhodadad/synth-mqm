@@ -27,7 +27,7 @@ from synth_mqm.pairwise_negatives import Jsonl, StageError, encode, fingerprint
 from synth_mqm.pairwise_pipeline import PROFILE_DEFAULTS
 from synth_mqm.pairwise_rtt import file_digest
 
-CONFIG = Path("configs/pairwise/pairwise-final-v1.json")
+CONFIG = Path("tests/fixtures/legacy_configs/pairwise-final-v1.json")
 
 
 def _pin_holdouts(config, path, mixed=None):

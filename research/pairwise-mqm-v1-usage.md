@@ -11,11 +11,11 @@ Use a private server-side output directory on a local filesystem, not the Base d
 ```bash
 umask 077
 uv run --locked --offline python -m synth_mqm.pairwise_mqm \
-  --config configs/pairwise/pairwise-v1.json --base-manifest "$BASE_MANIFEST" \
+  --config inventories/pairwise-v1.json --base-manifest "$BASE_MANIFEST" \
   --out-dir "$OUT" --select-only --source multi_eurlex --lanes de es fr pt --quotas 5 10 15 --seed 13
 
 uv run --locked --offline python -m synth_mqm.pairwise_mqm \
-  --config configs/pairwise/pairwise-v1.json --base-manifest "$BASE_MANIFEST" \
+  --config inventories/pairwise-v1.json --base-manifest "$BASE_MANIFEST" \
   --out-dir "$OUT" --source multi_eurlex --lanes de es fr pt --quotas 5 10 15 --seed 13 \
   --argos-packages-dir "$ARGOS_PACKAGES" --reservation-state-dir "$RESERVATION_STATE"
 ```

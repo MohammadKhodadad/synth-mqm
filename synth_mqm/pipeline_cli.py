@@ -8,7 +8,7 @@ triplets/subsets/manifest/report/reader/eval-plan/export finalization.
 
 Repository training config::
 
-    uv run python main.py --config configs/triplets-cx-2000.json --run-id cx-2000-01
+    uv run python main.py --config tests/fixtures/legacy_configs/triplets-cx-2000.json --run-id cx-2000-01
 
 Any supported config is driven by its own counts/tiers/ops/prompt version/verify flag/budgets/
 time cap/output paths; CLI flags override individual values. See
@@ -24,7 +24,7 @@ from pathlib import Path
 from . import cx_training, orchestrator
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-TRAINING_CONFIG = "configs/triplets-cx-2000.json"
+TRAINING_CONFIG = "tests/fixtures/legacy_configs/triplets-cx-2000.json"
 
 
 def main(argv: list[str] | None = None) -> int:

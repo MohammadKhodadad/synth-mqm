@@ -8,7 +8,7 @@ and output from the [strict revision importer](pairwise-wikimedia-cx-importer.md
 ## Supply pinned inputs
 
 - Start from `configs/pairwise/pairwise-token-base-v1.json`. Paths are relative to the invocation
-  directory or absolute. The config pins the original object inventory `configs/pairwise/pairwise-v1.json`.
+  directory or absolute. The config pins the original object inventory `inventories/pairwise-v1.json`.
   Provision every listed object beneath `<raw.root>/raw/<repo>/<revision>/<path>`, including the
   pinned WMT24++ and OPUS-100 test objects. The command checks every file's publisher digest and
   length, and records the full local SHA-256. Keep inputs immutable during build and verification.
@@ -61,7 +61,9 @@ joins. Oversized aligned runs split only at eligible aligned boundaries. Release
 direction are preserved; unknown original direction is not inferred. The configured training
 parser limits (default 20,000 rows and 64 sampled row groups per pinned raw object) and the per-source
 surplus pool bound make this a sampled, deterministic rebuild, not exhaustive corpus search.
-Wikimedia and holdout scans are not subject to those training caps.
+Wikimedia and holdout scans are not subject to those training caps. MultiEURLEX dev/test
+lines use a separate 64 MiB limit because a single act includes all translations.
+Invalid or oversized holdout records stop the build rather than being skipped.
 
 Wikimedia keeps the actual released section pairs and their source-to-target direction, including
 non-English pairs. Records are grouped by translation ID for duplicate and direction checks and

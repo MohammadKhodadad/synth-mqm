@@ -13,7 +13,7 @@ from minisbd import models
 from synth_mqm import argos_models, orchestrator, triplets
 
 ROOT = Path(__file__).resolve().parents[1]
-CX_CONFIG = ROOT / "configs" / "triplets-cx-2000.json"
+CX_CONFIG = ROOT / "tests" / "fixtures" / "legacy_configs" / "triplets-cx-2000.json"
 
 
 def test_cx_preflight_covers_all_pivots(tmp_path, monkeypatch):

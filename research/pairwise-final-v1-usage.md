@@ -1,6 +1,6 @@
 # Pairwise final v1 (private run)
 
-Use one config, `configs/pairwise/pairwise-final-v1.json`, from offline source append through final validation and private Hugging Face staging. The config pins the immutable 11,250-row original Base as the **append input**, not the production candidate pool. The expanded Base is reviewed separately: its exact manifest hash authorizes its row-file SHA-256, byte size and row count, which subsequent stages reverify. Global Voices, Wikimedia and other Base sources appear in the private pool and per-source counts without being sent to the judge.
+Use the legacy fixture `tests/fixtures/legacy_configs/pairwise-final-v1.json` from offline source append through final validation and private Hugging Face staging. The config pins the immutable 11,250-row original Base as the **append input**, not the production candidate pool. The expanded Base is reviewed separately: its exact manifest hash authorizes its row-file SHA-256, byte size and row count, which subsequent stages reverify. Global Voices, Wikimedia and other Base sources appear in the private pool and per-source counts without being sent to the judge.
 
 The complete Base streams from its pinned on-disk input. Reviewed Global Voices and Wikimedia CX follow verified original-publication-to-translation roles, including when English is the target. Par3 follows its released direction, from the non-English original to the human English alternative. Undirected rows use English first when present, otherwise language-code order. No ordering convention changes roles, text or provenance. Missing RTT support for a language is recorded as a slot outcome.
 
@@ -12,7 +12,7 @@ The selector verifies exact pair identity and legal provenance, measures both co
 
 ```bash
 umask 077
-CONF=configs/pairwise/pairwise-final-v1.json
+CONF=tests/fixtures/legacy_configs/pairwise-final-v1.json
 uv run --locked --offline python -m synth_mqm.pairwise_final cleaning-plan \
   --config "$CONF" --out-dir data/pairwise-base-cleaning-diagnostic
 ```
@@ -33,7 +33,7 @@ The required `pipeline.base_cleaning` config selects `pairwise-base-cleaning-v1`
 
 ```bash
 umask 077
-CONF=configs/pairwise/pairwise-final-v1.json
+CONF=tests/fixtures/legacy_configs/pairwise-final-v1.json
 uv run --locked --offline python -m synth_mqm.pairwise_final append --config "$CONF"
 uv run --locked --offline python -m synth_mqm.pairwise_final verify-base \
   --config "$CONF" --confirm-base-sha256 "$REVIEWED_EXPANDED_BASE_SHA256"

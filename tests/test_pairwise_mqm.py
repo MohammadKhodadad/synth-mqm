@@ -15,7 +15,7 @@ from synth_mqm import pairwise_mqm_judge as judge
 from synth_mqm.pairwise_negatives import EVIDENCE, INTERNAL, StageError, encode, fingerprint
 from synth_mqm.pairwise_rtt import file_digest
 
-CONFIG = Path("configs/pairwise/pairwise-v1.json")
+CONFIG = Path("inventories/pairwise-v1.json")
 TEXT = (
     "The regional authority shall publish each decision within a period of fourteen working days. "
     "The responsible committee shall record each decision in the official register for later inspection. "

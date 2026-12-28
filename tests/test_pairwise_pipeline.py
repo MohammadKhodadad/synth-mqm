@@ -29,7 +29,7 @@ def jsonl(rows):
 
 
 def test_pin_and_holdout_policy(tmp_path, capsys):
-    path = Path("configs/pairwise/pairwise-v1.json")
+    path = Path("inventories/pairwise-v1.json")
     config, profile_limits, files = load_config(path)
     assert len(files) == 39
     assert sum(file.size for file in files) == 6_444_643_738

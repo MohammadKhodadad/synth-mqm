@@ -9,6 +9,7 @@ import pytest
 from test_pairwise_wikimedia import AGGREGATE, RELEASE, _section
 
 from synth_mqm import pairwise_token_base as base
+from synth_mqm import pairwise_token_base_inputs as inputs
 from synth_mqm import pairwise_wikimedia as cx
 from synth_mqm.pairwise_negatives import StageError, encode
 from synth_mqm.pairwise_token_base_inputs import SCOPES, SOURCES, config_settings
@@ -46,7 +47,12 @@ def _dump_inputs(root, rows):
 
 
 @pytest.fixture
-def supplied(tmp_path, monkeypatch, request):
+def extra_holdout_text(request):
+    return getattr(request, "param", {})
+
+
+@pytest.fixture
+def supplied(tmp_path, monkeypatch, request, extra_holdout_text):
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
     monkeypatch.setattr(base, "tokenizer_input", lambda _: (_count, {"implementation": "deterministic-fixture"}))
@@ -82,9 +88,11 @@ def supplied(tmp_path, monkeypatch, request):
         return {"celex_id": key, "text": {"en": f"Article 1\nRegulation governs {label}",
                                          "fr": f"Article 1\nDisposition française {label}"}}
 
+    dev = act("held", "original")
+    dev["text"].update(extra_holdout_text)
     raw("multi_eurlex", "data/legal.tar.gz", langs=["en", "fr"],
         members={"train.jsonl": [act("retained", "alpha"), act("held", "different")],
-                 "dev.jsonl": [act("held", "original")], "test.jsonl": [act("test", "protected")]})
+                 "dev.jsonl": [dev], "test.jsonl": [act("test", "protected")]})
     raw("par3", "data/train-00000-of-00001.parquet", langs=["fr", "en"],
         rows=[{"book": "book", "para_id": 3, "source_lang": "fr", "target_lang": "en",
                "source": "Une phrase du livre", "human_translations": ["An accepted literary line", _words("oversized", 8191)]}])
@@ -143,6 +151,18 @@ def _build(supplied):
     assert sha256((directory / base.MANIFEST).read_bytes()).hexdigest() == digest
     assert sha256((directory / base.ROWS).read_bytes()).hexdigest() == output["sha256"]
     return digest, manifest, rows
+
+
+@pytest.mark.parametrize("extra_holdout_text", [{"de": "x" * (8 * 1024 * 1024)}], indirect=True)
+def test_large_legal_holdout_protects_matching_training_act(supplied, extra_holdout_text):
+    _, manifest, _ = _build(supplied)
+    assert manifest["source_eligibility"]["multi_eurlex"]["holdout_short"] >= 1
+
+
+def test_oversized_legal_holdout_fails_closed(supplied, monkeypatch):
+    monkeypatch.setattr(inputs, "MULTI_EURLEX_HOLDOUT_LINE_BYTES", 32)
+    with pytest.raises(StageError, match="oversized MultiEURLEX holdout row: dev.jsonl:1"):
+        _build(supplied)
 
 
 def test_new_seven_source_base_replays_from_pins_and_counts_exact_boundaries(supplied, capsys):

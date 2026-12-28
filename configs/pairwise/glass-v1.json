@@ -1,0 +1,110 @@
+{
+  "name": "glass-v1",
+  "seed": 13,
+  "base": {
+    "contract": "seven-source-token-base-v1",
+    "require_verified_base": true,
+    "manifest": null,
+    "manifest_sha256": null
+  },
+  "sampling": {
+    "target_pairs": 18000,
+    "sources": "all",
+    "language_pairs": "from_base",
+    "preserve_direction": true,
+    "prefer_genuine": true,
+    "allow_bundles": true,
+    "tiers": {"short": 1800, "medium": 7200, "long": 9000}
+  },
+  "splits": {
+    "train": 0.90,
+    "validation": 0.05,
+    "test": 0.05,
+    "group_by_work": true,
+    "preserve_bundle_lineage": true
+  },
+  "rule_perturbation": {
+    "enabled": true,
+    "candidates_per_pair": 3,
+    "attempts_per_operation": 8,
+    "ne_swap_policy": "strict_v1",
+    "text_policy": "strict_v1",
+    "operations": [
+      "char_typo", "word_drop", "word_swap", "punct_delete", "punct_add",
+      "sentence_delete", "sentence_duplicate", "sentence_truncate", "span_repeat",
+      "num_swap", "case_error", "ne_swap", "parenthetical_delete", "unrelated_insert"
+    ],
+    "strength_tiers": {
+      "short": {"sparse": [1, 1], "medium": [2, 2], "heavy": [3, 3]},
+      "medium": {"sparse": [1, 2], "medium": [3, 4], "heavy": [5, 6]},
+      "long": {"sparse": [1, 2], "medium": [4, 6], "heavy": [7, 10]}
+    },
+    "distinct_sentences": true,
+    "reject_duplicate_candidates": true,
+    "record_error_spans": true
+  },
+  "rtt_perturbation": {
+    "enabled": true,
+    "provider": "argos",
+    "target_candidates": 6000,
+    "max_candidates_per_pair": 1,
+    "budget_seconds": 72000,
+    "lease_seconds": 90,
+    "types": {
+      "multi_hop": {
+        "enabled": true, "type": "multi_hop", "hops": [3, 4], "weight": 0.5,
+        "pivots": ["en", "fr", "de", "pt", "es", "zh", "ja", "ru"]
+      },
+      "low_resource": {
+        "enabled": true, "type": "low_resource", "hops": [1], "weight": 0.5,
+        "pivots": ["hi", "sw", "bn", "id"]
+      }
+    },
+    "selection": {
+      "risk_aware": true,
+      "distinct_paragraphs": true,
+      "min_sentences": 1,
+      "max_sentences": 10,
+      "density_tiers": {
+        "light": {"fraction": [0.02, 0.05], "weight": 0.25},
+        "medium": {"fraction": [0.05, 0.10], "weight": 0.45},
+        "heavy": {"fraction": [0.10, 0.20], "weight": 0.30}
+      }
+    },
+    "max_attempts_per_row": 24,
+    "min_levenshtein_ratio": 0.01,
+    "max_levenshtein_ratio": 0.35,
+    "min_word_length_ratio": 0.6,
+    "max_word_length_ratio": 1.7
+  },
+  "llm_perturbation": {"enabled": false},
+  "better": {"enabled": false},
+  "mqm": {
+    "enabled": true,
+    "blind": true,
+    "split": "train",
+    "source": "multi_eurlex",
+    "lanes": ["de", "es", "fr", "pt"],
+    "allow_bundles": false,
+    "quotas": {"short": 100, "medium": 200, "long": 300},
+    "candidate_quotas": {
+      "rule_sparse": 100,
+      "rule_medium": 120,
+      "rule_heavy": 140,
+      "rtt_multi_hop": 120,
+      "rtt_low_resource": 120
+    },
+    "score_original": true,
+    "max_cost_usd": 5,
+    "require_approval": true
+  },
+  "validation": {
+    "verify_token_lengths": true,
+    "max_tokens_per_side": 8192,
+    "allow_truncation": false,
+    "verify_error_spans": true,
+    "verify_split_isolation": true,
+    "verify_bundle_lineage": true,
+    "reject_unchanged_candidates": true
+  }
+}

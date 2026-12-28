@@ -1,6 +1,8 @@
 # synth-mqm
 
-`synth-mqm` builds synthetic long-text translation datasets. The training runner uses only locally prepared, published Wikimedia Content Translation (CX) records. It builds one multilingual base with variable verified target coverage per English anchor, generates deterministic / LLM / round-trip-translation (RTT) negatives, and writes triplets, subsets, reports and a deterministic export.
+`synth-mqm` builds long-document translation datasets. The two active configurations are the [seven-source token Base](configs/pairwise/pairwise-token-base-v1.json) ([runbook](research/pairwise-token-base-v1-usage.md)) and the [GLASS v1 downstream specification](configs/pairwise/glass-v1.json). GLASS generation is not yet implemented.
+
+The legacy Wikimedia Content Translation (CX) runner has separate rules:
 
 - **Clean seed tier:** matched CX source sections (`anchor_reference` for English) and published CX target sections (`clean_seed_assumed` for other languages). Published does not mean independently verified as human-edited or semantically correct.
 - **Negative tiers:** deterministic strength-tier perturbations (`gold_by_construction`), prompt-versioned LLM perturbations (pending audit) and local Argos RTT perturbations (pending audit).
@@ -21,12 +23,12 @@ git check-ignore -v .env         # should report the .gitignore rule
 - `uv sync` includes Argos Translate and its native dependencies (including PyTorch). No separate model installation or `--with` flag is needed for `main.py`.
 - `data/` (raw caches, datasets, exports, checkpoints) is git-ignored and reproducible from configs.
 
-## CX training: one command, full pipeline
+## Legacy CX training
 
-`configs/triplets-cx-2000.json` is the only shipped training config. It selects **exactly 2,000** distinct English anchors, each with 1–7 verified CX targets (`fr,de,pt,es,zh,ja,ru`), for **4,000–16,000 documents** on a successful base build. It requires at least 3 paired sections and 200–26,000 word-count units on both sides. The previous perturbation tiers, $8 LLM cap and 20-hour RTT cap are unchanged. Actual capacity and achieved coverage depend on the staged inputs; the config alone is not evidence of either.
+The [legacy CX fixture](tests/fixtures/legacy_configs/triplets-cx-2000.json) selects **exactly 2,000** distinct English anchors, each with 1–7 verified CX targets (`fr,de,pt,es,zh,ja,ru`), for **4,000–16,000 documents** on a successful base build. It requires at least 3 paired sections and 200–26,000 word-count units on both sides. The previous perturbation tiers, $8 LLM cap and 20-hour RTT cap are unchanged. Actual capacity and achieved coverage depend on the staged inputs; the config alone is not evidence of either.
 
 ```powershell
-uv run python main.py --config configs/triplets-cx-2000.json --run-id cx-2000-01
+uv run python main.py --config tests/fixtures/legacy_configs/triplets-cx-2000.json --run-id cx-2000-01
 ```
 
 For missing JSONLs, this downloads official Wikimedia CX text from dump snapshot `20261225` and joins it with the current `cxpublishedtranslations` API metadata. It prefers the pair dump and tries the aggregate only if that pair dump is unavailable. It stages each complete JSONL under `data/cx_staging/triplets-cx-2000/processed/`. The first run may need substantial disk space for the compressed download and on-disk reconstruction. It does not reuse the previous runs' staged inputs, outputs, checkpoints, or LLM/RTT caches. Only the Argos model cache is shared. This command enables the paid, budgeted LLM stage and may download missing Argos models.
@@ -44,7 +46,7 @@ Selection greedily prefers the most verified, currently nonconflicting target la
 Optionally run corpus-only capacity preflight with a separate output directory. It writes `manifest.json` and `REPORT.md` with coverage, input counts, and length statistics; these are checks on alignment, provenance fields and capacity, not a translation-quality audit. `--allow-shortfall` preserves incomplete evidence and still exits 2 on shortfall; do not deploy that base. The example below uses staged files only; omit the trailing `--offline` on the first command to allow CX preparation without running any model.
 
 ```powershell
-uv run --offline python main.py base --config configs/triplets-cx-2000.json --out-dir data/base_corpus/triplets-cx-2000-preflight --allow-shortfall --offline
+uv run --offline python main.py base --config tests/fixtures/legacy_configs/triplets-cx-2000.json --out-dir data/base_corpus/triplets-cx-2000-preflight --allow-shortfall --offline
 uv run --offline python scripts/validate_base_corpus.py data/base_corpus/triplets-cx-2000-preflight --allow-incomplete
 ```
 
@@ -61,6 +63,22 @@ CX release. It keeps direct CX section pairs and labels the target editing origi
 not call models, reuse an older base, or assert article-level license or revision evidence for CX
 dump rows. See the [token-base runbook](research/pairwise-token-base-v1-usage.md) for Hetzner build and
 replay verification.
+
+## GLASS v1 downstream configuration
+
+[GLASS v1](configs/pairwise/glass-v1.json) specifies a downstream experiment, not an input
+accepted by the current CX or pairwise-final runners. The GLASS runner is not implemented yet.
+The Base manifest path and SHA-256 remain unset until a verified seven-source Base is approved.
+
+The target is 18,000 pairs across all available directions, split by work before perturbation.
+Request one rule candidate per strength per pair (54,000 total) and up to 6,000 local RTT
+candidates in 20 hours. RTT variants are not verified preferences. No LLM generates candidates.
+
+Only blind MQM uses the four English–MultiEURLEX lanes (DE, ES, FR, PT). Select 100 short,
+200 medium and 300 long genuine MultiEURLEX training pairs **in total**, not per language.
+The candidate quotas partition those same 600 groups. Score the original and one variant
+per group. Report shortfalls without substituting other sources, splits or tiers.
+Paid judging requires a pricing check against the $5 cap and explicit approval.
 
 ## Pipeline stages
 
@@ -176,7 +194,8 @@ synth-mqm/
 │  ├─ evaluate*.py, reader.py    # judge evaluation helpers and HTML reader
 │  └─ cli.py, pipeline.py, anchored.py, topics.py, improve.py, cx.py, render.py  # stock/legacy pipelines
 ├─ configs/
-│  └─ triplets-cx-2000.json         # sole active training config
+│  └─ pairwise/                    # token Base and GLASS v1
+├─ inventories/                    # pinned source inventory
 ├─ tests/                         # offline pytest suite
 │  └─ fixtures/legacy_configs/     # historical inputs retained for tests only
 ├─ research/                      # historical research notes and reports

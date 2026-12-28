@@ -22,6 +22,8 @@ SOURCES = (*sorted(KINDS - {"wmt24pp"}), cx.SOURCE)
 CX_ALIGNMENT = "cx_dump_direct_paired_section"
 CX_ROLES = ("original_source", "cx_user_target")
 SCOPES = {"multi_eurlex_dev_test", "opus100_test", "wmt24pp_all"}
+# Pinned dev/test acts contain all translations on one line, up to 34,462,409 bytes.
+MULTI_EURLEX_HOLDOUT_LINE_BYTES = 64 * 1024 * 1024
 TRAIN_LIMITS = {
     "rows_per_file", "parquet_row_groups", "parquet_batch_size", "par3_human_versions_per_row", "json_line_bytes",
 }
@@ -171,9 +173,9 @@ def raw_holdouts(graph, files, root):
                     if stream is None:
                         raise StageError("cannot read the MultiEURLEX holdout member")
                     with stream:
-                        for i, row in json_rows(stream, limits["json_line_bytes"]):
+                        for i, row in json_rows(stream, MULTI_EURLEX_HOLDOUT_LINE_BYTES):
                             if not isinstance(row, dict) or not isinstance(row.get("text"), dict):
-                                raise StageError("invalid MultiEURLEX holdout row")
+                                raise StageError(f"invalid or oversized MultiEURLEX holdout row: {name}:{i + 1}")
                             key = row.get("celex_id")
                             aliases = _work([fingerprint((file.kind, key))]) if isinstance(key, str) and key.strip() else set()
                             for pair in pairs_for(file):

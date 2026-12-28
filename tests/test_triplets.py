@@ -878,7 +878,7 @@ def test_legacy_triplet_training_cli_is_retired(tmp_path, capsys, config_args):
     assert cli.main(["build-triplets", *config_args, "--out-dir", str(out)]) == 2
     error = capsys.readouterr().err
     assert "linked articles are not parallel training inputs" in error
-    assert "configs/triplets-cx-2000.json" in error
+    assert "tests/fixtures/legacy_configs/triplets-cx-2000.json" in error
     assert not out.exists()
 
 

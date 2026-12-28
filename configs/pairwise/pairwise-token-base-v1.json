@@ -2,7 +2,7 @@
   "schema": "seven-source-token-base-v1",
   "raw": {
     "root": "data/pairwise-v1",
-    "inventory_file": "configs/pairwise/pairwise-v1.json",
+    "inventory_file": "inventories/pairwise-v1.json",
     "inventory_sha256": "31f622e9f04312b8d2cb6a5f54f29edb124964f97d7bfbaefbac39956bcc60de",
     "scan": {
       "rows_per_file": 20000,

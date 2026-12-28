@@ -340,8 +340,7 @@ def _progress_records(tmp_path: Path, run_id: str) -> list[dict[str, Any]]:
 
 
 def test_cx_2000_config_is_self_contained_and_uses_fresh_paths(tmp_path):
-    config = REPO_ROOT / "configs" / "triplets-cx-2000.json"
-    assert list(config.parent.glob("*.json")) == [config]
+    config = REPO_ROOT / "tests" / "fixtures" / "legacy_configs" / "triplets-cx-2000.json"
     spec = orchestrator.load_orchestrator_config(config, repo_root=tmp_path)
     cfg, base, pilot = spec["cfg"], spec["base_cfg"], spec["pilot"]
     acquisition = base["acquisition"]

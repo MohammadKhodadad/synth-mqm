@@ -196,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "build-triplets":
         print("error: build-triplets is retired: linked articles are not parallel training inputs. "
-              "Use uv run python main.py --config configs/triplets-cx-2000.json instead.", file=sys.stderr)
+              "Use uv run python main.py --config tests/fixtures/legacy_configs/triplets-cx-2000.json instead.", file=sys.stderr)
         return 2
     if args.command == "render":
         from .reader import render_reader
