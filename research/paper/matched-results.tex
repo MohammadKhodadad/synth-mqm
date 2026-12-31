@@ -1,0 +1,23 @@
+\begin{table}[t]\centering\small
+\begin{tabular}{lrrrrr}\toprule Method & $n$ & W & T & B & $\Delta$\\\midrule
+Sparse & 76 & 41 & 19 & 16 & 3.35\\
+Medium & 64 & 50 & 6 & 8 & 10.54\\
+Heavy & 54 & 41 & 2 & 11 & 11.70\\
+Multi-hop & 64 & 43 & 6 & 15 & 5.53\\
+Low-res. & 60 & 29 & 16 & 15 & 5.20\\
+\bottomrule\end{tabular}
+\caption{Blind automated MQM. Of 120 comparisons per method, $n$ have two valid scores. W, T and B count variants judged worse, tied and better. Positive mean $\Delta$ indicates degradation.}\end{table}
+Of 960 responses, 634 passed validation, 324 failed evidence
+checks and two were incomplete. Missing or inapplicable evidence
+(167) and quotes not found in the text (125) dominated failures.
+Both scores were available for 78/100 short, 128/200 medium
+and only 112/300 long comparisons. We exclude missing scores
+rather than counting them as ties.
+
+The judge assigned higher penalties to 204 of 318 scored
+variants (64.2\%). Mean penalties rose with rule intensity across
+different scored subsets, but only 4 of 42 complete groups showed
+strict increases from original through all three strengths.
+Edit counts therefore establish neither a reliable severity
+ordering nor a preference label for every example. The loss of
+long examples limits comparisons across lengths.

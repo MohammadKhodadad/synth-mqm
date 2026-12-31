@@ -1,0 +1,531 @@
+% Anonymous review draft. For a public preprint, change review to preprint
+% and supply the agreed author list and affiliations before compiling.
+% Uncomment for the extended version with snapshot pins and worked example.
+% \def\GLASSappendix{1}
+\documentclass[11pt]{article}
+\usepackage[review]{acl}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{url}
+
+\title{When Is Long Bitext a Document?\\
+Auditing Length and Provenance in GLASS}
+\author{}
+
+\begin{document}
+\maketitle
+\begin{abstract}
+Two bilingual inputs can occupy the same context window while offering
+very different evidence for translation decisions. We study this
+distinction in GLASS, a collection of 42,634 bilingual records drawn from
+seven resources across 56 ordered language pairs. Of 15,982 records
+exceeding 2,048 tokens on at least one side, 5,172 are full documents,
+all from one legal corpus. Another 7,117 are explicitly noncontiguous
+bundles. Native units and bundles have almost identical rates of
+exceeding 4,096 tokens (45.9\% and 46.0\%). Yet matching without
+replacement on resource, ordered language pair, and the length of
+each side in 512-token bins yields at most 418 comparisons, 415 of
+them from Wikimedia. A stratified randomization yields 1,245 on
+average. We show how to measure this loss of comparable examples
+before using a corpus to evaluate long-context translation. The audit
+separates evidence about input size from evidence about document
+structure. In 2,693 held-out synthetic comparisons, a length
+heuristic alone identifies the original in 60.9\% of cases.
+Recognizing a generated variant need not imply understanding
+the translation.
+\end{abstract}
+
+\section{Introduction}
+
+A legal act and a sequence of unrelated passages can each fill a
+4,000-token window. In the act, a repeated term may refer to an
+earlier definition. In the sequence, the repetition may be accidental.
+This matters for translation decisions such as resolving pronouns
+or maintaining lexical cohesion \citep{muller2018,voita2019}.
+
+Document reconstruction \citep{wicks2024} and layout-aware
+extraction \citep{obrien2025} recover passage relationships
+that concatenation alone cannot. In GLASS v2, we ask how many
+disjoint native--bundle comparisons remain when we hold resource,
+language pair, and bilingual length approximately fixed. Only
+5.9\% of long bundles have distinct native matches. We use
+stratified randomization to account for sparse length bins.
+
+\section{Constructing GLASS}
+\label{sec:construction}
+
+\subsection{Sources and observation units}
+
+Records preserve the resource, side roles, language codes and
+provenance. The languages are Chinese, English, French, German,
+Japanese, Portuguese, Russian and Spanish. Order denotes presentation,
+not necessarily historical translation direction.
+
+We retain official acts and aligned excerpts from MultiEURLEX
+training data \citep{chalkidis2021}, English--Japanese web alignments
+from DocHPLT, and literary paragraphs with a human English alternative
+from Par3 \citep{thai2022}. We treat released rows from the UN
+Parallel Corpus, SciELO and OPUS-100 as segments, not contiguous
+documents \citep{ziemski2016,soares2018,zhang2020}.
+
+For Wikimedia Content Translation (CX) \citep{cx}, we check
+direction and section identifiers within each translation and
+exclude known exact copies of supplied machine translations.
+We cannot infer human editing or page order from the dump.
+Each paired section therefore counts as a segment.
+
+\subsection{Length and selection}
+
+We tokenize the two sides independently with the XLM-R tokenizer
+\citep{conneau2020}, including special tokens and applying neither
+padding nor truncation. Let $x$ and $y$ be the two counts and let
+$L=\max(x,y)$. The short, medium, and long tiers cover $1$--$512$,
+$513$--$2{,}048$, and $2{,}049$--$8{,}192$, respectively.
+We scan up to 40,000 rows and 128 Parquet row groups per input file,
+except for CX and holdouts. An act may yield multiple aligned
+excerpts. We exclude candidates above the ceiling.
+
+The procedure reserves native units in descending tier order. Within
+a source and tier, it rotates among ordered language pairs and favors
+longer fitting candidates within a pair. It targets 2,000 short,
+6,000 medium, and 6,000 long records per resource. These are upper
+targets rather than estimates of corpus size. A \emph{native unit}
+is a full document, excerpt, or segment supported by the source
+structure. It can include a join of aligned adjacent blocks. The
+term makes no claim about author identity or translation quality.
+
+\paragraph{Packing surplus passages.}
+We pack up to 80,000 surplus short pairs per source without reuse,
+preserving ordered languages, roles and split. We prefer shared
+works but do not assume adjacency. Long bundles precede medium
+ones, capped at 4,000 each per resource. Packing targets rotate
+within tiers. We join passages with blank lines, retokenize both
+sides and retain member identities and character spans.
+
+\subsection{Quality and overlap checks}
+
+We filter unusable sides, reference-only material and likely copied
+prose. We protect MultiEURLEX development and test data, OPUS-100
+test data and the pinned WMT24++ subset \citep{deutsch2025}.
+We link observations by work identifiers and unordered bilingual
+text pairs normalized for Unicode NFC, case and whitespace, including
+aligned constituents. After excluding connected records, we repeat
+the check with bundles linked to their members. The manifest reports
+zero selected overlaps under these rules, which cannot rule out
+paraphrases or missing work links.
+
+\section{Dataset Statistics}
+\label{sec:statistics}
+
+Following the distinction between documents and alignments in
+DocHPLT \citep[Sec.~3.2]{obrien2025}, we count bilingual records
+separately from the works they represent. The snapshot contains
+42,634 distinct record identifiers: 14,000 short, 12,652 medium,
+and 15,982 long (Table~\ref{tab:inventory}). A record can be one
+section of a larger work, or a bundle spanning several works.
+
+\paragraph{Language coverage.}
+An inventory of language pairs can conceal uneven representation
+\citep[Sec.~4]{moghe2025}. All 56 ordered pairs occur among short
+records, but only 52 occur among long native units and 55 among
+long bundles. A pair present in both groups need not come from
+the same resource. We quantify that constraint below.
+
+\paragraph{What counts as a long document?}
+Of the long records, 5,172 are full documents, 837 are excerpts,
+2,856 are segments, and 7,117 are bundles. Thus only 32.4\% have
+full-document provenance. Every one of those documents is a
+MultiEURLEX act. Calling all 8,865 native units documents would
+also count 2,850 individual CX sections.
+
+MultiEURLEX and CX account for 8,850 of 8,865 long native units
+(99.8\%). By contrast, all 1,531 long UN records and all 516 long
+DocHPLT records are bundles. Only 867 of 7,117 long bundles (12.2\%)
+have a single nonmissing work key across all members. This includes
+197 of 204 Par3 bundles but only 646 of 3,150 CX bundles. Key
+granularity differs by resource; absence of a shared key is not
+proof that two passages are unrelated.
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{lrrrrrrr}
+\toprule
+& Short & \multicolumn{2}{c}{Medium} & \multicolumn{2}{c}{Long}
+& \multicolumn{2}{c}{Long on both sides}\\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}
+Resource & Native & Native & Bundle & Native & Bundle & Native & Bundle\\
+\midrule
+MultiEURLEX & 2,000 & 6,000 & 0 & 6,000 & 0 & 5,985 & 0\\
+Wikimedia CX & 2,000 & 6,000 & 0 & 2,850 & 3,150 & 1,630 & 2,836\\
+UN Parallel Corpus & 2,000 & 72 & 6 & 0 & 1,531 & 0 & 1,329\\
+SciELO & 2,000 & 12 & 2 & 4 & 1,070 & 0 & 1,070\\
+OPUS-100 & 2,000 & 29 & 3 & 2 & 646 & 1 & 635\\
+DocHPLT & 2,000 & 44 & 0 & 0 & 516 & 0 & 300\\
+Par3 & 2,000 & 482 & 2 & 9 & 204 & 5 & 190\\
+\midrule
+Total & 14,000 & 12,639 & 13 & 8,865 & 7,117 & 7,621 & 6,360\\
+\bottomrule
+\end{tabular}
+\caption{Selected bilingual records, not scanned observations. Short records are always native.
+The last two columns are subsets of the long columns, not additional records.
+Zeros describe this selection, not the upstream resources.}
+\label{tab:inventory}
+\end{table*}
+
+\section{Comparing Native Units and Bundles}
+
+\subsection{Audit design}
+
+\paragraph{Two definitions of long.}
+Our primary population has $L>2{,}048$. For a sensitivity analysis
+we require $\min(x,y)>2{,}048$ within the same selected population.
+This tests whether both sides offer a long input. It does not
+simulate rerunning selection under a different quota policy.
+
+\paragraph{Matching capacity.}
+We ask how many distinct comparisons can pair one native unit with
+one bundle, with neither record used twice. A matching rule partitions
+records into cells $c$. If $N_c$ and $B_c$ are their native and
+bundle counts, the maximum number is
+\begin{equation}
+ M = \sum_c \min(N_c,B_c).
+ \label{eq:capacity}
+\end{equation}
+Every comparison consumes one record of each type. Within each
+cell any member of the smaller group can be paired with a distinct
+member of the larger, so the bound is attainable for these constraints.
+Additional requirements, such as independent works or similar topics,
+can only reduce it.
+
+We first match on resource, then add ordered language pair. For
+length we use $b_w(z)=\lfloor(z-1)/w\rfloor$. Our main rule adds
+both $b_{512}(x)$ and $b_{512}(y)$ in their original order.
+For comparison, we also match only the longer side, or both lengths
+sorted from shorter to longer. Sorting treats a long first side and
+a long second side as interchangeable. The ordered rule does not.
+The bins are exact matching constraints, not exact token equality.
+
+\paragraph{A reference distribution for sparse cells.}
+Even unrelated provenance labels can yield few matches if most cells
+are small. We therefore fix the observed length vectors and the
+number of bundles in each resource--language-pair stratum and
+randomly reassign the labels within that stratum. This preserves
+source imbalance and cell occupancy. It removes the within-stratum
+association between provenance and length.
+
+For a stratum of size $n$ with $b$ bundles and a cell of size $t$,
+the shuffled bundle count $K$ follows a hypergeometric distribution
+with parameters $(n,b,t)$. The cell contributes
+$\mathbb{E}[\min(K,t-K)]$ to the expected capacity. We sum these
+expectations and also perform 1,000 shuffles to describe variation.
+This is a diagnostic reference, not a test for random assignment:
+the construction policy deliberately uses length, and records can
+share works.
+
+\subsection{A similar length tail hides asymmetric inputs}
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lrr}
+\toprule
+Long records & Native & Bundle\\
+\midrule
+25th percentile of $L$ & 3,124 & 2,726\\
+Median of $L$ & 3,897 & 3,728\\
+75th percentile of $L$ & 5,511 & 5,314\\
+$L>4{,}096$ & 4,066 & 3,271\\
+$L>6{,}144$ & 1,599 & 1,594\\
+\bottomrule
+\end{tabular}
+\caption{Longer-side token counts (nearest-rank quantiles) and
+numbers of records beyond two thresholds.}
+\label{tab:length}
+\end{table}
+
+The fraction above 4,096 tokens is 45.9\% for native units and
+46.0\% for bundles (Table~\ref{tab:length}). These similar marginal
+rates conceal differences between the two sides. Requiring both
+sides to exceed 2,048 removes 2,001 records (12.5\%), leaving
+7,621 native units and 6,360 bundles.
+
+The two-sided criterion retains 5,985 of 6,000 long native
+MultiEURLEX records, 1,630 of 2,850 native CX sections (57.2\%),
+and 2,836 of 3,150 CX bundles (90.0\%). Thus changing the length
+definition alone changes the composition of a within-CX comparison.
+
+\subsection{How many comparisons remain?}
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lrr}
+\toprule
+Matching rule & Either & Both\\
+\midrule
+No constraints & 7,117 & 6,360\\
+Resource & 2,865 & 1,636\\
+Resource and pair & 1,544 & 992\\
+\quad + longer side & 947 & 542\\
+\quad + sorted sides & 524 & 407\\
+\quad + ordered sides & \textbf{418} & \textbf{346}\\
+\midrule
+Ordered, width 256 & 291 & 246\\
+Ordered, width 1,024 & 692 & 555\\
+\bottomrule
+\end{tabular}
+\caption{Maximum disjoint native--bundle comparisons. Either and
+Both specify which sides must exceed 2,048 tokens. Indented rules
+each add a different 512-token length constraint to resource and
+ordered language pair.}
+\label{tab:matches}
+\end{table}
+
+Matching by resource reduces capacity from 7,117 to 2,865
+(Table~\ref{tab:matches}). CX supplies 2,850 of those comparisons;
+MultiEURLEX has no long bundles. Requiring the same ordered
+language pair leaves 1,544. Matching the longer side leaves 947,
+matching both lengths without orientation leaves 524, and preserving
+orientation leaves 418, of which 415 are CX. This concentration
+persists under two-sided eligibility (343 of 346) and with
+1,024-token bins (688 of 692).
+
+For the main 512-token ordered rule, the hypergeometric expectation
+is 1,244.2 matches. The mean over 1,000 shuffles is 1,244.7, with
+empirical 2.5th and 97.5th percentiles of 1,217 and 1,272.
+The observed 418 is about one third of the expectation. Sparse cells
+and the fixed resource--language mix therefore do not by themselves
+account for the low capacity. Within those strata, the lengths
+occupied by native units and bundles differ substantially.
+
+No resource supplies both full documents and bundles at long
+lengths. A difference in their average scores could therefore
+reflect resource choice rather than continuity. Even the broader
+native--bundle comparison is almost entirely a test on CX.
+
+\section{Coverage and Contrastive Evaluation}
+
+\paragraph{External coverage.}
+WMT24++ provides post-edited segments with document identifiers
+\citep{deutsch2025}. Across ten English-source locales, excluding
+flagged sources and canaries left 9,600 segments. We joined these
+within locale, domain and document ID and retokenized both sides.
+None of the 1,700 groups exceeded 1,869 tokens. Across the seven
+corresponding language pairs, the median share above 2,048 tokens
+on both sides was 27.3\% for GLASS native units and 96.2\% for
+bundles. This reflects deliberate length selection, not better
+translations or more complete documents.
+
+\paragraph{Perturbation yield.}
+Following ACES \citep{moghe2025}, we separate generation methods.
+For 32,234 selected originals we composed target edits in distinct
+sentences, including deletions, number changes and entity swaps.
+We also assigned one round-trip translation (RTT) slot per
+original, using multiple pivots or a low-resource pivot to rewrite
+selected sentences. We retained 75,903 variants. No eligible prose
+was found for 5,923 originals; the 40-hour cap left 21,219 RTT
+slots unattempted. Slots therefore do not measure attempts.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lrrr}\toprule
+Method & Slots & Kept & Per 1k\\\midrule
+Sparse & 32,234 & 26,216 & 0.50\\
+Medium & 32,234 & 24,288 & 1.40\\
+Heavy & 32,234 & 19,789 & 2.22\\
+Multi-hop & 16,112 & 2,184 & 0.77\\
+Low-resource & 16,122 & 3,426 & 0.91\\
+\bottomrule\end{tabular}
+\caption{Generation yield. The last column divides total rule
+operations (first three rows) or replaced sentences (RTT) by
+thousands of original target tokens for retained variants.}
+\end{table}
+
+\paragraph{Matched calibration.}
+We selected 360 distinct training work groups across seven
+resources and 53 ordered language pairs. For 120 originals we
+retained all three rule strengths; each round-trip method used
+120 further originals. Each method covers 20 short, 40 medium
+and 60 long inputs. We prioritized underrepresented resources
+and directions within each cell; the resulting 600 comparisons
+(216 involving bundles) are not a population sample.
+
+Rule operation counts increased strictly in all 120 matched
+triples, averaging 1.55, 3.57 and 5.48 operations per 1,000
+original target tokens, respectively (mean of individual rates).
+This verifies the intended edit schedule, not worsening quality.
+For blind automated MQM we present GPT-6 Luna with the source
+and one target at a time, replacing detected contact details
+with consistent aliases and hiding edit metadata. We subtract
+the original penalty from the variant penalty and report the
+difference per 1,000 original target tokens. Minor, major and critical errors
+cost 1, 5 and 25 points (minor punctuation: 0.1).
+\InputIfFileExists{matched-results.tex}{}{Automated judgments are pending.}
+
+\paragraph{Shortcut controls.}
+Contrastive performance need not transfer to natural outputs
+\citep{vamvas2021}. Among 2,693 held-out comparisons, choosing
+the target whose token count was closer to the source in ratio
+identified 1,640 originals (60.9\%), favored 821 variants and
+tied on 232 \citep{deutsch2023}. Preferring a smaller fraction of
+repeated character eight-grams identified 1,460 originals
+(54.2\%; 136 ties). The length rule favored originals for
+489 of 633 heavy variants but only 76 of 252 RTT variants.
+Thus the cue even reverses direction across methods. It does
+not establish which translation a human would prefer.
+
+\paragraph{Metric comparison.}
+We score all 600 variants against their unchanged full targets
+with SacreBLEU and chrF++ \citep{post2018,popovic2017}.
+Mean BLEU distances ($100-$score) are 12.80, 4.57 and 1.88
+for short, medium and long inputs; chrF++ distances are 8.92,
+2.64 and 0.86. These measure edit footprint, not quality against
+an independent reference. The strata differ in document and edit
+mix, so the trend does not isolate a causal length effect.
+On the 318 valid automated MQM pairs, AUROC for higher-penalty
+variants versus ties or improvements is 0.573 for BLEU distance
+and 0.511 for chrF++ distance.
+
+For reference-free MetricX-24 \citep{juraska2024metricx}, we
+use variant minus original penalty and require both prompted
+source--target inputs to fit within 1,536 model tokens without
+truncation. This leaves 100/100 short, 95/200 medium and 0/300
+long pairs. Windowed scoring such as SLIDE \citep{raunak2023}
+is a separate evaluation, not tested here.
+
+\paragraph{Human validation.}
+A sample stratified by resource, pair, tier and origin
+\citep{kreutzer2022} is needed to assess alignment. Bilingual
+reviewers should see the source in context \citep{freitag2021}
+and compare randomized, blinded alternatives, allowing ties
+and unjudgeable cases. A round trip may preserve meaning, and a
+rule can repair an existing error.
+
+\section{Conclusion}
+
+Of 15,982 long bilingual records in GLASS, 5,172 are full documents.
+The distinction is consequential even when aggregate length tails
+look similar: only 418 native--bundle comparisons survive matching
+on resource, ordered language pair, and both length bins. We
+recommend reporting both the number of records that meet a length
+threshold and the number that support the intended comparison.
+
+\section*{Limitations}
+
+The quota and native-first policy can separate the length distributions;
+these results do not estimate upstream prevalence. Tokenization affects
+eligibility, and matching does not control topic, style, or translation
+process. Disjoint records can share works, and variants can share
+originals. The shuffle range is not a population confidence interval.
+No manual review established alignment, human editing, adequacy,
+or discourse coherence.
+
+\section*{Ethics and Data Availability}
+
+We report aggregate statistics and no source passages. We credit
+the resource creators and contributors, including Wikimedia editors
+and translators. Access to a dataset does not grant permission to
+redistribute every underlying work. In particular, the CX text dumps
+alone do not provide a complete page and revision attribution chain.
+The SciELO mirror lists its license as unknown. Literary translations
+may have different rights from their source works. We make no
+blanket license claim and do not distribute the assembled text.
+Any release requires a source-specific rights, attribution, and
+privacy review. The analysis script requires authorized access to
+the exact snapshot; the published counts alone cannot reconstruct it.
+
+\bibliography{references}
+
+\ifdefined\GLASSappendix
+\clearpage
+\appendix
+\section{Snapshot and Reproduction Details}
+\label{sec:reproduction}
+
+We identify the source snapshots separately from the assembled
+artifact. The same upstream resource can appear in multiple mirrors,
+and a repository revision can contain more files than are scanned.
+
+\begin{table}[ht]
+\centering\footnotesize
+\begin{tabular}{@{}l@{}}
+\toprule
+Hugging Face repository and revision\\
+\midrule
+\texttt{coastalcph/multi\_eurlex}\\
+\texttt{d0318b7f68f43f7d77797437ce172d899254cd0f}\\[3pt]
+\texttt{cdomingoenrich/par3-source-target}\\
+\texttt{2112992a9e83e304fa6fc872a876c0cefcea8b20}\\[3pt]
+\texttt{HPLT/DocHPLT}\\
+\texttt{76a591ec3c014d0ac4193a3cbdfc12689616a8d3}\\[3pt]
+\texttt{Helsinki-NLP/un\_pc}\\
+\texttt{99a0348ce711ec6b30d5f18d70c0d30c971011c7}\\[3pt]
+\texttt{community-datasets/scielo}\\
+\texttt{b75af86290cdd8b54d582e11c2f388a1055686a0}\\[3pt]
+\texttt{Helsinki-NLP/opus-100}\\
+\texttt{805090dc28bf78897da9641cdf08b61287580df9}\\[3pt]
+\texttt{google/wmt24pp} (holdout only)\\
+\texttt{fd7405c06494bc66a57b25f55d217a72f96e60dc}\\
+\bottomrule
+\end{tabular}
+\caption{Pinned dataset distributions, distinct from the original
+publications cited in Section~\ref{sec:construction}. CX uses the
+Wikimedia text dump of 25 December 2026 rather than a repository mirror.}
+\label{tab:pins}
+\end{table}
+
+Table~\ref{tab:pins} identifies the distributions. The original
+inventory specifies the subset of files within each revision.
+The parser used PyArrow 27.0.0. The tokenizer was
+\texttt{FacebookAI/xlm-roberta-large} with
+\texttt{tokenizers} 0.22.2, at revision:
+\begin{flushleft}\footnotesize\ttfamily
+c23d21b0620b635a76227c604d44e43a9f0ee389
+\end{flushleft}
+
+The companion script \texttt{audit.py} reads the manifest and JSON
+lines, verifies their SHA-256 digests, checks identity counts and
+tier boundaries, and computes the tables. It uses Python 3.12,
+seed 13, sorted strata, and the stored row order within a stratum.
+For each draw it samples positions for the minority label without
+replacement. Swapping label names does not change
+Equation~\ref{eq:capacity}. Quantiles use the nearest-rank convention.
+
+\paragraph{Snapshot identifiers.}
+The following SHA-256 digests identify the build manifest and
+selected rows, respectively. Concatenate the two lines of each
+digest without whitespace.
+\begin{quote}\footnotesize\ttfamily
+7e9dbf0370d771baf9237897ada2028c\\
+6f87584a52401a72aa0ee5b3ae4afd94\\[3pt]
+a729dd65524f54e73ac86d9f4bb71038\\
+04bb0d16a3476cb7a0644a8438a332c2
+\end{quote}
+
+\section{Worked Matching Example}
+
+Consider a hypothetical stratum containing two native units and two
+bundles. Both native units have lengths $(3{,}100,2{,}100)$ and both
+bundles have lengths $(2{,}100,3{,}100)$. All four records meet the
+two-sided length criterion. Matching the longer side or sorting both
+lengths admits two comparisons. Matching the two ordered lengths at
+width 512 admits none: the occupied cells are $(6,4)$ for native
+units and $(4,6)$ for bundles.
+
+For a cell with $t$ records in a stratum of size $n$ containing
+$b$ bundles, we compute its reference expectation as
+\begin{equation}
+\sum_{k=0}^{t} \min(k,t-k)
+\frac{\binom{b}{k}\binom{n-b}{t-k}}{\binom{n}{t}},
+\end{equation}
+where infeasible binomial coefficients are zero. In the example,
+each cell contributes $2/3$ of a match in expectation. Linearity
+of expectation suffices even though the two cell counts are
+dependent. This calculation separates the effect of small cells
+from that of which records occupy them.
+\fi
+\end{document}

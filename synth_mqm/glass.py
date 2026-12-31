@@ -14,7 +14,7 @@ from uuid import uuid4
 from . import pairwise_token_base as base
 from . import pairwise_wikimedia as cx
 from .glass_mqm import plan_mqm
-from .glass_rtt import run_rtt
+from .glass_rtt import budget_limits, run_rtt
 from .glass_rules import generate_rules
 from .pairwise_adapters import round_robin
 from .pairwise_final_leakage import _content, work_aliases
@@ -27,7 +27,7 @@ def read_config(path):
     config = cx._load(path.read_bytes())
     sample, splits = config["sampling"], config["splits"]
     rules, rtt, mqm = config["rule_perturbation"], config["rtt_perturbation"], config["mqm"]
-    if (config["name"] != "glass-v1" or config["base"]["contract"] != base.CONTRACT
+    if (config["name"] not in {"glass-v1", "glass-v2"} or config["base"]["contract"] != base.CONTRACT
             or config["base"]["require_verified_base"] is not True
             or config["llm_perturbation"]["enabled"] is not False or config["better"]["enabled"] is not False
             or sample["sources"] != "all" or sample["language_pairs"] != "from_base"
@@ -38,11 +38,12 @@ def read_config(path):
             or any(not 0 < splits[k] < 1 for k in ("train", "validation", "test"))
             or abs(sum(splits[k] for k in ("train", "validation", "test")) - 1) > 1e-9):
         raise StageError("invalid GLASS sampling, split or offline policy")
+    budget_limits(config)
     if (not rules["enabled"] or not rules["record_error_spans"] or not rules["reject_duplicate_candidates"]
             or rules["candidates_per_pair"] != 3 or rtt["provider"] != "argos"
             or set(rtt["types"]) != {"multi_hop", "low_resource"} or rtt["max_candidates_per_pair"] != 1
             or rtt["types"]["multi_hop"]["hops"] != [3, 4] or rtt["types"]["low_resource"]["hops"] != [1]
-            or not 0 < rtt["budget_seconds"] <= 72000 or not 0 <= rtt["target_candidates"] <= sample["target_pairs"]
+            or not 0 <= rtt["target_candidates"] <= sample["target_pairs"]
             or mqm["source"] != "multi_eurlex" or mqm["split"] != "train" or mqm["allow_bundles"]
             or mqm["quotas"] != {"short": 100, "medium": 200, "long": 300}
             or sum(mqm["candidate_quotas"].values()) != 600 or not mqm["require_approval"]
@@ -179,6 +180,26 @@ def _write(path, values):
     return {"file": path.name, "sha256": digest.hexdigest(), "bytes": size, "rows": count}
 
 
+def _triplets(pool):
+    with pool.open("rb") as source:
+        for line in source:
+            group = cx._load(line)
+            row = group["base"]
+            left, right = row["sides"]
+            for candidate in group["candidates"]:
+                if candidate["status"] != "ok":
+                    continue
+                yield {
+                    "pair_id": row["id"], "group_id": row["group_id"], "split": row["split"],
+                    "source": row["source"], "pair": row["pair"], "tier": row["tier"],
+                    "source_text": left["text"], "original_text": right["text"],
+                    "candidate_text": candidate["text"], "method": candidate["method"],
+                    "positive_status": row["positive_status"], "status": "provisional",
+                    "label_status": candidate.get("label_status", "synthetic_rule"),
+                    "preference_eligible": False,
+                }
+
+
 def run(config_path, base_path, receipt, out, packages=None):
     config = read_config(config_path)
     path, counter = _inputs(config, base_path, receipt)
@@ -283,6 +304,13 @@ def run(config_path, base_path, receipt, out, packages=None):
                        for t, n in config["sampling"]["tiers"].items()},
         "outcomes": {f"{method}:{reason}": n for (method, reason), n in outcomes.items()},
     }
+    if config["name"] == "glass-v2":
+        triplets = _write(out / "triplets.jsonl", _triplets(out / "groups.jsonl"))
+        if triplets["rows"] != sum(n for (_, status), n in outcomes.items() if status == "ok"):
+            raise StageError("GLASS triplet count differs from successful outcomes")
+        if not triplets["rows"]:
+            raise StageError("GLASS v2 produced no triplets")
+        manifest["triplets"] = triplets
     return _write(out / "manifest.json", [manifest])
 
 

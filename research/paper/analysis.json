@@ -1,0 +1,32 @@
+{
+  "run_dir": "data/token-base-private",
+  "base": "output/glass-v2-base",
+  "base_sha256": "7e9dbf0370d771baf9237897ada2028c6f87584a52401a72aa0ee5b3ae4afd94",
+  "verification": "glass-v2-verify-receipt.json",
+  "generation": "output/glass-v2-triplets",
+  "receipt": "glass-v2-triplet-receipt.json",
+  "base_config": "glass-v2-base.json",
+  "out": "analysis-v1",
+  "sections": ["corpus", "perturbations", "shortcuts", "wmt24pp", "mqm"],
+  "shortcut_split": "test",
+  "mqm_validation": {
+    "generation_sha256": "6c04be3863eeade6fa647fd0371f66f24c8566bbfd9feb0ce87e92569564a571",
+    "out": "matched-mqm-v1",
+    "seed": 20261231,
+    "per_method": {"short": 20, "medium": 40, "long": 60},
+    "max_cost_usd": 8
+  },
+  "mqm_benchmark": {
+    "mode": "prepare",
+    "sample_sha256": "e677ce4ca580dafdb028c7c78633f8db84b77b9590c4ebad752e8471548edcdc",
+    "out": "matched-mqm-redacted-v1",
+    "reservation_state_dir": "mqm-reservations",
+    "approved_plan_sha256": null,
+    "bootstrap_replicates": 2000
+  },
+  "metric_comparison": {
+    "out": "metric-comparison-v1",
+    "metricx": null
+  },
+  "formats": ["json", "csv", "tex"]
+}

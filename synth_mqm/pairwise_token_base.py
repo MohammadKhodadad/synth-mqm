@@ -276,7 +276,7 @@ def _implementation(v2):
             for name in names}
 
 
-def _plan(config, config_sha, out, counter, tokenizer, *, checkpoint=None, resume=False):
+def _plan(config, config_sha, out, counter, tokenizer, *, checkpoint=None, resume=False, reselect=False):
     v2 = "packing_targets" in config["selection"]
     implementation = _implementation(v2)
     _progress("verify_inputs")
@@ -286,6 +286,8 @@ def _plan(config, config_sha, out, counter, tokenizer, *, checkpoint=None, resum
     pair_counts = _ordered_pair_counts(files, wiki[0])
     cx_receipt, scans = cx.Receipts(), []
     binding = fingerprint((config_sha, implementation, raw_pins, tokenizer, version("pyarrow")))
+    ingestion = {k: v for k, v in config.items() if k not in {"out", "selection"}}
+    index_binding = fingerprint((ingestion, v2, implementation, raw_pins, tokenizer, version("pyarrow")))
     with leakage_graph(out, checkpoint=checkpoint, resume=resume) as graph:
         db = graph.db
         held = {}
@@ -295,7 +297,8 @@ def _plan(config, config_sha, out, counter, tokenizer, *, checkpoint=None, resum
 
         def save():
             if checkpoint:
-                state = {"binding": binding, "held": held, "receipts": receipts, "lanes": pair_counts,
+                state = {"binding": binding, "index_binding": index_binding,
+                         "held": held, "receipts": receipts, "lanes": pair_counts,
                          "wiki": wiki_report, "scans": scans, "completed": completed, "indexed": indexed}
                 db.execute("INSERT OR REPLACE INTO progress VALUES (1,?)", (encode(state),))
                 db.commit()
@@ -307,7 +310,10 @@ def _plan(config, config_sha, out, counter, tokenizer, *, checkpoint=None, resum
             if not saved:
                 raise StageError("missing ingestion checkpoint")
             state = cx._load(saved[0])
-            if state["binding"] != binding:
+            if reselect:
+                if not state["indexed"] or state.get("index_binding") != index_binding:
+                    raise StageError("incompatible token Base selection index")
+            elif state["binding"] != binding:
                 raise StageError("checkpoint inputs, config, implementation or environment changed")
             for path, pin in wiki[1]:
                 with path.open("rb") as src:
@@ -499,9 +505,20 @@ def _encoded_rows(rows):
     return ((row, (encode(row) + "\n").encode()) for row in rows)
 
 
-def _run(config_path, action, manifest_sha=None, *, resume=False):
+def _run(config_path, action, manifest_sha=None, *, resume=False, keep_index=False, reuse_index=None):
     config, config_sha = config_settings(config_path)
     out = Path(config["out"])
+    if (keep_index or reuse_index) and "packing_targets" not in config["selection"]:
+        raise StageError("index caching requires v2 packing")
+    if keep_index and (action != "verify" or (out / "selection.sqlite").exists()):
+        raise StageError("only a fresh successful verification can publish an index")
+    if reuse_index:
+        if action != "build" or resume or reuse_index.name != "selection.sqlite" or reuse_index.is_symlink():
+            raise StageError("reuse requires a fresh build and a verified selection index")
+        cx.private_workspace(reuse_index.parent)
+        with reuse_index.open("rb") as src:
+            if file_digest(src, "sha256").hexdigest() != reuse_index.with_suffix(".sha256").read_text().strip():
+                raise StageError("selection index digest mismatch")
     counter, tokenizer = tokenizer_input(config)
     expected = None
     if action == "verify":
@@ -526,13 +543,21 @@ def _run(config_path, action, manifest_sha=None, *, resume=False):
     checkpoint = out / f".{action}.sqlite" if "packing_targets" in config["selection"] else None
     if resume and not checkpoint:
         raise StageError("resume requires the v2 packing policy")
-    rows, manifest = _plan(config, config_sha, out, counter, tokenizer, checkpoint=checkpoint, resume=resume)
+    rows, manifest = _plan(config, config_sha, out, counter, tokenizer, checkpoint=reuse_index or checkpoint,
+                           resume=resume or bool(reuse_index), reselect=bool(reuse_index))
     _progress("validate_output", rows=len(rows))
     if expected is not None:
         manifest["output"] = _row_pin(_encoded_rows(rows), counter)
         if (encode(manifest) + "\n").encode() != expected_bytes:
             raise StageError("token Base replay from pinned evidence differs from the artifact or manifest")
-        if checkpoint:
+        if checkpoint and keep_index:
+            with checkpoint.open("rb") as src:
+                digest = file_digest(src, "sha256").hexdigest()
+            with _private_open(out / "selection.sha256") as dest:
+                dest.write((digest + "\n").encode())
+            checkpoint.replace(out / "selection.sqlite")
+            _sync_directory(out)
+        elif checkpoint:
             checkpoint.unlink()
         return manifest_sha, manifest["output"]
     temp_rows = out / f".{uuid4().hex}.rows"
@@ -551,7 +576,7 @@ def _run(config_path, action, manifest_sha=None, *, resume=False):
     temp_rows.replace(out / ROWS)
     temp_manifest.replace(out / MANIFEST)
     _sync_directory(out)
-    if checkpoint:
+    if checkpoint and not reuse_index:
         checkpoint.unlink()
     return sha256(payload).hexdigest(), manifest["output"]
 
@@ -565,9 +590,13 @@ def main(argv=None):
         command.add_argument("--resume", action="store_true", help="resume this action's matching v2 checkpoint")
         if action == "verify":
             command.add_argument("--manifest-sha256", required=True)
+            command.add_argument("--keep-index", action="store_true", help="retain verified ingestion for reselection")
+        else:
+            command.add_argument("--reuse-index", type=Path, help="reselect from a verified private selection.sqlite")
     args = parser.parse_args(argv)
     try:
-        digest, output = _run(args.config, args.action, getattr(args, "manifest_sha256", None), resume=args.resume)
+        digest, output = _run(args.config, args.action, getattr(args, "manifest_sha256", None), resume=args.resume,
+                              keep_index=getattr(args, "keep_index", False), reuse_index=getattr(args, "reuse_index", None))
     except (ImportError, KeyError, OSError, RuntimeError, StageError, TypeError, ValueError, sqlite3.Error) as exc:
         import traceback
         frame = traceback.extract_tb(exc.__traceback__)[-1]

@@ -1,6 +1,6 @@
 # synth-mqm
 
-`synth-mqm` builds long-document translation datasets. The two active configurations are the [seven-source token Base](configs/pairwise/pairwise-token-base-v1.json) ([runbook](research/pairwise-token-base-v1-usage.md)) and [offline GLASS v1 generation](configs/pairwise/glass-v1.json).
+`synth-mqm` builds long-document translation datasets. For GLASS v2 use the [expanded seven-source Base](configs/pairwise/pairwise-token-base-v2.json) ([runbook](research/pairwise-token-base-v1-usage.md)) and [offline GLASS v2 generation](configs/pairwise/glass-v2.json). The [original Base profile](configs/pairwise/pairwise-token-base-v1.json) and [GLASS v1](configs/pairwise/glass-v1.json) remain available.
 
 The legacy Wikimedia Content Translation (CX) runner has separate rules:
 
@@ -64,10 +64,11 @@ not call models, reuse an older base, or assert article-level license or revisio
 dump rows. See the [token-base runbook](research/pairwise-token-base-v1-usage.md) for Hetzner build and
 replay verification.
 
-## GLASS v1 downstream configuration
+## GLASS downstream configuration
 
-[GLASS v1](configs/pairwise/glass-v1.json) uses a separate offline runner. After independent
-Base approval, set `base.manifest` and `base.manifest_sha256` in a private config copy.
+Both versions use a separate offline runner. After successful replay,
+set `base.manifest` and `base.manifest_sha256` in a private config copy.
+Outputs remain provisional and private pending independent review.
 Use the exact build config and the successful `verify` command's JSON stdout:
 
 ```sh
@@ -80,15 +81,173 @@ The runner writes `groups.jsonl` (assumed originals, split, group and candidate 
 `mqm-plan.json` (offline estimates only) and `manifest.json` (hashes and achieved counts).
 Rerun unchanged to resume interrupted generation. Review shortfalls and blocked plans before use.
 
-The target is 18,000 pairs across all available directions, split by work before perturbation.
-Request one rule candidate per strength per pair (54,000 total) and up to 6,000 local RTT
-candidates in 20 hours. RTT variants are not verified preferences. No LLM generates candidates.
+V2 targets 36,000 originals (3,600 short, 14,400 medium, 18,000 long) across available
+directions, split by work before perturbation. Three strengths give up to 108,000 rule slots,
+plus up to 12,000 local RTT candidates in 40 hours. V1 targets half these quantities and time.
+Neither profile fills missing tiers from other tiers. No LLM generates candidates.
+
+V2 also exports `triplets.jsonl`: one source, assumed original and successful candidate per
+row. Join `pair_id` and `method` back to `groups.jsonl` for provenance, spans and audit details.
+These are not approved preferences. Missing Argos assets restrict usable lanes and pivots;
+check the `argos` progress events and reported outcomes.
 
 Only blind MQM uses the four English–MultiEURLEX lanes (DE, ES, FR, PT). Select 100 short,
 200 medium and 300 long genuine MultiEURLEX training pairs **in total**, not per language.
 The candidate quotas partition those same 600 groups. Score the original and one variant
 per group. Report shortfalls without substituting other sources, splits or tiers.
 Paid judging requires a pricing check against the $5 cap and explicit approval.
+
+### Config-driven paper analysis
+
+After a completed GLASS v2 export, copy [analysis.json](research/paper/analysis.json)
+to a private location. Set `run_dir` to the parent of the receipts and `output/`.
+Paths in this config resolve under `run_dir` unless absolute. Use a fresh `out` name
+for each run. From the repository root:
+
+```powershell
+uv run --offline --no-sync python -m research.paper.analyze --config data\private-analysis.json
+```
+
+The [analysis script](research/paper/analyze.py) checks the pinned Base, replay receipt
+and, for candidate sections, final generation receipt and artifact digests. The single
+command runs all selected sections, including MQM. The supplied config selects
+`prepare` for the contact-redacted plan. `--offline` controls uv, not the judge.
+Only `live` with a matching `--approve-plan` can submit paid requests.
+Keep inputs immutable. Outputs are aggregate counts, not corpus text. Select `json`,
+`csv` and/or `tex` in `formats`. `inputs.json` records snapshot and analysis digests.
+
+Choose `sections` independently:
+
+- `mqm`: run `mqm_benchmark.mode` after the other analyses pass their checks.
+  `prepare` records the plan receipt in `inputs.json`, not scores. `report` and
+  `live` include completed aggregate MQM results in the selected formats.
+  If contact redaction cannot safely preserve a comparison, the combined
+  command saves the offline sections, marks MQM blocked in `inputs.json` and
+  exits nonzero without submitting requests.
+  Keep the private MQM output and reservation directories unchanged across modes.
+  Set `sections` to `["mqm"]` to resume only that stage without a fresh analysis directory.
+- `corpus`: source, ordered pair, tier, origin, and longer-side nearest-rank quantiles.
+  `native-share.tex` is a proportional bar chart. The separate [audit.py](research/paper/audit.py)
+  reproduces the manuscript's matching and shuffle analysis.
+- `perturbations`: slots, successes, unfilled reasons (including budget stops), operations,
+  split coverage and intensity. `yield.tex` divides total rule edits or RTT sentence
+  replacements by original target tokens in successful variants, times 1,000.
+  Slots include unattempted assignments. Do not equate edits with severity.
+- `shortcuts`: on `shortcut_split` (default `test`), prefer the smaller max/min
+  source-target token ratio or smaller repeated character 8-gram fraction after case
+  folding and whitespace normalization. Shorter strings without 8-grams score zero.
+  `shortcuts.tex` pools candidate votes by tier, with ties separate. These are
+  original-identification counts, not human preference accuracy.
+- `wmt24pp`: requires the unchanged run Base config, local pinned WMT files and
+  tokenizer. The [WMT24++ schema](https://huggingface.co/datasets/google/wmt24pp)
+  identifies the post-edit as `target`. Exclude bad sources and canaries, then count
+  segments and re-tokenize blank-line joins by locale, domain and document ID in
+  file order. Keep these groups separate from complete documents. Report locale-level
+  counts including lengths over 8,192; `comparison.tex` takes median percentages
+  across locales within each English-first pair, then across represented pairs per unit.
+  The holdout is never added to GLASS or used to choose thresholds.
+
+The compact [manuscript](research/paper/main.tex) reports the verified offline
+results directly. `matched-results.tex` is reserved for the independently checked
+MQM summary; without it the paper marks judgments pending. Enable `GLASSappendix`
+separately for reproducibility details.
+
+For the separate matched calibration preflight, use the same private config:
+
+```powershell
+uv run --offline --no-sync python -m research.paper.matched_mqm --config data\private-analysis.json
+```
+
+`mqm_validation` pins the final generation receipt and specifies a fresh private
+destination, seed, per-method tier counts and reservation cap. The offline planner
+selects complete rule triples and separate RTT arms from train, without reusing
+work groups. It prioritizes scarce cells, then balances sources and directions
+where possible. `sample.json` holds private identifiers and blind request hashes;
+`report.json` records support, exclusions, shortfalls, edit rates, estimated
+reservation and disclosure blockers. This does not authorize external processing,
+submit requests, alter the original legal-only plan, or produce MQM scores.
+
+#### Matched automated MQM benchmark
+
+The [benchmark runner](research/paper/mqm_benchmark.py) reads `mqm_validation`
+and `mqm_benchmark` from the same private config. The standalone command below
+is optional. The frozen design is **five methods x 120 comparisons** (20 short,
+40 medium, 60 long each). Sparse, medium and heavy share 120 originals; the two
+RTT methods each have 120 other originals. This gives 360 originals plus 600
+variants, or 960 blind judgments. The existing sample is not resampled.
+
+After verifying the frozen sample, the benchmark replaces recognizable email
+addresses and international phone numbers in the source, original and variants
+with consistent per-group aliases (`contact1@example.invalid`, `[PHONE_1]`).
+This does not modify the corpus. Rule spans are shifted to match the judge's
+text; rates still use original target token counts. An unresolved address marker,
+an overlapping rule edit, or a collision between redacted requests stops the
+plan before submission. Pattern matching is not full anonymization or rights
+verification. Only use material permitted for external processing.
+
+```powershell
+uv run --offline --no-sync python -m research.paper.mqm_benchmark --config data\private-analysis.json
+```
+
+- `prepare`: offline. Point `run_dir` at the private run root. Use the
+  original pinned sample, or reproduce it if absent. Verify the export, assignments,
+  request hashes and full reservation against the $8 ceiling. Keep the returned
+  plan digest, private output and separate reservation directory together across
+  resumes. The redacted plan recalculates request hashes and cost; the old
+  unredacted approval is invalid. Preserve the old ledger and reconcile any
+  existing charges before changing plans. Never create another ledger to retry a paid run.
+- `live`: paid OpenAI Responses requests using `OPENAI_API_KEY` from the environment.
+  `--offline` controls uv only. Requires `approved_plan_sha256` and the same
+  redacted plan digest as `--approve-plan`. Never transmit metadata
+  about the perturbation to the judge. Resume with the same config and plan;
+  pending or ambiguous reservations require reconciliation, not resubmission.
+- `report`: offline replay of the prepared ledger. Both scoring and replay write
+  private `comparisons.json`, `results.json`, `summary.csv` and `calibration.tex`.
+  Incomplete judgments produce a nonzero exit and remain unscored, never zero.
+  W/T/B denote variant worse/tied/better. Delta is variant minus original MQM
+  penalty per 1,000 original target tokens. The method-level 95% percentile
+  bootstrap resamples distinct works. Strict ordering requires the original and
+  all three variants to score. Nonempty rule span overlaps are associations,
+  not adjudicated errors. Estimates from observed usage are not provider invoices.
+
+#### Offline metric comparison
+
+After automated MQM has stopped and its ledger is closed, reuse the same
+private configuration, pointing `mqm_benchmark.out` at the scored redacted plan:
+
+```powershell
+uv run --no-sync --with "sacrebleu[ja]==2.5.1" python -m research.paper.metrics --config data\private-analysis.json
+```
+
+The [metric runner](research/paper/metrics.py) uses the exact text sent to MQM.
+It verifies request identities and the judgment ledger, then exports aggregate
+CSV/JSON under `metric_comparison.out`. BLEU (13a, zh or ja-mecab by target
+language) and chrF++ use each whole document pair without truncation. Their
+distances measure departure from the unchanged target, **not translation
+quality**. AUROC uses only valid MQM pairs, contrasting higher penalty against
+ties and improvements. Inspect coverage alongside it; MQM evidence failures
+are counted explicitly and are not retried.
+
+To compare local MetricX-24 QE, provision a pinned checkout of the upstream
+`metricx24` package and its PyTorch/Transformers runtime separately,
+including SentencePiece and protobuf for the mT5 tokenizer. Set
+`metric_comparison.metricx` to an object with `model_dir`, `tokenizer_dir`,
+`model_id` (including revision), `max_input_tokens` and `device`. This path
+never downloads weights or submits text to a service. Scores are variant minus
+original penalty, and the runner abstains if either untruncated source/target
+input exceeds the configured model-token budget. This is direct QE, not
+SLIDE: applying SLIDE would require explicit aligned windows, not sentence
+positions guessed after insertions or deletions. The JSON report includes
+`common_support`, which compares all metrics on exactly the same eligible
+pairs before restricting AUROC to valid MQM judgments.
+
+The paper's QE setup uses upstream MetricX revision
+`fc4978eb064670f7cc33e93ea4f52d38396b8ae6`,
+`google/metricx-24-hybrid-large-v2p6-bfloat16` revision
+`febb720e29a059df2e8af3ffd71dcdc9e0a24910`, and `google/mt5-large`
+tokenizer revision `50b7223e98fcd124b0cabb1ec81bc6324c7df107`. The
+input limit is 1,536 tokenizer tokens for the prompted source and candidate
+together, including the terminal EOS checked before inference.
 
 ## Legacy CX pipeline stages
 

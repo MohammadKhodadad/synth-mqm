@@ -8,13 +8,28 @@ from contextlib import ExitStack, closing
 from pathlib import Path
 from random import Random
 from time import monotonic_ns
+from typing import NamedTuple
 
 from . import rtt_perturb as typed
-from .pairwise_final_pool import NSEC, PoolPolicy, _RttBudget
+from .pairwise_final_pool import MAX_RTT_SECONDS, NSEC, _RttBudget
 from .pairwise_negatives import encode, fingerprint
 from .pairwise_rtt import LocalRtt
-from .pairwise_token_base import BUNDLE, LEGACY_SEPARATOR, SEPARATOR
+from .pairwise_token_base import BUNDLE, LEGACY_SEPARATOR, SEPARATOR, _progress
 from .pairwise_token_lengths import bundle_passages
+
+
+class BudgetLimits(NamedTuple):
+    rtt_budget_seconds: int
+    rtt_lease_seconds: int
+
+
+def budget_limits(config):
+    options = config["rtt_perturbation"]
+    seconds, lease = options["budget_seconds"], options["lease_seconds"]
+    maximum = {"glass-v1": MAX_RTT_SECONDS, "glass-v2": 40 * 3600}.get(config["name"], 0)
+    if type(seconds) is not int or not 0 < seconds <= maximum or type(lease) is not int or not 1 <= lease <= 600:
+        raise ValueError("invalid GLASS RTT budget or lease")
+    return BudgetLimits(seconds, lease)
 
 
 def _plans(options, seed):
@@ -214,7 +229,7 @@ def run_rtt(rows, config, counter, out, packages) -> Path:
     """Resume an identical private cohort; each completed pair has one terminal outcome."""
     options, seed = config["rtt_perturbation"], config["seed"]
     plans = _plans(options, seed)
-    policy = PoolPolicy(rtt_budget_seconds=options["budget_seconds"], rtt_lease_seconds=options["lease_seconds"])
+    limits = budget_limits(config)
     limit = options["target_candidates"] if options["enabled"] else 0
     out.mkdir(parents=True, exist_ok=True)
     path = out / "rtt.jsonl"
@@ -224,7 +239,7 @@ def run_rtt(rows, config, counter, out, packages) -> Path:
         db.execute("CREATE TABLE IF NOT EXISTS outcomes (id TEXT PRIMARY KEY, payload TEXT)")
         order, languages, digest = _schedule(db, rows, seed)
         _bind(db, "run", [digest, config, str(packages.resolve()) if packages else None])
-        budget = _RttBudget(db, policy)
+        budget = _RttBudget(db, limits)
         for entry in options["types"].values():
             languages.update(entry["pivots"])
         languages.discard("en")
@@ -234,7 +249,9 @@ def run_rtt(rows, config, counter, out, packages) -> Path:
         slots = Random(f"glass-rtt:{seed}").choices(keys, weights=weights, k=len(order))
         pipe = None
         generated = 0
-        for key, (kind, tier) in zip(order, slots, strict=True):
+        for i, (key, (kind, tier)) in enumerate(zip(order, slots, strict=True)):
+            if i % 100 == 0:
+                _progress("rtt", completed=i, generated=generated, charged_seconds=budget.charged // NSEC)
             previous = db.execute("SELECT payload FROM outcomes WHERE id=?", (key,)).fetchone()
             if previous:
                 generated += int(json.loads(previous[0])["status"] == "ok")
@@ -257,6 +274,7 @@ def run_rtt(rows, config, counter, out, packages) -> Path:
                     if pipe is None:
                         pipe, identity = _start(stack, packages, languages, deadline)
                         _bind(db, "backend", identity)
+                        _progress("argos", lanes={k: v["status"] for k, v in identity["lanes"].items()})
                     lang = _language(row)
                     if lang != "en" and identity["lanes"][lang]["status"] != "ready":
                         result["reason"] = identity["lanes"][lang]["status"]

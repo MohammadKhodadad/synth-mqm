@@ -7,7 +7,8 @@ and output from the [strict revision importer](pairwise-wikimedia-cx-importer.md
 
 ## Supply pinned inputs
 
-- Start from `configs/pairwise/pairwise-token-base-v1.json`. Paths are relative to the invocation
+- For GLASS v2 start from `configs/pairwise/pairwise-token-base-v2.json`; use
+  `configs/pairwise/pairwise-token-base-v1.json` for the original profile. Paths are relative to the invocation
   directory or absolute. The config pins the original object inventory `inventories/pairwise-v1.json`.
   Provision every listed object beneath `<raw.root>/raw/<repo>/<revision>/<path>`, including the
   pinned WMT24++ and OPUS-100 test objects. The command checks every file's publisher digest and
@@ -38,7 +39,7 @@ paths differ, keeping the SHA-256 pins intact. Use the same config bytes for ver
 
 ```sh
 PY=/root/seven-source-token-base-v1-run/venv/bin/python
-CONFIG=configs/pairwise/pairwise-token-base-v1.json
+CONFIG=configs/pairwise/pairwise-token-base-v2.json
 "$PY" -c 'from pathlib import Path; from synth_mqm.pairwise_wikimedia import private_workspace; private_workspace(Path("data/token-base-private"), create=True)'
 export SQLITE_TMPDIR="$PWD/data/token-base-private"
 "$PY" -m synth_mqm.pairwise_token_base build --config "$CONFIG"
@@ -49,9 +50,9 @@ VERIFY_RECEIPT="$SQLITE_TMPDIR/verify-receipt.json"
 
 ```powershell
 uv run --offline --locked --no-sync python -m synth_mqm.pairwise_token_base build `
-  --config configs\pairwise\pairwise-token-base-v1.json
+  --config configs\pairwise\pairwise-token-base-v2.json
 uv run --offline --locked --no-sync python -m synth_mqm.pairwise_token_base verify `
-  --config configs\pairwise\pairwise-token-base-v1.json --manifest-sha256 REVIEWED_MANIFEST_SHA256
+  --config configs\pairwise\pairwise-token-base-v2.json --manifest-sha256 REVIEWED_MANIFEST_SHA256
 ```
 
 ## Recovery and selection policy
@@ -62,6 +63,13 @@ command with unchanged code, inputs, runtime and config. Never run concurrent wr
 SQLite checkpoints cover holdouts, every 250,000 CX observations, completed CX, each original
 file and the indexed graph. Partial CX recovery restages dumps and skips ingested observations.
 Before the first checkpoint, start a fresh build in a new private directory instead.
+
+Optional: `verify --keep-index` retains the private, potentially large `selection.sqlite`
+and its SHA-256 sidecar after successful replay. For changed selection quotas only, use a
+new output directory and `build --reuse-index PATH_TO_SELECTION_SQLITE`. Keep the index
+and sidecar together. The runner checks the digest, input pins, scan policy, code and runtime.
+Never share an index between simultaneous writers. Verify the new build from raw inputs;
+verification does not use the cached index.
 
 V2 preserves available paragraph breaks, rotates language directions within a source and tier,
 and prioritizes longer fitting rows. Packing prefers one work before mixing works, aiming for
@@ -75,7 +83,8 @@ medium **513–2,048** or long **2,049–8,192**. No truncation. Counts apply be
 sources, including token-aware selection of a released Par3 alternative and aligned legal/web
 joins. Oversized aligned runs split only at eligible aligned boundaries. Released roles and
 direction are preserved; unknown original direction is not inferred. The configured training
-parser limits (default 20,000 rows and 64 sampled row groups per pinned raw object) and the per-source
+parser limits (40,000 rows and 128 sampled row groups per pinned raw object for GLASS v2,
+20,000 and 64 for v1) and the per-source
 surplus pool bound make this a sampled, deterministic rebuild, not exhaustive corpus search.
 Wikimedia and holdout scans are not subject to those training caps. MultiEURLEX dev/test
 lines use a separate 64 MiB limit because a single act includes all translations.
@@ -91,9 +100,10 @@ dumps do not establish article title/revision or row-level license evidence; thi
 does not invent them or clear the material for publication. Dump location and opaque section IDs
 are not page order, so the build does not concatenate them as supposedly contiguous excerpts.
 
-Per source, the default targets are 1,000 short, 3,000 medium and 3,000 long. Selection retains
+Per source, GLASS v2 targets 2,000 short, 6,000 medium and 6,000 long with an 80,000-short
+surplus pool; the original profile targets half those amounts. Selection retains
 genuine long and medium before packing surplus short rows. `selection.max_bundles_per_source`
-sets independent `medium` and `long` caps (2,000 each by default); an unused budget in one tier
+sets independent `medium` and `long` caps (4,000 each in GLASS v2, 2,000 in v1); an unused budget in one tier
 does not carry into the other. Long bundles are packed first from the same bounded surplus pool
 used for medium bundles, so unused medium capacity does not guarantee enough leftover passages
 to meet its target. Reserved shorts are not reused in bundles. Bundles use disjoint short leaves

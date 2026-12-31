@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from test_pairwise_wikimedia import AGGREGATE, RELEASE, _section
 
+from research.paper import analyze, mqm_benchmark
 from synth_mqm import glass
 from synth_mqm import pairwise_token_base as base
 from synth_mqm import pairwise_token_base_inputs as inputs
@@ -53,7 +54,12 @@ def extra_holdout_text(request):
 
 
 @pytest.fixture
-def supplied(tmp_path, monkeypatch, request, extra_holdout_text):
+def literary(request):
+    return getattr(request, "param", "An accepted literary line")
+
+
+@pytest.fixture
+def supplied(tmp_path, monkeypatch, request, extra_holdout_text, literary):
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
     monkeypatch.setattr(base, "tokenizer_input", lambda _: (_count, {"implementation": "deterministic-fixture"}))
@@ -96,7 +102,7 @@ def supplied(tmp_path, monkeypatch, request, extra_holdout_text):
                  "dev.jsonl": [dev], "test.jsonl": [act("test", "protected")]})
     raw("par3", "data/train-00000-of-00001.parquet", langs=["fr", "en"],
         rows=[{"book": "book", "para_id": 3, "source_lang": "fr", "target_lang": "en",
-               "source": "Une phrase du livre", "human_translations": ["An accepted literary line", _words("oversized", 8191)]}])
+               "source": "Une phrase du livre", "human_translations": [literary, _words("oversized", 8191)]}])
     raw("dochplt", "en-ja/train-00000-of-00001.parquet",
         rows=[{"src_doc_id": "left", "tgt_doc_id": "right", "lang_pair": "en-ja",
                "src_doc": {"ids": ["x"], "sentences": ["A contemporary bilingual web page"]},
@@ -116,7 +122,10 @@ def supplied(tmp_path, monkeypatch, request, extra_holdout_text):
         {"translation": opus_pair}, {"translation": {"en": "A legitimate training excerpt", "fr": "Un exemple légitime"}}
     ])
     raw("opus100", "en-fr/test-00000-of-00001.parquet", rows=[{"translation": opus_pair}])
-    raw("wmt24pp", "en-fr_FR.jsonl", jsonl=True, rows=[{"source": wmt_pair["en"], "target": wmt_pair["fr"]}])
+    raw("wmt24pp", "en-fr_FR.jsonl", jsonl=True, rows=[{
+        "source": wmt_pair["en"], "target": wmt_pair["fr"], "lp": "en-fr_FR",
+        "domain": "news", "document_id": "article", "is_bad_source": False,
+    }])
     raw_config = tmp_path / "i.json"
     raw_sha = _json(raw_config, {"stage": "acquire", "sources": list(sources.values())})
 
@@ -184,12 +193,40 @@ def test_v2_checkpoint_resumes_and_replays_without_reusing_partial_output(suppli
         base._run(path, "build", resume=True)
 
 
-def test_glass_consumes_only_verified_base_and_reports_unfilled_quotas(supplied):
+def test_verified_index_reselects_without_reingestion_and_replays(supplied, monkeypatch):
+    config, path, *_ = supplied
+    expanded, _ = config_settings(Path("configs/pairwise/pairwise-token-base-v2.json"))
+    config["selection"] = expanded["selection"]
+    digest, _, _ = _build(supplied)
+    base._run(path, "verify", digest, keep_index=True)
+    index = Path(config["out"]) / "selection.sqlite"
+    config["out"] = str(index.parent.parent / "reselected")
+    config["selection"]["targets"]["short"] = 1
+    _json(path, config)
+    with monkeypatch.context() as patch:
+        patch.setattr(base, "original_rows", lambda *_a, **_k: pytest.fail("already indexed"))
+        digest, output = base._run(path, "build", reuse_index=index)
+    assert base._run(path, "verify", digest) == (digest, output)
+    assert sha256(index.read_bytes()).hexdigest() == index.with_suffix(".sha256").read_text().strip()
+    config["out"] += "-changed"
+    config["raw"]["scan"]["rows_per_file"] += 1
+    _json(path, config)
+    with pytest.raises(StageError, match="incompatible"):
+        base._run(path, "build", reuse_index=index)
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+@pytest.mark.parametrize("literary", [
+    "The committee carefully reviewed the latest annual report on regional employment in 2024. "
+    "Several members raised concerns about the proposed changes to the public transport system. "
+    "They agreed to revisit the matter at their next scheduled meeting in September."
+], indirect=True, ids=["prose"])
+def test_glass_consumes_only_verified_base_and_reports_unfilled_quotas(supplied, version, literary, monkeypatch):
     config, path, *_ = supplied
     config["selection"]["packing_targets"] = {"medium": [768], "long": [2560]}
     digest, manifest, rows = _build(supplied)
     out = Path(config["out"])
-    settings = glass.read_config(Path("configs/pairwise/glass-v1.json"))
+    settings = glass.read_config(Path(f"configs/pairwise/glass-{version}.json"))
     settings["base"].update(manifest=str(out / base.MANIFEST), manifest_sha256=digest)
     settings["rtt_perturbation"]["enabled"] = False
     cfg, receipt = out / "glass.json", out / "receipt.json"
@@ -199,11 +236,108 @@ def test_glass_consumes_only_verified_base_and_reports_unfilled_quotas(supplied)
         glass.run(cfg, path, receipt, out / "groups")
     _, verified = base._run(path, "verify", digest)
     _json(receipt, {"action": "verify", "manifest_sha256": digest, "output": verified})
-    glass.run(cfg, path, receipt, out / "groups")
+    export = glass.run(cfg, path, receipt, out / "groups")
     report = json.loads((out / "groups" / "manifest.json").read_bytes())
     assert report["mqm_blocked"] and report["pool"]["rows"] == len(rows)
-    assert sum(report["shortfalls"].values()) == 18000 - len(rows)
+    assert sum(report["shortfalls"].values()) == settings["sampling"]["target_pairs"] - len(rows)
     assert sum(report["outcomes"].values()) == len(rows) * 4
+    if version == "v2":
+        payload = (out / "groups" / "triplets.jsonl").read_bytes()
+        assert sha256(payload).hexdigest() == report["triplets"]["sha256"]
+        triplets = [json.loads(line) for line in payload.splitlines()]
+        assert len(triplets) == report["triplets"]["rows"] > 0
+        originals = {r["id"]: r["sides"] for r in rows}
+        for item in triplets:
+            left, right = originals[item["pair_id"]]
+            assert item["source_text"] == left["text"]
+            assert item["candidate_text"] != item["original_text"] == right["text"]
+            assert not item["preference_eligible"] and item["status"] == "provisional"
+
+        options = json.loads(Path("research/paper/analysis.json").read_bytes())
+        options["mqm_benchmark"].update(mode="prepare", approved_plan_sha256=None)
+        options.update(run_dir=str(out), base=".", base_config=str(path), verification=receipt.name,
+                       generation="groups", base_sha256=digest, shortcut_split=triplets[0]["split"])
+        with pytest.raises(FileNotFoundError):
+            analyze.run(options)
+        _json(out / options["receipt"], export)
+        calls = []
+
+        def prepare_mqm(config, *, approval):
+            calls.append((config["mqm_benchmark"]["mode"], approval))
+            return {"prepared": "fixture"}
+
+        monkeypatch.setattr(mqm_benchmark, "run", prepare_mqm)
+        directory = analyze.run(options)
+        assert calls == [("prepare", None)]
+        assert json.loads((directory / "inputs.json").read_bytes())["mqm"]["prepared"] == "fixture"
+        results = json.loads((directory / "results.json").read_bytes())
+        assert sum(r["n"] for r in results["corpus"]) == len(rows)
+        assert sum(r["ok"] for r in results["yield"]) == len(triplets)
+        assert sum(r["slots"] for r in results["yield"]) == 4 * len(rows)
+        assert sum(r["n"] for r in results["shortcuts"]) == 2 * sum(t["split"] == triplets[0]["split"] for t in triplets)
+        assert {r["unit"] for r in results["comparison"]} >= {"WMT group", "WMT segment", "GLASS native"}
+        assert (directory / "operations.csv").exists() and (directory / "yield.tex").exists()
+        assert all(literary not in f.read_text(encoding="utf-8") for f in directory.iterdir())
+
+        def replay_mqm(config, *, approval):
+            assert config["mqm_benchmark"]["mode"] == "report" and approval is None
+            private = out / config["mqm_benchmark"]["out"]
+            private.mkdir()
+            _json(private / "results.json", {"complete": True, "plan_sha256": "fixture",
+                                             "summary": [{"scored": 3}]})
+            (private / "calibration.tex").write_text("fixture table")
+            return {"plan_sha256": "fixture"}
+
+        monkeypatch.setattr(mqm_benchmark, "run", replay_mqm)
+        replay = analyze.run(options | {"out": "replay", "mqm_benchmark": options["mqm_benchmark"] | {"mode": "report"}})
+        assert json.loads((replay / "results.json").read_bytes())["mqm"] == [{"scored": 3}]
+        assert (replay / "mqm.csv").read_text().splitlines() == ["scored", "3"]
+        assert (replay / "calibration.tex").read_text() == "fixture table"
+
+        def blocked_mqm(config, *, approval):
+            raise mqm_benchmark.RedactionError("unresolved contact")
+
+        monkeypatch.setattr(mqm_benchmark, "run", blocked_mqm)
+        live = options["mqm_benchmark"] | {"mode": "live", "approved_plan_sha256": "fixture"}
+        with pytest.raises(mqm_benchmark.RedactionError, match="Offline results saved"):
+            analyze.run(options | {"out": "partial", "mqm_benchmark": live}, approval="fixture")
+        partial = out / "partial"
+        assert json.loads((partial / "inputs.json").read_bytes())["mqm"]["status"] == "blocked"
+        assert json.loads((partial / "results.json").read_bytes()) == results
+        assert not (partial / "calibration.tex").exists()
+        monkeypatch.setattr(mqm_benchmark, "run", prepare_mqm)
+        with (out / "groups" / "triplets.jsonl").open("ab") as f:
+            f.write(b"{}\n")
+        with pytest.raises(ValueError, match="artifact mismatch"):
+            analyze.run(options | {"out": "tampered"})
+        assert not (out / "tampered").exists()
+        assert len(calls) == 1
+
+
+def test_wmt_comparison_keeps_locales_and_recounts_filtered_groups(supplied):
+    config, path, *_, raw_paths = supplied
+    _json(path, config)
+    wmt = raw_paths["wmt24pp", "en-fr_FR.jsonl"]
+    segment = {"lp": "en-fr_FR", "domain": "news", "document_id": "d", "is_bad_source": False,
+               "source": _words("source", 1100), "target": _words("postedit", 1050), "original_target": "short"}
+    digest = _jsonl(wmt, [segment, segment, segment | {"is_bad_source": True}, segment | {"domain": "canary"}])
+    manifest = {"tokenizer": {"implementation": "deterministic-fixture"}, "config_sha256": config_settings(path)[1],
+                "raw_inputs": [{"source": "wmt24pp", "holdout": True, "sha256": digest,
+                                "repo": "f/wmt24pp", "revision": "a" * 40, "path": wmt.name}]}
+    rows, dropped = analyze.wmt_comparison(path, manifest, {("en-fr", "native"): [(512, 3000)]})
+    segments, documents, native = rows
+    assert segments["n"] == 2 and segments["either_gt2048"] == 0
+    assert documents["n"] == documents["both_gt2048"] == 1 and documents["median"] == 2202
+    assert native["either_gt2048"] == 1 and native["both_gt2048"] == 0
+    assert dropped == [{"pair": "en-fr_FR", "bad_source": 1, "canary": 1}]
+
+
+def test_analysis_checks_round_trip_replay_and_surface_cues():
+    edit = {"method": "rtt_multi_hop", "text": "Changed text", "edits": [{"start": 0, "end": 3, "replacement": "Changed"}]}
+    assert analyze.edits(edit, "Old text") == ["sentence_replacement"]
+    with pytest.raises(ValueError, match="splice mismatch"):
+        analyze.edits(edit, "Old variant")
+    assert analyze.cues("abcdefgh" * 3, 5, 10)["repetition"] > analyze.cues("abcdefghijklmnop", 5, 10)["repetition"]
 
 
 def test_glass_split_preserves_transitive_work_and_shared_passages():

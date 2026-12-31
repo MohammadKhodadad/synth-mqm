@@ -71,10 +71,11 @@ def config_settings(path):
     select = config["selection"]
     targets = select["targets"]
     caps = select["max_bundles_per_source"]
+    cap_limit = 4000 if "packing_targets" in select else 2000
     if (not isinstance(targets, dict) or targets.keys() != BOUNDS.keys()
             or any(type(n) is not int or not 0 <= n <= 10000 for n in targets.values()) or not sum(targets.values())
             or not isinstance(caps, dict) or caps.keys() != {"medium", "long"}
-            or any(type(n) is not int or not 0 <= n <= 2000 for n in caps.values())
+            or any(type(n) is not int or not 0 <= n <= cap_limit for n in caps.values())
             or type(select["surplus_shorts_per_source"]) is not int or not 0 <= select["surplus_shorts_per_source"] <= 200000):
         raise StageError("invalid token Base targets or bundle limits")
     return config, sha256(payload).hexdigest()
