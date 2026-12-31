@@ -394,8 +394,11 @@ For reference-free MetricX-24 \citep{juraska2024metricx}, we
 use variant minus original penalty and require both prompted
 source--target inputs to fit within 1,536 model tokens without
 truncation. This leaves 100/100 short, 95/200 medium and 0/300
-long pairs. Windowed scoring such as SLIDE \citep{raunak2023}
-is a separate evaluation, not tested here.
+long pairs. On the same 150 eligible pairs with valid MQM,
+AUROC is 0.701 for MetricX-24, 0.640 for BLEU and 0.574 for
+chrF++. This compares agreement with the automated judge, not
+human preferences or performance on long inputs. We did not test
+windowed scoring such as SLIDE \citep{raunak2023}.
 
 \paragraph{Human validation.}
 A sample stratified by resource, pair, tier and origin
