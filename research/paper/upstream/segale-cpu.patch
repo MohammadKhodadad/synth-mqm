@@ -1,0 +1,29 @@
+diff --git a/segale_eval.py b/segale_eval.py
+--- a/segale_eval.py
++++ b/segale_eval.py
+@@ -24,0 +25,1 @@
++import sys
+@@ -91 +92 @@
+-        model_outputs = model.predict(data, batch_size=8, gpus=1)
++        model_outputs = model.predict(data, batch_size=8, gpus=int(torch.cuda.is_available()))
+@@ -120 +121 @@
+-        model_outputs = model.predict(data, batch_size=8, gpus=1)
++        model_outputs = model.predict(data, batch_size=8, gpus=int(torch.cuda.is_available()))
+@@ -153 +154 @@
+-            "python", "-m", "metricx24.predict",
++            sys.executable, "-m", "metricx24.predict",
+@@ -162 +163 @@
+-        result_metricx_ref = subprocess.run(metricx_ref_command, stdout=subprocess.PIPE, text=True)
++        result_metricx_ref = subprocess.run(metricx_ref_command, stdout=subprocess.PIPE, text=True, check=True)
+@@ -170 +171 @@
+-                prediction = data_line.get("prediction", 0)
++                prediction = data_line["prediction"]
+@@ -206 +207 @@
+-            "python", "-m", "metricx24.predict",
++            sys.executable, "-m", "metricx24.predict",
+@@ -216 +217 @@
+-        result_metricx_qe = subprocess.run(metricx_qe_command, stdout=subprocess.PIPE, text=True)
++        result_metricx_qe = subprocess.run(metricx_qe_command, stdout=subprocess.PIPE, text=True, check=True)
+@@ -224 +225 @@
+-                prediction = data_line.get("prediction", 0)
++                prediction = data_line["prediction"]

@@ -249,6 +249,64 @@ tokenizer revision `50b7223e98fcd124b0cabb1ec81bc6324c7df107`. The
 input limit is 1,536 tokenizer tokens for the prompted source and candidate
 together, including the terminal EOS checked before inference.
 
+#### Published document-level runners (not yet benchmarked on GLASS)
+
+Use **SEGALE** (document-level COMET/MetricX, including their QE variants)
+and Microsoft's **doc-COMET** (windowed COMETKiwi) in addition to the
+full-text lexical baselines above. Doc-COMET is not the WMT SLIDE scorer.
+The [compatibility patches](research/paper/upstream) apply to separate
+upstream checkouts; they do not replace segmentation, alignment, windowing,
+model scoring, or aggregation.
+
+On the Linux server, from a private workspace (`umask 077`), with
+`SYNTHMQM` pointing to this repository's checkout:
+
+```bash
+git clone https://github.com/NVlabs/SEGALE.git
+git -C SEGALE checkout bc19b2bb2bcde0bc2d6154dc2b86024b673e319c
+git -C SEGALE submodule update --init --recursive
+git -C SEGALE apply --unidiff-zero "$SYNTHMQM/research/paper/upstream/segale-cpu.patch"
+
+git clone https://github.com/microsoft/gpt-MT.git
+git -C gpt-MT checkout d64e21fbc0fa60f3e9ca70bfe4cddf1488177531
+git -C gpt-MT apply --unidiff-zero "$SYNTHMQM/research/paper/upstream/doc-comet-cpu.patch"
+```
+
+In an isolated Python 3.10 environment, follow the
+[SEGALE install instructions](https://github.com/NVlabs/SEGALE/tree/bc19b2bb2bcde0bc2d6154dc2b86024b673e319c).
+Use the CPU PyTorch wheel and install the upstream LASER/Vecalign and
+segmenter dependencies for alignment. For evaluation, place the pinned
+Google MetricX checkout listed above on `PYTHONPATH` (the upstream
+predictor also needs `datasets`, `accelerate`, SentencePiece and protobuf).
+Cache the exact checkpoints named in SEGALE's README locally, including
+the **non-bfloat16-named** MetricX checkpoint used by its evaluator, not
+the checkpoint from the direct QE run. COMETKiwi requires accepted model
+terms and authorized download access. Use a dedicated home/cache for SEGALE
+because the upstream evaluator cleans matching Hugging Face dataset locks.
+After provisioning, set `HF_HUB_OFFLINE=1` and run the local entry points:
+
+```bash
+segale-align --system_file system.jsonl --ref_file reference.jsonl \
+  --segmenter spacy --task_lang en --proc_device cpu
+segale-eval --input_file system/aligned_spacy_system.jsonl
+
+python gpt-MT/tools/doc_score.py -src source.txt -hyp candidate.txt \
+  -doc docids.txt --model wmt22-cometkiwi-da --context-length 4 > doc-comet.json
+```
+
+SEGALE's alignment command needs the upstream JSONL schema. Prepare and
+record the source/reference alignment summary (see upstream
+`gen_aligned_ref.sh`), or explicitly report use of the upstream defaults.
+The example uses its English spaCy configuration;
+do not apply it to unsupported target languages. Doc-COMET needs one
+**already aligned** source and hypothesis segment per line, with consecutive
+lines sharing a document ID. `document_scores` follows input document
+order. Equal line counts alone do not prove alignment: do not zip sentences
+by position after insertions or deletions. GLASS exports to these upstream
+formats and benchmark results are not included. If using the unchanged
+GLASS target as SEGALE's reference, report the QE scores separately from
+reference-based scores, which are not independent quality judgments.
+
 ## Legacy CX pipeline stages
 
 | Stage | Behavior |

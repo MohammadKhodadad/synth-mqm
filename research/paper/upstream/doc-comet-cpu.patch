@@ -1,0 +1,25 @@
+diff --git a/tools/doc_score.py b/tools/doc_score.py
+--- a/tools/doc_score.py
++++ b/tools/doc_score.py
+@@ -4,0 +5,1 @@
++import torch
+@@ -71 +72 @@
+-      pred = model.predict(data_for_eval, batch_size=8, gpus=1) 
++      pred = model.predict(data_for_eval, batch_size=8, gpus=int(torch.cuda.is_available()))
+@@ -103 +104 @@
+-      pred = model.predict(data_for_eval, batch_size=8, gpus=1) 
++      pred = model.predict(data_for_eval, batch_size=8, gpus=int(torch.cuda.is_available()))
+@@ -113,0 +115,2 @@
++    if not sources or len(sources) != len(hypotheses) or len(sources) != len(docids):
++      raise ValueError("Source, hypothesis and document-ID files must have the same nonzero line count")
+@@ -130,0 +134,2 @@
++        if len(references) != len(docids):
++          raise ValueError("Reference and document-ID files must have the same line count")
+@@ -155 +160,2 @@
+-  comet_model_path = download_model(args.model)
++  model_id = "Unbabel/wmt22-cometkiwi-da" if args.model == "wmt22-cometkiwi-da" else args.model
++  comet_model_path = download_model(model_id)
+@@ -172 +178,2 @@
+-    'score': np.mean(scores)
++    'score': np.mean(scores),
++    'document_scores': scores

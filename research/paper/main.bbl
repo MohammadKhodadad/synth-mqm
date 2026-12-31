@@ -1,0 +1,182 @@
+\begin{thebibliography}{21}
+\providecommand{\natexlab}[1]{#1}
+
+\bibitem[{Chalkidis et~al.(2021)Chalkidis, Fergadiotis, and
+  Androutsopoulos}]{chalkidis2021}
+Ilias Chalkidis, Manos Fergadiotis, and Ion Androutsopoulos. 2021.
+\newblock \href {https://doi.org/10.18653/v1/2021.emnlp-main.559}
+  {{MultiEURLEX} -- a multi-lingual and multi-label legal document
+  classification dataset for zero-shot cross-lingual transfer}.
+\newblock In \emph{Proceedings of the 2021 Conference on Empirical Methods in
+  Natural Language Processing}.
+
+\bibitem[{Conneau et~al.(2020)Conneau, Khandelwal, Goyal, Chaudhary, Wenzek,
+  Guzm{\'a}n, Grave, Ott, Zettlemoyer, and Stoyanov}]{conneau2020}
+Alexis Conneau, Kartikay Khandelwal, Naman Goyal, Vishrav Chaudhary, Guillaume
+  Wenzek, Francisco Guzm{\'a}n, Edouard Grave, Myle Ott, Luke Zettlemoyer, and
+  Veselin Stoyanov. 2020.
+\newblock \href {https://doi.org/10.18653/v1/2020.acl-main.747} {Unsupervised
+  cross-lingual representation learning at scale}.
+\newblock In \emph{Proceedings of the 58th Annual Meeting of the Association
+  for Computational Linguistics}.
+
+\bibitem[{Deutsch et~al.(2025)Deutsch, Briakou, Caswell, Finkelstein, Galor,
+  Juraska, Kovacs, Lui, Rei, Riesa, Rijhwani, Riley, Salesky, Trabelsi,
+  Winkler, Zhang, and Freitag}]{deutsch2025}
+Daniel Deutsch, Eleftheria Briakou, Isaac Caswell, Mara Finkelstein, Rebecca
+  Galor, Juraj Juraska, Geza Kovacs, Alison Lui, Ricardo Rei, Jason Riesa,
+  Shruti Rijhwani, Parker Riley, Elizabeth Salesky, Firas Trabelsi, Stephanie
+  Winkler, Biao Zhang, and Markus Freitag. 2025.
+\newblock \href {https://arxiv.org/abs/2502.12404} {{WMT24++}: Expanding the
+  language coverage of {WMT24} to 55 languages \& dialects}.
+\newblock \emph{arXiv preprint arXiv:2502.12404}.
+
+\bibitem[{Deutsch et~al.(2023)Deutsch, Foster, and Freitag}]{deutsch2023}
+Daniel Deutsch, George Foster, and Markus Freitag. 2023.
+\newblock \href {https://doi.org/10.18653/v1/2023.emnlp-main.798} {Ties matter:
+  Meta-evaluating modern metrics with pairwise accuracy and tie calibration}.
+\newblock In \emph{Proceedings of the 2023 Conference on Empirical Methods in
+  Natural Language Processing}, pages 12914--12929.
+
+\bibitem[{Freitag et~al.(2021)Freitag, Foster, Grangier, Ratnakar, Tan, and
+  Macherey}]{freitag2021}
+Markus Freitag, George Foster, David Grangier, Viresh Ratnakar, Qijun Tan, and
+  Wolfgang Macherey. 2021.
+\newblock \href {https://doi.org/10.1162/tacl_a_00437} {Experts, errors, and
+  context: A large-scale study of human evaluation for machine translation}.
+\newblock \emph{Transactions of the Association for Computational Linguistics},
+  9:1460--1474.
+
+\bibitem[{Juraska et~al.(2024)Juraska, Deutsch, Finkelstein, and
+  Freitag}]{juraska2024metricx}
+Juraj Juraska, Daniel Deutsch, Mara Finkelstein, and Markus Freitag. 2024.
+\newblock \href {https://aclanthology.org/2024.wmt-1.35/} {{MetricX-24}: The
+  {Google} submission to the {WMT} 2024 metrics shared task}.
+\newblock In \emph{Proceedings of the Ninth Conference on Machine Translation},
+  pages 492--504.
+
+\bibitem[{Kreutzer et~al.(2022)Kreutzer, Caswell, Wang, Wahab, van Esch,
+  Ulzii-Orshikh, Tapo, Subramani, Sokolov, Sikasote, Setyawan, Sarin, Samb,
+  Sagot, Rivera, Rios, Papadimitriou, Osei, Suarez, Orife, Ogueji, Rubungo,
+  Nguyen, M{\"u}ller, M{\"u}ller, Muhammad, Muhammad, Mnyakeni, Mirzakhalov,
+  Matangira, Leong, Lawson, Kudugunta, Jernite, Jenny, Firat, Dossou, Dlamini,
+  de~Silva, {\c{C}}abuk~Ball{\i}, Biderman, Battisti, Baruwa, Bapna, Baljekar,
+  Azime, Awokoya, Ataman, Ahia, Ahia, Agrawal, and Adeyemi}]{kreutzer2022}
+Julia Kreutzer, Isaac Caswell, Lisa Wang, Ahsan Wahab, Daan van Esch,
+  Nasanbayar Ulzii-Orshikh, Allahsera Tapo, Nishant Subramani, Artem Sokolov,
+  Claytone Sikasote, Monang Setyawan, Supheakmungkol Sarin, Sokhar Samb,
+  Beno{\^i}t Sagot, Clara Rivera, Annette Rios, Isabel Papadimitriou, Salomey
+  Osei, Pedro~Ortiz Suarez, and 33 others. 2022.
+\newblock \href {https://doi.org/10.1162/tacl_a_00447} {Quality at a glance: An
+  audit of web-crawled multilingual datasets}.
+\newblock \emph{Transactions of the Association for Computational Linguistics},
+  10:50--72.
+
+\bibitem[{Moghe et~al.(2025)Moghe, Fazla, Amrhein, Kocmi, Steedman, Birch,
+  Sennrich, and Guillou}]{moghe2025}
+Nikita Moghe, Arnisa Fazla, Chantal Amrhein, Tom Kocmi, Mark Steedman,
+  Alexandra Birch, Rico Sennrich, and Liane Guillou. 2025.
+\newblock \href {https://doi.org/10.1162/coli_a_00537} {Machine translation
+  meta evaluation through translation accuracy challenge sets}.
+\newblock \emph{Computational Linguistics}, 51(1):73--137.
+
+\bibitem[{M{\"u}ller et~al.(2018)M{\"u}ller, Rios, Voita, and
+  Sennrich}]{muller2018}
+Mathias M{\"u}ller, Annette Rios, Elena Voita, and Rico Sennrich. 2018.
+\newblock \href {https://doi.org/10.18653/v1/W18-6307} {A large-scale test set
+  for the evaluation of context-aware pronoun translation in neural machine
+  translation}.
+\newblock In \emph{Proceedings of the Third Conference on Machine Translation:
+  Research Papers}.
+
+\bibitem[{O'Brien et~al.(2025)O'Brien, Malik, de~Gibert, Chen, Haddow, and
+  Tiedemann}]{obrien2025}
+Dayy{\'a}n O'Brien, Bhavitvya Malik, Ona de~Gibert, Pinzhen Chen, Barry Haddow,
+  and J{\"o}rg Tiedemann. 2025.
+\newblock \href {https://arxiv.org/abs/2508.13079} {{DocHPLT}: A massively
+  multilingual document-level translation dataset}.
+\newblock \emph{arXiv preprint arXiv:2508.13079}.
+
+\bibitem[{Popovi{\'c}(2017)}]{popovic2017}
+Maja Popovi{\'c}. 2017.
+\newblock \href {https://aclanthology.org/W17-4770/} {{chrF++}: Words helping
+  character n-grams}.
+\newblock In \emph{Proceedings of the Second Conference on Machine
+  Translation}.
+
+\bibitem[{Post(2018)}]{post2018}
+Matt Post. 2018.
+\newblock \href {https://aclanthology.org/W18-6319/} {A call for clarity in
+  reporting {BLEU} scores}.
+\newblock In \emph{Proceedings of the Third Conference on Machine Translation:
+  Research Papers}.
+
+\bibitem[{Raunak et~al.(2023)Raunak, Kocmi, and Post}]{raunak2023}
+Vikas Raunak, Tom Kocmi, and Matt Post. 2023.
+\newblock \href {https://aclanthology.org/2023.wmt-1.68/} {Evaluating metrics
+  for document-context evaluation in machine translation}.
+\newblock In \emph{Proceedings of the Eighth Conference on Machine
+  Translation}, pages 812--814.
+
+\bibitem[{Soares et~al.(2018)Soares, Moreira, and Becker}]{soares2018}
+Felipe Soares, Viviane~Pereira Moreira, and Karin Becker. 2018.
+\newblock \href {https://aclanthology.org/L18-1546/} {A large parallel corpus
+  of full-text scientific articles}.
+\newblock In \emph{Proceedings of the Eleventh International Conference on
+  Language Resources and Evaluation (LREC 2018)}.
+
+\bibitem[{Thai et~al.(2022)Thai, Karpinska, Krishna, Ray, Inghilleri, Wieting,
+  and Iyyer}]{thai2022}
+Katherine Thai, Marzena Karpinska, Kalpesh Krishna, Bill Ray, Moira Inghilleri,
+  John Wieting, and Mohit Iyyer. 2022.
+\newblock \href {https://doi.org/10.18653/v1/2022.emnlp-main.672} {Exploring
+  document-level literary machine translation with parallel paragraphs from
+  world literature}.
+\newblock In \emph{Proceedings of the 2022 Conference on Empirical Methods in
+  Natural Language Processing}, pages 9882--9902.
+
+\bibitem[{Vamvas and Sennrich(2021)}]{vamvas2021}
+Jannis Vamvas and Rico Sennrich. 2021.
+\newblock \href {https://doi.org/10.18653/v1/2021.blackboxnlp-1.5} {On the
+  limits of minimal pairs in contrastive evaluation}.
+\newblock In \emph{Proceedings of the Fourth BlackboxNLP Workshop on Analyzing
+  and Interpreting Neural Networks for NLP}, pages 58--68.
+
+\bibitem[{Voita et~al.(2019)Voita, Sennrich, and Titov}]{voita2019}
+Elena Voita, Rico Sennrich, and Ivan Titov. 2019.
+\newblock \href {https://aclanthology.org/P19-1116/} {When a good translation
+  is wrong in context: Context-aware machine translation improves on deixis,
+  ellipsis, and lexical cohesion}.
+\newblock In \emph{Proceedings of the 57th Annual Meeting of the Association
+  for Computational Linguistics}.
+
+\bibitem[{Wicks et~al.(2024)Wicks, Post, and Koehn}]{wicks2024}
+Rachel Wicks, Matt Post, and Philipp Koehn. 2024.
+\newblock \href {https://doi.org/10.18653/v1/2024.findings-acl.589} {Recovering
+  document annotations for sentence-level bitext}.
+\newblock In \emph{Findings of the Association for Computational Linguistics:
+  ACL 2024}, pages 9876--9890.
+
+\bibitem[{{Wikimedia Foundation and Wikimedia contributors}(2026)}]{cx}
+{Wikimedia Foundation and Wikimedia contributors}. 2026.
+\newblock \href
+  {https://dumps.wikimedia.org/other/contenttranslation/20261225/} {Content
+  translation dumps}.
+\newblock Text snapshot of 25 December 2026.
+
+\bibitem[{Zhang et~al.(2020)Zhang, Williams, Titov, and Sennrich}]{zhang2020}
+Biao Zhang, Philip Williams, Ivan Titov, and Rico Sennrich. 2020.
+\newblock \href {https://doi.org/10.18653/v1/2020.acl-main.148} {Improving
+  massively multilingual neural machine translation and zero-shot translation}.
+\newblock In \emph{Proceedings of the 58th Annual Meeting of the Association
+  for Computational Linguistics}, pages 1628--1639.
+
+\bibitem[{Ziemski et~al.(2016)Ziemski, Junczys-Dowmunt, and
+  Pouliquen}]{ziemski2016}
+Micha{\l} Ziemski, Marcin Junczys-Dowmunt, and Bruno Pouliquen. 2016.
+\newblock \href {https://aclanthology.org/L16-1561/} {The {United Nations}
+  parallel corpus v1.0}.
+\newblock In \emph{Proceedings of the Tenth International Conference on
+  Language Resources and Evaluation (LREC 2016)}.
+
+\end{thebibliography}
