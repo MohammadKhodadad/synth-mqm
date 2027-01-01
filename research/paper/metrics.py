@@ -13,6 +13,7 @@ from hashlib import file_digest, sha256
 from pathlib import Path
 from statistics import fmean
 from tempfile import TemporaryDirectory
+from time import perf_counter
 
 from synth_mqm.pairwise_negatives import fingerprint
 from synth_mqm.pairwise_wikimedia import _load, private_workspace
@@ -230,8 +231,11 @@ def prepare_document_alignment(cfg, aligned, requests, rows, plan_id):
     return saved
 
 
-def preserves_text(group, request, original):
-    for field, text in (("src", request.source), ("tgt", request.candidate), ("ref", original)):
+def preserves_text(group, request, original=None):
+    fields = [("src", request.source), ("tgt", request.candidate)]
+    if original is not None:
+        fields.append(("ref", original))
+    for field, text in fields:
         parts = [item[field] for item in group]
         if any("\n" in part or "\r" in part for part in parts):
             return False
@@ -240,8 +244,49 @@ def preserves_text(group, request, original):
     return True
 
 
+def prepare_sentalign(cfg, aligned, requests, rows, plan_id):
+    policy = cfg["sentalign"]
+    pairs = policy["pairs"]
+    if not pairs or set(pairs) - {row["pair"] for row in rows}:
+        raise ValueError("SentAlign pairs are empty or absent from the frozen sample")
+    private_workspace(aligned.parent)
+    receipt = aligned.with_suffix(".receipt.json")
+    expected = {"plan_sha256": plan_id, "policy": policy}
+    if aligned.exists():
+        saved = _load(receipt.read_bytes())
+        if {key: saved[key] for key in expected} != expected:
+            raise ValueError("cached SentAlign policy or plan mismatch")
+        return saved
+    cache = (aligned.parent / policy["cache"]).resolve()
+    private_workspace(cache, create=True)
+    with TemporaryDirectory(dir=aligned.parent) as tmp:
+        work = Path(tmp).resolve()
+        inputs, output = work / "documents.jsonl", work / "aligned.jsonl"
+        write_jsonl(inputs, ({"doc_id": key, "pair": row["pair"], "src": requests[key][0].source,
+                               "tgt": requests[key][0].candidate}
+                              for row in rows if row["pair"] in pairs
+                              for key in (row["original"], *(v["key"] for v in row["variants"].values()))))
+        started = perf_counter()
+        with aligned.with_suffix(".alignment.log").open("wb") as log:
+            subprocess.run([policy["python"], Path(__file__).with_name("sentalign_input.py"),
+                            "--inputs", inputs, "--output", output, "--sentalign", policy["cli"],
+                            "--model", Path(policy["model"]).resolve(strict=True), "--cache", cache,
+                            "--segmenters", json.dumps(policy["segmenters"]), "--batch-size", str(policy["batch_size"])],
+                           env=os.environ | {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
+                           stdout=log, stderr=log, check=True)
+        with output.open("rb") as stream:
+            digest = file_digest(stream, "sha256").hexdigest()
+        saved = expected | {"aligned_sha256": digest, "omitted_requests": 0,
+                            "alignment_seconds": perf_counter() - started}
+        (work / receipt.name).write_text(json.dumps(saved, indent=2), encoding="utf-8")
+        output.rename(aligned)
+        (work / receipt.name).rename(receipt)
+    return saved
+
+
 def document_scores(cfg, root, requests, rows, stage):
-    """Run the patched upstream scorers on verified SEGALE-aligned windows."""
+    """Run the patched upstream scorers on verified aligned windows."""
+    sentalign = "sentalign" in cfg
     aligned = (root / cfg["aligned"]).resolve(strict=True)
     private_workspace(aligned.parent)
     with aligned.open("rb") as stream:
@@ -263,36 +308,43 @@ def document_scores(cfg, root, requests, rows, stage):
     originals = {key: requests[row["original"]][0].candidate for row in rows
                  for key in (row["original"], *(v["key"] for v in row["variants"].values()))}
     for key, group in groups.items():
-        if not preserves_text(group, requests[key][0], originals[key]):
+        if not preserves_text(group, requests[key][0], None if sentalign else originals[key]):
             raise ValueError("alignment does not preserve frozen request text")
 
     work = stage / "document-private"
     work.mkdir()
     home = Path(cfg["home"]).resolve(strict=True)
     env = os.environ | {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1",
-                        "HOME": str(home), "HF_HOME": str(home / ".cache" / "huggingface"), "PYTHONUTF8": "1",
-                        "PYTHONPATH": str(Path(cfg["metricx_checkout"]).resolve(strict=True))}
+                        "HOME": str(home), "HF_HOME": str(home / ".cache" / "huggingface"), "PYTHONUTF8": "1"}
     python = Path(cfg["python"]).absolute()
     if not python.is_file():
         raise FileNotFoundError(python)
     if type(cfg["context_length"]) is not int or cfg["context_length"] < 1:
         raise ValueError("invalid doc-COMET context length")
-    segale = str(Path(cfg["segale_eval"]).resolve(strict=True))
     doc_comet = str(Path(cfg["doc_comet"]).resolve(strict=True))
     inputs = work / "aligned.jsonl"
-    write_jsonl(inputs, (item for group in groups.values() for item in group))
+    if not sentalign:
+        segale = str(Path(cfg["segale_eval"]).resolve(strict=True))
+        env["PYTHONPATH"] = str(Path(cfg["metricx_checkout"]).resolve(strict=True))
+        write_jsonl(inputs, (item for group in groups.values() for item in group))
     src, hyp, ids = (work / name for name in ("source.txt", "candidate.txt", "docids.txt"))
     for path, field in ((src, "src"), (hyp, "tgt"), (ids, "doc_id")):
         path.write_text("".join(item[field] + "\n" for group in groups.values() for item in group), encoding="utf-8")
     with aligned.with_suffix(".scoring.log").open("wb") as log:
-        subprocess.run([python, segale, "--input_file", str(inputs)], env=env,
-                       stdout=log, stderr=log, check=True)
+        if not sentalign:
+            subprocess.run([python, segale, "--input_file", str(inputs)], env=env,
+                           stdout=log, stderr=log, check=True)
         result = subprocess.run(
             [python, doc_comet, "-src", str(src), "-hyp", str(hyp), "-doc", str(ids),
              "--model", "wmt22-cometkiwi-da", "--context-length", str(cfg["context_length"])],
             env=env, stdout=subprocess.PIPE, stderr=log, check=True,
         )
     scores = {}
+    values = _load(result.stdout)["document_scores"]
+    if sentalign:
+        if not all(map(math.isfinite, values)):
+            raise ValueError("nonfinite doc-COMET score")
+        return {key: {"sentalign_doc_comet": value} for key, value in zip(groups, values, strict=True)}
     with (work / "result_aligned.jsonl").open("rb") as stream:
         for line in stream:
             row = _load(line)
@@ -302,7 +354,6 @@ def document_scores(cfg, root, requests, rows, stage):
             scores[key] = {"segale_comet_qe": row["comet-qe"], "segale_metricx_qe": row["metricx-qe"]}
     if scores.keys() != groups.keys():
         raise ValueError("missing SEGALE document scores")
-    values = _load(result.stdout)["document_scores"]
     for key, value in zip(groups, values, strict=True):
         scores[key]["doc_comet"] = value
     if any(not math.isfinite(value) for row in scores.values() for value in row.values()):
@@ -320,14 +371,16 @@ def run(config, *, output=None):
     document = cfg.get("document_metrics")
     if document is not None:
         aligned = root / document["aligned"]
-        if not aligned.is_file() and "alignment" not in document:
-            raise FileNotFoundError(f"missing SEGALE-aligned benchmark input: {aligned}")
+        if not aligned.is_file() and not ({"alignment", "sentalign"} & document.keys()):
+            raise FileNotFoundError(f"missing aligned benchmark input: {aligned}")
     rows, requests, spans, _, _ = mqm_benchmark.inputs(config)
     plan_id, judgments = load_judgments(root / config["mqm_benchmark"]["out"], requests)
     comparisons, _ = mqm_benchmark.compare(rows, judgments, spans)
     keys = {(r["group_id"], m): v["key"] for r in rows for m, v in r["variants"].items()}
     comparisons = [c | {"key": keys[c["group_id"], c["method"]]} for c in comparisons]
+    started = perf_counter()
     scores, metadata = lexical_scores(requests, rows)
+    timings = {"lexical_seconds": perf_counter() - started}
     names = ["bleu_distance", "chrfpp_distance"]
     neural = cfg["metricx"]
     if neural is not None:
@@ -343,12 +396,23 @@ def run(config, *, output=None):
                               "request_coverage": len(penalties)}
     if document is not None:
         alignment = {}
-        if "alignment" in document:
+        sentalign = "sentalign" in document
+        if sentalign:
+            if "alignment" in document:
+                raise ValueError("select only one document aligner")
+            alignment = prepare_sentalign(document, aligned.resolve(), requests, rows, plan_id)
+            document = document | {"aligned_sha256": alignment["aligned_sha256"]}
+            timings["alignment_seconds"] = alignment["alignment_seconds"]
+        elif "alignment" in document:
             alignment = prepare_document_alignment(document, aligned.resolve(), requests, rows, plan_id)
             document = document | {"aligned_sha256": alignment["aligned_sha256"]}
         with TemporaryDirectory(dir=out.parent) as tmp:
+            started = perf_counter()
             penalties = document_scores(document, root, requests, rows, Path(tmp))
+            timings["document_scoring_seconds"] = perf_counter() - started
         directions = {"segale_comet_qe": -1, "segale_metricx_qe": 1, "doc_comet": -1}
+        if sentalign:
+            directions = {"sentalign_doc_comet": -1}
         for row in rows:
             original = row["original"]
             for variant in row["variants"].values():
@@ -366,7 +430,7 @@ def run(config, *, output=None):
     tables = summarize(comparisons, scores, names)
     failures = Counter(r["reason"] for r in judgments.values() if r["status"] != "scored")
     result = {"plan_sha256": plan_id, "metrics": metadata, "mqm_status": Counter(r["status"] for r in judgments.values()),
-              "mqm_failures": failures, "summary": tables}
+              "mqm_failures": failures, "summary": tables, "timings": timings}
     if neural is not None or document is not None:
         result["common_support"] = summarize(comparisons, scores, names, common_support=True)
     if document is not None and neural is not None:

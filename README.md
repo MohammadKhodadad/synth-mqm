@@ -346,6 +346,17 @@ environments separate: LASER's Fairseq dependencies and COMET's
 dependencies need different Hydra versions. The alignment checkout needs
 a C/C++ compiler for the pinned Vecalign/Fairseq extensions.
 
+For **SentAlign + doc-COMET**, use `document_metrics.sentalign` instead
+of `alignment` or `aligned_sha256`. Set `pairs` to the ordered directions,
+`python` and `cli` to the isolated interpreter and official `sentalign`
+2.0 executable, `model` to the pinned local `setu4993/LaBSE` snapshot,
+`segmenters` to the language-to-spaCy-model map, `batch_size` to the
+encoder batch size, and `cache` to a private directory relative to the
+aligned output's parent. The runner keeps unmatched sentence links and
+checks complete text coverage before scoring. The JSON report records
+alignment and scoring wall times separately; a cached alignment retains
+the time of its original build. This mode runs doc-COMET only.
+
 ## Legacy CX pipeline stages
 
 | Stage | Behavior |

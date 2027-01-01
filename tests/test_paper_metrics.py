@@ -7,8 +7,20 @@ from types import SimpleNamespace
 import pytest
 
 from research.paper import analyze, metrics
+from research.paper.sentalign_input import linked_segments
 from synth_mqm.pairwise_mqm_judge import Request
 from synth_mqm.pairwise_negatives import fingerprint
+
+
+def test_sentalign_links_preserve_merges_and_gaps(tmp_path):
+    path = tmp_path / "document.path"
+    path.write_text("[0]:[0,1]:0.9\n[1]:[]:0\n[]:[2]:0\n", encoding="utf-8")
+    assert list(linked_segments(["A", "B"], ["C", "D", "E"], path)) == [
+        ["A", "C D"], ["B", ""], ["", "E"],
+    ]
+    path.write_text("[0]:[0,1]:0.9\n[]:[2]:0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="do not cover"):
+        list(linked_segments(["A", "B"], ["C", "D", "E"], path))
 
 
 def test_overlap_uses_full_target_and_reports_mqm_coverage():
