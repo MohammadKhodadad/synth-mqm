@@ -184,12 +184,9 @@ def prepare_document_alignment(cfg, aligned, requests, rows, plan_id):
                                 "--task_lang", target_lang, "--proc_device", "cpu"],
                                env=env, stdout=log, stderr=log, check=True)
                 reference = folder / "spacy_reference.jsonl"
-                summary = folder / "reference" / "spacy_alignment_summary.json"
+                summary = reference.with_suffix("") / "spacy_alignment_summary.json"
                 if not summary.is_file():
                     raise FileNotFoundError("upstream reference alignment summary was not produced")
-                summary_dir = reference.with_suffix("")
-                summary_dir.mkdir()
-                (summary_dir / summary.name).write_bytes(summary.read_bytes())
                 references = {}
                 for line in reference.read_bytes().splitlines():
                     ref_row = _load(line)

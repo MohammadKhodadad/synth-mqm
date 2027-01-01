@@ -125,10 +125,12 @@ def test_official_alignment_receipt_records_omitted_requests(tmp_path, monkeypat
         if command[1].name == "gen_aligned_ref.py":
             assert "--two_side" in command and kwargs["check"]
             assert json.loads(path.read_text(encoding="utf-8"))["sys_id"] == "glass"
-            path.with_suffix("").mkdir()
-            (path.with_suffix("") / "spacy_alignment_summary.json").write_text("{}")
-            path.with_name("spacy_reference.jsonl").write_bytes(path.read_bytes())
+            reference = path.with_name("spacy_reference.jsonl")
+            reference.with_suffix("").mkdir()
+            (reference.with_suffix("") / "spacy_alignment_summary.json").write_text("{}")
+            reference.write_bytes(path.read_bytes())
         else:
+            assert (command[5].with_suffix("") / "spacy_alignment_summary.json").is_file()
             refs = [json.loads(line) for line in command[5].read_bytes().splitlines()]
             assert [ref["doc_id"] for ref in refs] == ["original", "variant"]
             output = path.with_suffix("")
