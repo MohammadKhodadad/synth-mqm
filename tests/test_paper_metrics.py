@@ -1,10 +1,12 @@
 import json
 import sqlite3
 from hashlib import sha256
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from research.paper import metrics
+from research.paper import analyze, metrics
 from synth_mqm.pairwise_mqm_judge import Request
 from synth_mqm.pairwise_negatives import fingerprint
 
@@ -59,3 +61,48 @@ def test_common_support_excludes_metric_abstentions():
     assert [(r["metric"], r["mqm_overlap"], r["auc"]) for r in common if r["dimension"] == "overall"] == [
         ("lexical", 2, 1), ("qe", 2, 0.5),
     ]
+
+
+def test_unified_metrics_only_does_not_dispatch_mqm(tmp_path, monkeypatch):
+    config = {"sections": ["metrics"], "formats": ["json"], "shortcut_split": "test",
+              "run_dir": str(tmp_path), "mqm_benchmark": {"mode": "live"}}
+    out = tmp_path / "metrics"
+    monkeypatch.setattr(metrics, "run", lambda cfg: out if cfg is config else None)
+    assert analyze.run(config) == out
+
+
+def test_document_runners_share_verified_windows(tmp_path, monkeypatch):
+    aligned = tmp_path / "aligned.jsonl"
+    windows = [
+        {"doc_id": "original", "seg_id": 1, "src": "A B", "ref": "C D", "tgt": "C D"},
+        {"doc_id": "variant", "seg_id": 1, "src": "A", "ref": "C", "tgt": "C"},
+        {"doc_id": "variant", "seg_id": 2, "src": "B", "ref": "D", "tgt": ""},
+    ]
+    aligned.write_text("".join(json.dumps(r) + "\n" for r in windows), encoding="utf-8")
+    cfg = {"aligned": aligned.name, "aligned_sha256": sha256(aligned.read_bytes()).hexdigest(),
+           "python": __file__, "segale_eval": __file__, "doc_comet": __file__, "home": tmp_path,
+           "metricx_checkout": tmp_path, "context_length": 4}
+    requests = {key: (Request("fr", "en", "A B", text), {}, 1)
+                for key, text in (("original", "C D"), ("variant", "C"))}
+    rows = [{"original": "original", "variants": {"edit": {"key": "variant"}}}]
+
+    def upstream(command, *, env, stdout, stderr, check):
+        assert check and env["HF_HUB_OFFLINE"] == "1"
+        if command[2] == "--input_file":
+            path = Path(command[3])
+            assert [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] == windows
+            path.with_name("result_aligned.jsonl").write_text(
+                "".join(json.dumps({"doc_id": k, "comet-qe": 0.8, "metricx-qe": 1}) + "\n" for k in requests),
+                encoding="utf-8",
+            )
+        else:
+            assert Path(command[5]).read_text(encoding="utf-8").splitlines() == ["C D", "C", ""]
+            return SimpleNamespace(stdout=b'{"document_scores":[0.7,0.4]}')
+
+    monkeypatch.setattr(metrics.subprocess, "run", upstream)
+    assert metrics.document_scores(cfg, tmp_path, requests, rows, tmp_path)["variant"] == {
+        "segale_comet_qe": 0.8, "segale_metricx_qe": 1, "doc_comet": 0.4,
+    }
+    requests["variant"] = (Request("fr", "en", "A B", "C D"), {}, 1)
+    with pytest.raises(ValueError, match="does not preserve"):
+        metrics.document_scores(cfg, tmp_path, requests, rows, tmp_path)

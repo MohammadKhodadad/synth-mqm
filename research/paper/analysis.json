@@ -26,7 +26,8 @@
   },
   "metric_comparison": {
     "out": "metric-comparison-v1",
-    "metricx": null
+    "metricx": null,
+    "document_metrics": null
   },
   "formats": ["json", "csv", "tex"]
 }

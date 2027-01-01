@@ -216,8 +216,12 @@ After automated MQM has stopped and its ledger is closed, reuse the same
 private configuration, pointing `mqm_benchmark.out` at the scored redacted plan:
 
 ```powershell
-uv run --no-sync --with "sacrebleu[ja]==2.5.1" python -m research.paper.metrics --config data\private-analysis.json
+uv run --no-sync --with "sacrebleu[ja]==2.5.1" python -m research.paper.analyze --config data\private-analysis.json
 ```
+
+Set `sections` to `["metrics"]` for a metrics-only replay. This reads the
+closed ledger and does not submit MQM requests. In a combined run the metric
+report goes under `metrics` inside the analysis output.
 
 The [metric runner](research/paper/metrics.py) uses the exact text sent to MQM.
 It verifies request identities and the judgment ledger, then exports aggregate
@@ -302,10 +306,27 @@ do not apply it to unsupported target languages. Doc-COMET needs one
 **already aligned** source and hypothesis segment per line, with consecutive
 lines sharing a document ID. `document_scores` follows input document
 order. Equal line counts alone do not prove alignment: do not zip sentences
-by position after insertions or deletions. GLASS exports to these upstream
-formats and benchmark results are not included. If using the unchanged
-GLASS target as SEGALE's reference, report the QE scores separately from
-reference-based scores, which are not independent quality judgments.
+by position after insertions or deletions.
+
+To score the frozen GLASS sample through the shared analysis entry point,
+set `metric_comparison.document_metrics` in the private configuration:
+
+| Key | Value |
+| --- | --- |
+| `aligned` | SEGALE-aligned JSONL path relative to `run_dir`, with MQM request keys as `doc_id` and one-based `seg_id` |
+| `aligned_sha256` | Exact SHA-256 of the aligned JSONL |
+| `python` | Absolute path to the isolated interpreter |
+| `home` | Absolute path to the dedicated runtime home with cached checkpoints |
+| `segale_eval`, `doc_comet`, `metricx_checkout` | Absolute paths to the two patched scorer scripts and the pinned MetricX checkout |
+| `context_length` | Positive integer, e.g. `4` |
+
+The runner checks that the aligned windows reconstruct the frozen source,
+candidate, and unchanged target modulo whitespace. SEGALE and doc-COMET
+then score those same windows locally, and only aggregate results are
+exported. The comparison uses SEGALE's QE outputs, not scores against
+the unchanged target as a reference. If eligible pairs are missing, they
+count against coverage. Preparing the verified GLASS alignment remains a
+separate prerequisite.
 
 ## Legacy CX pipeline stages
 

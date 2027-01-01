@@ -4,10 +4,12 @@ import argparse
 import csv
 import json
 import math
+import os
 import sqlite3
+import subprocess
 from collections import Counter
 from contextlib import closing
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from pathlib import Path
 from statistics import fmean
 from tempfile import TemporaryDirectory
@@ -118,13 +120,96 @@ def summarize(comparisons, scores, names, *, common_support=False):
     return tables
 
 
-def run(config):
+def document_scores(cfg, root, requests, rows, stage):
+    """Run the patched upstream scorers on verified SEGALE-aligned windows."""
+    aligned = (root / cfg["aligned"]).resolve(strict=True)
+    with aligned.open("rb") as stream:
+        if file_digest(stream, "sha256").hexdigest() != cfg["aligned_sha256"]:
+            raise ValueError("document alignment digest mismatch")
+        stream.seek(0)
+        groups = {}
+        for line in stream:
+            item = _load(line)
+            key = item["doc_id"]
+            if key not in requests:
+                raise ValueError("unknown document ID in alignment")
+            group = groups.setdefault(key, [])
+            if item["seg_id"] != len(group) + 1:
+                raise ValueError("invalid aligned segment order")
+            group.append(item)
+    if not groups:
+        raise ValueError("empty document alignment")
+    originals = {key: requests[row["original"]][0].candidate for row in rows
+                 for key in (row["original"], *(v["key"] for v in row["variants"].values()))}
+    def normalize(text):
+        return "".join(text.split())
+
+    for key, group in groups.items():
+        request = requests[key][0]
+        for field, text in (("src", request.source), ("tgt", request.candidate), ("ref", originals[key])):
+            parts = [item[field] for item in group]
+            if any("\n" in part or "\r" in part for part in parts):
+                raise ValueError("aligned segments must be single lines")
+            if normalize("".join(parts)) != normalize(text):
+                raise ValueError("alignment does not preserve frozen request text")
+
+    work = stage / "document-private"
+    work.mkdir()
+    home = Path(cfg["home"]).resolve(strict=True)
+    env = os.environ | {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1",
+                        "HOME": str(home), "HF_HOME": str(home / ".cache" / "huggingface"), "PYTHONUTF8": "1",
+                        "PYTHONPATH": str(Path(cfg["metricx_checkout"]).resolve(strict=True))}
+    python = Path(cfg["python"]).absolute()
+    if not python.is_file():
+        raise FileNotFoundError(python)
+    if type(cfg["context_length"]) is not int or cfg["context_length"] < 1:
+        raise ValueError("invalid doc-COMET context length")
+    segale = str(Path(cfg["segale_eval"]).resolve(strict=True))
+    doc_comet = str(Path(cfg["doc_comet"]).resolve(strict=True))
+    inputs = work / "aligned.jsonl"
+    inputs.write_text("".join(json.dumps(item, ensure_ascii=False) + "\n"
+                              for group in groups.values() for item in group), encoding="utf-8")
+    src, hyp, ids = (work / name for name in ("source.txt", "candidate.txt", "docids.txt"))
+    for path, field in ((src, "src"), (hyp, "tgt"), (ids, "doc_id")):
+        path.write_text("".join(item[field] + "\n" for group in groups.values() for item in group), encoding="utf-8")
+    with (work / "runner.log").open("wb") as log:
+        subprocess.run([python, segale, "--input_file", str(inputs)], env=env,
+                       stdout=log, stderr=log, check=True)
+        result = subprocess.run(
+            [python, doc_comet, "-src", str(src), "-hyp", str(hyp), "-doc", str(ids),
+             "--model", "wmt22-cometkiwi-da", "--context-length", str(cfg["context_length"])],
+            env=env, stdout=subprocess.PIPE, stderr=log, check=True,
+        )
+    scores = {}
+    with (work / "result_aligned.jsonl").open("rb") as stream:
+        for line in stream:
+            row = _load(line)
+            key = row["doc_id"]
+            if key not in groups or key in scores:
+                raise ValueError("unexpected document ID in SEGALE output")
+            scores[key] = {"segale_comet_qe": row["comet-qe"], "segale_metricx_qe": row["metricx-qe"]}
+    if scores.keys() != groups.keys():
+        raise ValueError("missing SEGALE document scores")
+    values = _load(result.stdout)["document_scores"]
+    for key, value in zip(groups, values, strict=True):
+        scores[key]["doc_comet"] = value
+    if any(not math.isfinite(value) for row in scores.values() for value in row.values()):
+        raise ValueError("nonfinite document score")
+    return scores
+
+
+def run(config, *, output=None):
     root = Path(config["run_dir"])
     cfg = config["metric_comparison"]
-    out = root / cfg["out"]
+    out = (output if output is not None else root / cfg["out"]).resolve()
     private_workspace(out.parent)
     if out.exists():
         raise FileExistsError(out)
+    document = cfg.get("document_metrics")
+    if document is not None:
+        aligned = root / document["aligned"]
+        if not aligned.is_file():
+            raise FileNotFoundError(f"missing SEGALE-aligned benchmark input: {aligned}")
     rows, requests, spans, _, _ = mqm_benchmark.inputs(config)
     plan_id, judgments = load_judgments(root / config["mqm_benchmark"]["out"], requests)
     comparisons, _ = mqm_benchmark.compare(rows, judgments, spans)
@@ -144,12 +229,31 @@ def run(config):
         names.append("metricx_qe_delta")
         metadata["metricx"] = {"model": neural["model_id"], "max_input_tokens": neural["max_input_tokens"],
                               "request_coverage": len(penalties)}
+    if document is not None:
+        with TemporaryDirectory(dir=out.parent) as tmp:
+            penalties = document_scores(document, root, requests, rows, Path(tmp))
+        directions = {"segale_comet_qe": -1, "segale_metricx_qe": 1, "doc_comet": -1}
+        for row in rows:
+            original = row["original"]
+            for variant in row["variants"].values():
+                key = variant["key"]
+                if original in penalties and key in penalties:
+                    scores[key].update({name: sign * (penalties[key][name] - penalties[original][name])
+                                        for name, sign in directions.items()})
+        names.extend(directions)
+        metadata["document_metrics"] = {"aligned_sha256": document["aligned_sha256"],
+                                        "request_coverage": len(penalties),
+                                        "doc_comet_context_length": document["context_length"]}
     tables = summarize(comparisons, scores, names)
     failures = Counter(r["reason"] for r in judgments.values() if r["status"] != "scored")
     result = {"plan_sha256": plan_id, "metrics": metadata, "mqm_status": Counter(r["status"] for r in judgments.values()),
               "mqm_failures": failures, "summary": tables}
-    if neural is not None:
+    if neural is not None or document is not None:
         result["common_support"] = summarize(comparisons, scores, names, common_support=True)
+    if document is not None and neural is not None:
+        result["document_common_support"] = summarize(
+            comparisons, scores, [name for name in names if name != "metricx_qe_delta"], common_support=True,
+        )
     with TemporaryDirectory(dir=out.parent) as tmp:
         stage = Path(tmp)
         (stage / "results.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

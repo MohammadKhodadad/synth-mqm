@@ -243,7 +243,7 @@ def run(config, *, approval=None):
     if not isinstance(config["sections"], list) or not isinstance(config["formats"], list):
         raise ValueError("sections and formats must be lists")
     sections, formats = set(config["sections"]), set(config["formats"])
-    if not sections or sections - {"corpus", "perturbations", "shortcuts", "wmt24pp", "mqm"}:
+    if not sections or sections - {"corpus", "perturbations", "shortcuts", "wmt24pp", "mqm", "metrics"}:
         raise ValueError("unknown or empty analysis sections")
     mode = config["mqm_benchmark"]["mode"] if "mqm" in sections else None
     if "mqm" in sections and mode not in ("prepare", "report", "live"):
@@ -255,6 +255,10 @@ def run(config, *, approval=None):
     if not formats or formats - {"csv", "json", "tex"} or config["shortcut_split"] not in SPLITS:
         raise ValueError("invalid output formats or shortcut split")
     root = Path(config["run_dir"])
+    if sections == {"metrics"}:
+        from . import metrics
+
+        return metrics.run(config)
     if mode:
         from . import mqm_benchmark
 
@@ -329,6 +333,12 @@ def run(config, *, approval=None):
                 result["mqm"] = report["summary"]
                 if "tex" in formats:
                     (stage / "calibration.tex").write_bytes((mqm_out / "calibration.tex").read_bytes())
+        if "metrics" in sections:
+            from . import metrics
+
+            metric_out = metrics.run(config, output=stage / "metrics")
+            metric_result = _load((metric_out / "results.json").read_bytes())
+            binding["metrics_plan_sha256"] = metric_result["plan_sha256"]
         (stage / "inputs.json").write_text(json.dumps(binding, indent=2), encoding="utf-8")
         if "json" in formats:
             (stage / "results.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
