@@ -72,6 +72,7 @@ def test_unified_metrics_only_does_not_dispatch_mqm(tmp_path, monkeypatch):
 
 
 def test_document_runners_share_verified_windows(tmp_path, monkeypatch):
+    monkeypatch.setattr(metrics, "private_workspace", lambda path: None)
     aligned = tmp_path / "aligned.jsonl"
     windows = [
         {"doc_id": "original", "seg_id": 1, "src": "A B", "ref": "C D", "tgt": "C D"},
@@ -106,3 +107,41 @@ def test_document_runners_share_verified_windows(tmp_path, monkeypatch):
     requests["variant"] = (Request("fr", "en", "A B", "C D"), {}, 1)
     with pytest.raises(ValueError, match="does not preserve"):
         metrics.document_scores(cfg, tmp_path, requests, rows, tmp_path)
+
+
+def test_official_alignment_receipt_records_omitted_requests(tmp_path, monkeypatch):
+    monkeypatch.setattr(metrics, "private_workspace", lambda path: None)
+    cfg = {"segale_eval": __file__, "home": tmp_path,
+           "alignment": {"pairs": ["en-de"], "python": __file__, "laser2_dir": str(tmp_path), "laser2_sha256": {}}}
+    for name in ("laser2.pt", "laser2.spm", "laser2.cvocab"):
+        (tmp_path / name).write_bytes(b"fixture")
+        cfg["alignment"]["laser2_sha256"][name] = sha256(b"fixture").hexdigest()
+    requests = {key: (Request("en", "de", "A B", text), {}, 1)
+                for key, text in (("original", "C D"), ("variant", "E F"))}
+    rows = [{"pair": "en-de", "original": "original", "variants": {"edit": {"key": "variant"}}}]
+
+    def upstream(command, **kwargs):
+        path = command[3]
+        if command[1].name == "gen_aligned_ref.py":
+            assert "--two_side" in command and kwargs["check"]
+            assert json.loads(path.read_text(encoding="utf-8"))["sys_id"] == "glass"
+            path.with_suffix("").mkdir()
+            (path.with_suffix("") / "spacy_alignment_summary.json").write_text("{}")
+            path.with_name("spacy_reference.jsonl").write_bytes(path.read_bytes())
+        else:
+            refs = [json.loads(line) for line in command[5].read_bytes().splitlines()]
+            assert [ref["doc_id"] for ref in refs] == ["original", "variant"]
+            output = path.with_suffix("")
+            output.mkdir()
+            metrics.write_jsonl(output / "aligned_spacy_system.jsonl", (
+                ref | {"ref": ref["tgt"]} for ref in refs
+            ))
+
+    monkeypatch.setattr(metrics.subprocess, "run", upstream)
+    aligned = tmp_path / "aligned.jsonl"
+    report = metrics.prepare_document_alignment(cfg, aligned, requests, rows, "plan")
+    assert report["omitted_requests"] == 1
+    assert [json.loads(line)["doc_id"] for line in aligned.read_bytes().splitlines()] == ["original"]
+    assert metrics.prepare_document_alignment(cfg, aligned, requests, rows, "plan") == report
+    with pytest.raises(ValueError, match="policy or plan mismatch"):
+        metrics.prepare_document_alignment(cfg, aligned, requests, rows, "changed")

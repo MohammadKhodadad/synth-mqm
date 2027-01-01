@@ -270,6 +270,7 @@ git clone https://github.com/NVlabs/SEGALE.git
 git -C SEGALE checkout bc19b2bb2bcde0bc2d6154dc2b86024b673e319c
 git -C SEGALE submodule update --init --recursive
 git -C SEGALE apply --unidiff-zero "$SYNTHMQM/research/paper/upstream/segale-cpu.patch"
+git -C SEGALE apply --unidiff-zero "$SYNTHMQM/research/paper/upstream/segale-local-alignment.patch"
 
 git clone https://github.com/microsoft/gpt-MT.git
 git -C gpt-MT checkout d64e21fbc0fa60f3e9ca70bfe4cddf1488177531
@@ -325,8 +326,25 @@ candidate, and unchanged target modulo whitespace. SEGALE and doc-COMET
 then score those same windows locally, and only aggregate results are
 exported. The comparison uses SEGALE's QE outputs, not scores against
 the unchanged target as a reference. If eligible pairs are missing, they
-count against coverage. Preparing the verified GLASS alignment remains a
-separate prerequisite.
+count against coverage.
+
+To generate the alignment from the frozen sample in the same invocation,
+set `document_metrics.alignment` instead of `aligned_sha256`:
+
+| Key | Value |
+| --- | --- |
+| `pairs` | Explicit list of ordered pilot directions supported by upstream spaCy, e.g. `["en-de", "de-en"]` |
+| `python` | Absolute path to the separate CPU alignment interpreter with SEGALE, LASER2, Vecalign and the requested spaCy models |
+| `laser2_dir` | Directory containing local LASER2 files |
+| `laser2_sha256` | SHA-256 map for `laser2.pt`, `laser2.spm`, and `laser2.cvocab` |
+
+The runner invokes the upstream reference and candidate alignment scripts,
+saves the private alignment and a plan-bound receipt, and reuses that
+alignment on retry. It counts any request whose text the upstream
+alignment fails to preserve as omitted. Keep scoring and alignment
+environments separate: LASER's Fairseq dependencies and COMET's
+dependencies need different Hydra versions. The alignment checkout needs
+a C/C++ compiler for the pinned Vecalign/Fairseq extensions.
 
 ## Legacy CX pipeline stages
 

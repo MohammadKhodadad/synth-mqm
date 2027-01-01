@@ -1,0 +1,23 @@
+diff --git a/gen_aligned_ref.py b/gen_aligned_ref.py
+--- a/gen_aligned_ref.py
++++ b/gen_aligned_ref.py
+@@ -39 +39 @@
+-VECALIGN_DIR = "/home/shuoyangd/workspace/long-context-mt-eval/lcme-emnlp/vecalign"
++VECALIGN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vecalign")
+@@ -147 +147,5 @@
+-    else:
++    elif model is not None:
++        with open(input_file, encoding="utf-8") as f:
++            lines = f.read().splitlines()
++        np.asarray([model.encode_sentences([line])[0] for line in lines], dtype=np.float32).tofile(embed_file)
++    else:
+@@ -658,0 +663,3 @@
++    if "SEGALE_LASER2_DIR" in os.environ:
++        from laser_encoders import LaserEncoderPipeline
++        model = LaserEncoderPipeline(model_dir=os.environ["SEGALE_LASER2_DIR"], laser="laser2")
+diff --git a/segale_align.py b/segale_align.py
+--- a/segale_align.py
++++ b/segale_align.py
+@@ -37 +37 @@
+-LASER_DIR = "/opt/LASER"
++LASER_DIR = os.environ.get("SEGALE_LASER2_DIR", "/opt/LASER")
