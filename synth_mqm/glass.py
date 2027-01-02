@@ -39,15 +39,18 @@ def read_config(path):
             or abs(sum(splits[k] for k in ("train", "validation", "test")) - 1) > 1e-9):
         raise StageError("invalid GLASS sampling, split or offline policy")
     budget_limits(config)
-    if (not rules["enabled"] or not rules["record_error_spans"] or not rules["reject_duplicate_candidates"]
+    if (type(mqm["enabled"]) is not bool or not rules["enabled"]
+            or not rules["record_error_spans"] or not rules["reject_duplicate_candidates"]
             or rules["candidates_per_pair"] != 3 or rtt["provider"] != "argos"
             or set(rtt["types"]) != {"multi_hop", "low_resource"} or rtt["max_candidates_per_pair"] != 1
             or rtt["types"]["multi_hop"]["hops"] != [3, 4] or rtt["types"]["low_resource"]["hops"] != [1]
             or not 0 <= rtt["target_candidates"] <= sample["target_pairs"]
-            or mqm["source"] != "multi_eurlex" or mqm["split"] != "train" or mqm["allow_bundles"]
-            or mqm["quotas"] != {"short": 100, "medium": 200, "long": 300}
-            or sum(mqm["candidate_quotas"].values()) != 600 or not mqm["require_approval"]
-            or not mqm["blind"] or not 0 <= mqm["max_cost_usd"] <= 5
+            or (mqm["enabled"] and (
+                mqm["source"] != "multi_eurlex" or mqm["split"] != "train" or mqm["allow_bundles"]
+                or mqm["quotas"] != {"short": 100, "medium": 200, "long": 300}
+                or sum(mqm["candidate_quotas"].values()) != 600 or not mqm["require_approval"]
+                or not mqm["blind"] or not 0 <= mqm["max_cost_usd"] <= 5
+            ))
             or config["validation"] != {"verify_token_lengths": True, "max_tokens_per_side": 8192,
                                          "allow_truncation": False, "verify_error_spans": True,
                                          "verify_split_isolation": True, "verify_bundle_lineage": True,
@@ -294,11 +297,14 @@ def run(config_path, base_path, receipt, out, packages=None):
                 yield {"base": row, "candidates": candidates}
 
         pool = _write(out / "groups.jsonl", grouped())
-        mqm = plan_mqm(groups(), config)
-        plan = _write(out / "mqm-plan.json", [mqm])
+        plan = blocked = None
+        if config["mqm"]["enabled"]:
+            mqm = plan_mqm(groups(), config)
+            plan = _write(out / "mqm-plan.json", [mqm])
+            blocked = mqm["blocked"]
     manifest = {
         "status": "offline_not_approved", "config": config, "implementation_sha256": code,
-        "pool": pool, "mqm_plan": plan, "mqm_blocked": mqm["blocked"],
+        "pool": pool, "mqm_plan": plan, "mqm_blocked": blocked,
         "splits": {s: {t: counts[s, t] for t in BOUNDS} for s in ("train", "validation", "test")},
         "shortfalls": {t: n - sum(v for (_, tier), v in counts.items() if tier == t)
                        for t, n in config["sampling"]["tiers"].items()},

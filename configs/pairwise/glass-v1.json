@@ -79,25 +79,7 @@
   },
   "llm_perturbation": {"enabled": false},
   "better": {"enabled": false},
-  "mqm": {
-    "enabled": true,
-    "blind": true,
-    "split": "train",
-    "source": "multi_eurlex",
-    "lanes": ["de", "es", "fr", "pt"],
-    "allow_bundles": false,
-    "quotas": {"short": 100, "medium": 200, "long": 300},
-    "candidate_quotas": {
-      "rule_sparse": 100,
-      "rule_medium": 120,
-      "rule_heavy": 140,
-      "rtt_multi_hop": 120,
-      "rtt_low_resource": 120
-    },
-    "score_original": true,
-    "max_cost_usd": 5,
-    "require_approval": true
-  },
+  "mqm": {"enabled": false},
   "validation": {
     "verify_token_lengths": true,
     "max_tokens_per_side": 8192,

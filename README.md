@@ -77,9 +77,9 @@ uv run --offline python -m synth_mqm.glass --config "$GLASS_CONFIG" --base-confi
 ```
 
 Provision Argos packages and splitters locally or explicitly disable `rtt_perturbation.enabled`.
-The runner writes `groups.jsonl` (assumed originals, split, group and candidate outcomes),
-`mqm-plan.json` (offline estimates only) and `manifest.json` (hashes and achieved counts).
-Rerun unchanged to resume interrupted generation. Review shortfalls and blocked plans before use.
+The runner writes `groups.jsonl` (assumed originals, split, group and candidate outcomes)
+and `manifest.json` (hashes and achieved counts). Rerun unchanged to resume interrupted
+generation. Review shortfalls before use.
 
 V2 targets 36,000 originals (3,600 short, 14,400 medium, 18,000 long) across available
 directions, split by work before perturbation. Three strengths give up to 108,000 rule slots,
@@ -91,11 +91,10 @@ row. Join `pair_id` and `method` back to `groups.jsonl` for provenance, spans an
 These are not approved preferences. Missing Argos assets restrict usable lanes and pivots;
 check the `argos` progress events and reported outcomes.
 
-Only blind MQM uses the four English–MultiEURLEX lanes (DE, ES, FR, PT). Select 100 short,
-200 medium and 300 long genuine MultiEURLEX training pairs **in total**, not per language.
-The candidate quotas partition those same 600 groups. Score the original and one variant
-per group. Report shortfalls without substituting other sources, splits or tiers.
-Paid judging requires a pricing check against the $5 cap and explicit approval.
+The shipped generation profiles disable MQM planning and write no `mqm-plan.json`.
+The paper's multi-source MQM benchmark is configured in the analysis stage below.
+Historical generation configs can still produce their original offline plans;
+they cannot submit judging requests.
 
 ### Config-driven paper analysis
 

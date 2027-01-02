@@ -239,7 +239,9 @@ def test_glass_consumes_only_verified_base_and_reports_unfilled_quotas(supplied,
     _json(receipt, {"action": "verify", "manifest_sha256": digest, "output": verified})
     export = glass.run(cfg, path, receipt, out / "groups")
     report = json.loads((out / "groups" / "manifest.json").read_bytes())
-    assert report["mqm_blocked"] and report["pool"]["rows"] == len(rows)
+    assert report["mqm_plan"] is None and report["mqm_blocked"] is None
+    assert not (out / "groups" / "mqm-plan.json").exists()
+    assert report["pool"]["rows"] == len(rows)
     assert sum(report["shortfalls"].values()) == settings["sampling"]["target_pairs"] - len(rows)
     assert sum(report["outcomes"].values()) == len(rows) * 4
     if version == "v2":

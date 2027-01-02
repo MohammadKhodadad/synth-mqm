@@ -1,5 +1,4 @@
 import json
-from pathlib import Path
 
 import pytest
 
@@ -11,9 +10,12 @@ from synth_mqm.pairwise_negatives import EVIDENCE, StageError, fingerprint
 
 
 def config(tiers, methods):
-    cfg = json.loads(Path("configs", "pairwise", "glass-v1.json").read_text())
-    cfg["mqm"].update(quotas=tiers, candidate_quotas=methods)
-    return cfg
+    return {"mqm": {
+        "enabled": True, "blind": True, "split": "train", "source": "multi_eurlex",
+        "lanes": ["de", "es", "fr", "pt"], "allow_bundles": False,
+        "quotas": tiers, "candidate_quotas": methods, "score_original": True,
+        "max_cost_usd": 5, "require_approval": True,
+    }}
 
 
 def row(work, count=512, lang="de", *, excerpt=False):
@@ -71,7 +73,10 @@ def test_one_choice_per_pair_and_unusable_candidates_leave_shortfalls():
 
 
 def test_default_full_quota_does_not_bypass_five_dollar_cap():
-    cfg = json.loads(Path("configs", "pairwise", "glass-v1.json").read_text())
+    cfg = config({"short": 100, "medium": 200, "long": 300}, {
+        "rule_sparse": 100, "rule_medium": 120, "rule_heavy": 140,
+        "rtt_multi_hop": 120, "rtt_low_resource": 120,
+    })
     methods = (m for m, n in cfg["mqm"]["candidate_quotas"].items() for _ in range(n))
     groups = ((row(str(i), count), [variant("changed" * 7000 if count == 8192 else "changed", method)])
               for i, (count, method) in enumerate(zip([512] * 100 + [2048] * 200 + [8192] * 300, methods, strict=True)))
