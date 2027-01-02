@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from research.paper import analyze, metrics
+from research.paper import analyze, metric_tables, metrics
 from research.paper.sentalign_input import linked_segments
 from synth_mqm.pairwise_mqm_judge import Request
 from synth_mqm.pairwise_negatives import fingerprint
@@ -73,6 +73,27 @@ def test_common_support_excludes_metric_abstentions():
     assert [(r["metric"], r["mqm_overlap"], r["auc"]) for r in common if r["dimension"] == "overall"] == [
         ("lexical", 2, 1), ("qe", 2, 0.5),
     ]
+
+
+def test_paired_exports_preserve_sign_and_paired_support(tmp_path):
+    names = ["bleu_distance", "sentalign_doc_comet", "mqm"]
+    rows = [{"original": "orig", "target_tokens": 200,
+             "variants": {"edit": {"key": "scored"}, "other": {"key": "missing"}}}]
+    comparisons = [
+        {"key": "scored", "tier": "long", "method": "rule_sparse", "pair": "en-de",
+         "delta": 5, "original_penalty": 1, "variant_penalty": 2},
+        {"key": "missing", "tier": "long", "method": "rule_sparse", "pair": "en-de", "delta": None},
+    ]
+    cases = list(metrics.paired_cases(comparisons, rows, {"scored": {"bleu_distance": 12},
+                                                         "missing": {"bleu_distance": 4}},
+                                      names, {"sentalign_doc_comet": {"orig": 0.75, "scored": 0.5}}))
+    assert (cases[4]["original"], cases[4]["perturbed"], cases[4]["delta"]) == (0.75, None, None)
+    crossed = [r for r in metric_tables.breakdown(cases, names) if r["tier"] == "long" and r["method"] == "rule_sparse"]
+    assert [(r["scored"], r["original"], r["perturbed"], r["delta"]) for r in crossed] == [
+        (2, 100, 92, -8), (1, 0.75, 0.5, -0.25), (1, 5, 10, 5),
+    ]
+    metric_tables.export(tmp_path, cases, names, ["tex"])
+    assert r"100.00 to 92.00\\(-8.00\%); 2/2" in (tmp_path / "metric-response.tex").read_text(encoding="ascii")
 
 
 def test_unified_metrics_only_does_not_dispatch_mqm(tmp_path, monkeypatch):

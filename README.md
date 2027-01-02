@@ -357,6 +357,14 @@ checks complete text coverage before scoring. The JSON report records
 alignment and scoring wall times separately; a cached alignment retains
 the time of its original build. This mode runs doc-COMET only.
 
+The metrics output also includes `paired-scores.csv` (private request keys and
+scores, no text) and `metric-response.csv` (overall, length, perturbation, and
+crossed breakdowns). Missing scores have blank fields, not zeros. With `tex`
+in `formats`, the runner generates `metric-response.tex`; place it beside the
+paper source to include the table. For a scoring-only replay, use the same
+alignment path and policy with a new output directory and an optional
+`document_metrics.scoring_log` path to retain the previous scoring log.
+
 ## Legacy CX pipeline stages
 
 | Stage | Behavior |

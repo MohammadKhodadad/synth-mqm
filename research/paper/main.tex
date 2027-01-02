@@ -381,11 +381,18 @@ not establish which translation a human would prefer.
 \paragraph{Metric comparison.}
 We score all 600 variants against their unchanged full targets
 with SacreBLEU and chrF++ \citep{post2018,popovic2017}.
+\IfFileExists{metric-response.tex}{%
+\input{metric-response.tex}%
+Table~\ref{tab:metric-response} shows paired means, changes and
+coverage. Lexical distances measure edit footprint, not quality.
+Length strata differ in document and edit mix.
+}{%
 Mean BLEU distances ($100-$score) are 12.80, 4.57 and 1.88
 for short, medium and long inputs; chrF++ distances are 8.92,
 2.64 and 0.86. These measure edit footprint, not quality against
 an independent reference. The strata differ in document and edit
 mix, so the trend does not isolate a causal length effect.
+}
 On the 318 valid automated MQM pairs, AUROC for higher-penalty
 variants versus ties or improvements is 0.573 for BLEU distance
 and 0.511 for chrF++ distance.

@@ -18,7 +18,7 @@ from time import perf_counter
 from synth_mqm.pairwise_negatives import fingerprint
 from synth_mqm.pairwise_wikimedia import _load, private_workspace
 
-from . import mqm_benchmark
+from . import metric_tables, mqm_benchmark
 from .analyze import METHODS, TIERS
 
 
@@ -125,6 +125,29 @@ def write_jsonl(path, rows):
     with path.open("w", encoding="utf-8") as stream:
         for row in rows:
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def paired_cases(comparisons, rows, scores, names, request_scores):
+    originals = {v["key"]: (row["original"], row["target_tokens"])
+                 for row in rows for v in row["variants"].values()}
+    for comparison in comparisons:
+        key = comparison["key"]
+        original, tokens = originals[key]
+        for name in names:
+            before = after = None
+            if name in metric_tables.LEXICAL:
+                before, after = 100, 100 - scores[key][name]
+            elif name == "mqm":
+                if comparison["delta"] is not None:
+                    before = 1000 * comparison["original_penalty"] / tokens
+                    after = 1000 * comparison["variant_penalty"] / tokens
+            else:
+                values = request_scores[name]
+                before, after = values.get(original), values.get(key)
+            yield {"original_key": original, "variant_key": key, "tier": comparison["tier"],
+                   "method": comparison["method"], "pair": comparison["pair"], "metric": name,
+                   "original": before, "perturbed": after,
+                   "delta": after - before if before is not None and after is not None else None}
 
 
 def prepare_document_alignment(cfg, aligned, requests, rows, plan_id):
@@ -330,7 +353,9 @@ def document_scores(cfg, root, requests, rows, stage):
     src, hyp, ids = (work / name for name in ("source.txt", "candidate.txt", "docids.txt"))
     for path, field in ((src, "src"), (hyp, "tgt"), (ids, "doc_id")):
         path.write_text("".join(item[field] + "\n" for group in groups.values() for item in group), encoding="utf-8")
-    with aligned.with_suffix(".scoring.log").open("wb") as log:
+    log_path = root / cfg["scoring_log"] if "scoring_log" in cfg else aligned.with_suffix(".scoring.log")
+    private_workspace(log_path.parent)
+    with log_path.open("wb") as log:
         if not sentalign:
             subprocess.run([python, segale, "--input_file", str(inputs)], env=env,
                            stdout=log, stderr=log, check=True)
@@ -382,9 +407,11 @@ def run(config, *, output=None):
     scores, metadata = lexical_scores(requests, rows)
     timings = {"lexical_seconds": perf_counter() - started}
     names = ["bleu_distance", "chrfpp_distance"]
+    request_scores = {}
     neural = cfg["metricx"]
     if neural is not None:
         penalties = metricx_penalties(requests, neural)
+        request_scores["metricx_qe_delta"] = penalties
         for row in rows:
             original = row["original"]
             for variant in row["variants"].values():
@@ -413,6 +440,7 @@ def run(config, *, output=None):
         directions = {"segale_comet_qe": -1, "segale_metricx_qe": 1, "doc_comet": -1}
         if sentalign:
             directions = {"sentalign_doc_comet": -1}
+        request_scores.update({name: {key: values[name] for key, values in penalties.items()} for name in directions})
         for row in rows:
             original = row["original"]
             for variant in row["variants"].values():
@@ -444,6 +472,11 @@ def run(config, *, output=None):
             writer = csv.DictWriter(stream, fieldnames=list(tables[0]))
             writer.writeheader()
             writer.writerows(tables)
+        paired_names = [*names, "mqm"]
+        metric_tables.export(
+            stage, list(paired_cases(comparisons, rows, scores, paired_names, request_scores)),
+            paired_names, config.get("formats", ()),
+        )
         stage.rename(out)
     return out
 
