@@ -159,73 +159,53 @@ Indented rows are subsets; pair counts are shown for parent groups.}
 \begin{table*}[t]
 \centering
 \small
-\begin{tabular}{lrrrrrrr}
+\begin{tabular}{lrrrrr}
 \toprule
-& Short & \multicolumn{2}{c}{Medium} & \multicolumn{2}{c}{Long}
-& \multicolumn{2}{c}{Long on both sides}\\
-\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}
-Resource & Native & Native & Bundle & Native & Bundle & Native & Bundle\\
+& Short & \multicolumn{2}{c}{Medium} & \multicolumn{2}{c}{Long}\\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}
+Resource & Native & Native & Bundle & Native & Bundle\\
 \midrule
-MultiEURLEX & 2,000 & 6,000 & 0 & 6,000 & 0 & 5,985 & 0\\
-Wikimedia CX & 2,000 & 6,000 & 0 & 2,850 & 3,150 & 1,630 & 2,836\\
-UN Parallel Corpus & 2,000 & 72 & 6 & 0 & 1,531 & 0 & 1,329\\
-SciELO & 2,000 & 12 & 2 & 4 & 1,070 & 0 & 1,070\\
-OPUS-100 & 2,000 & 29 & 3 & 2 & 646 & 1 & 635\\
-DocHPLT & 2,000 & 44 & 0 & 0 & 516 & 0 & 300\\
-Par3 & 2,000 & 482 & 2 & 9 & 204 & 5 & 190\\
+MultiEURLEX & 2,000 & 6,000 & 0 & 6,000 & 0\\
+Wikimedia CX & 2,000 & 6,000 & 0 & 2,850 & 3,150\\
+UN Parallel Corpus & 2,000 & 72 & 6 & 0 & 1,531\\
+SciELO & 2,000 & 12 & 2 & 4 & 1,070\\
+OPUS-100 & 2,000 & 29 & 3 & 2 & 646\\
+DocHPLT & 2,000 & 44 & 0 & 0 & 516\\
+Par3 & 2,000 & 482 & 2 & 9 & 204\\
 \midrule
-Total & 14,000 & 12,639 & 13 & 8,865 & 7,117 & 7,621 & 6,360\\
+Total & 14,000 & 12,639 & 13 & 8,865 & 7,117\\
 \bottomrule
 \end{tabular}
 \caption{Selected bilingual records (42,634 total), not scanned observations. Short records are always native.
-The last two columns are subsets of the long columns, not additional records.
 Zeros describe this selection, not the upstream resources.}
 \label{tab:inventory}
 \end{table*}
 
 \section{Comparing Native Units and Bundles}
 
-\subsection{Audit design}
+\subsection{How we count comparable pairs}
 
-\paragraph{Two definitions of long.}
-Our primary population has $L>2{,}048$. For a sensitivity analysis
-we require $\min(x,y)>2{,}048$ within the same selected population.
-This tests whether both sides offer a long input. It does not
-simulate rerunning selection under a different quota policy.
+We use the GLASS long tier: a record qualifies when either side
+exceeds 2,048 tokens. For each comparison, we pair one native
+unit with one bundle without reusing records. For example, a
+group with three native units and five bundles yields three
+comparisons.
 
-\paragraph{Matching capacity.}
-We ask how many distinct comparisons can pair one native unit with
-one bundle, with neither record used twice. A matching rule partitions
-records into cells $c$. If $N_c$ and $B_c$ are their native and
-bundle counts, the maximum number is
-\begin{equation}
- M = \sum_c \min(N_c,B_c).
- \label{eq:capacity}
-\end{equation}
-Every comparison consumes one record of each type. Within each
-cell the smaller group can be paired with distinct members of the
-larger. Additional constraints can only reduce capacity.
+\paragraph{What must match?}
+We first require the same resource, then the same ordered
+language pair. Our main rule also matches the first-side lengths
+in 512-token bins and does the same for the second-side lengths.
+For example, a long first side does not match a long second side.
+Matching only the longer side or ignoring side order is looser.
 
-We first match on resource, then add ordered language pair. For
-length we use $b_w(z)=\lfloor(z-1)/w\rfloor$. Our main rule adds
-both $b_{512}(x)$ and $b_{512}(y)$ in their original order.
-We compare this with matching only the longer side or sorting the
-two lengths before binning, which discards side orientation.
+\paragraph{Could small groups explain the low count?}
+We shuffle the native and bundle labels 1,000 times within
+each resource and ordered language pair, keeping the text
+lengths and the number of each label fixed. This gives a
+reference count for the same data if the labels were unrelated
+to length within those groups. It is not a significance test.
 
-\paragraph{A reference distribution for sparse cells.}
-Sparse cells alone can limit matches. We permute provenance labels
-within each resource--pair stratum, preserving length vectors and
-bundle counts but removing their within-stratum association.
-
-For a stratum of size $n$ with $b$ bundles and a cell of size $t$,
-the shuffled bundle count $K$ follows a hypergeometric distribution
-with parameters $(n,b,t)$. The cell contributes
-$\mathbb{E}[\min(K,t-K)]$ to the expected capacity. We sum these
-expectations and use 1,000 shuffles to describe variation. This is a
-diagnostic, not a random-assignment test: selection uses length and
-records can share works.
-
-\subsection{A similar length tail hides asymmetric inputs}
+\subsection{Similar lengths do not guarantee matches}
 
 \begin{table}[t]
 \centering\small
@@ -238,7 +218,6 @@ Median of $L$ & 3,897 & 3,728\\
 75th percentile of $L$ & 5,511 & 5,314\\
 $L>4{,}096$ & 4,066 & 3,271\\
 $L>6{,}144$ & 1,599 & 1,594\\
-Both sides $>2{,}048$ & 7,621 (86.0\%) & 6,360 (89.4\%)\\
 \bottomrule
 \end{tabular}
 \caption{Longer-side token counts (nearest-rank quantiles) and
@@ -247,49 +226,45 @@ numbers of records beyond two thresholds.}
 \end{table}
 
 Native units and bundles have similar longer-side tails
-(Table~\ref{tab:length}), but the two-sided criterion retains
-a smaller share of CX sections than CX bundles
-(Table~\ref{tab:inventory}). Changing the length definition thus
-changes even the composition of a within-CX comparison.
+(Table~\ref{tab:length}). These pooled counts do not tell us
+whether a bundle and a native unit have similar lengths in
+the same resource and language direction.
 
 \subsection{How many comparisons remain?}
 
 \begin{table}[t]
 \centering\small
-\begin{tabular}{lrr}
+\begin{tabular}{lr}
 \toprule
-Matching rule & Either & Both\\
+Matching rule & Comparisons\\
 \midrule
-No constraints & 7,117 & 6,360\\
-Resource & 2,865 & 1,636\\
-Resource and pair & 1,544 & 992\\
-\quad + longer side & 947 & 542\\
-\quad + sorted sides & 524 & 407\\
-\quad + ordered sides & \textbf{418} & \textbf{346}\\
+No constraints & 7,117\\
+Same resource & 2,865\\
+Same resource and pair & 1,544\\
+\quad + bin for longer side & 947\\
+\quad + bins, ignoring side order & 524\\
+\quad + bins, keeping side order & \textbf{418}\\
 \midrule
-Ordered, width 256 & 291 & 246\\
-Ordered, width 1,024 & 692 & 555\\
+Ordered bins, width 256 & 291\\
+Ordered bins, width 1,024 & 692\\
 \midrule
-Main rule: CX matches & 415 & 343\\
-Main rule: shuffle mean & 1,244.7 & --\\
-Main rule: shuffle 95\% range & 1,217--1,272 & --\\
+Main rule: CX matches & 415\\
+Main rule: shuffle mean & 1,244.7\\
+Main rule: shuffle central 95\% & 1,217--1,272\\
 \bottomrule
 \end{tabular}
-\caption{Maximum disjoint native--bundle comparisons and the
-central 95\% range of the shuffle diagnostic. Either and
-Both specify which sides must exceed 2,048 tokens. Indented rules
-each add a different 512-token length constraint to resource and
-ordered language pair.}
+\caption{Maximum native--bundle comparisons without reusing records.
+Indented rows each add a different 512-token bin rule to resource
+and ordered language pair. The main rule keeps side order.}
 \label{tab:matches}
 \end{table}
 
 Matching capacity falls as we add resource, pair and length
 constraints (Table~\ref{tab:matches}). Almost every match under
-the main rule comes from CX. The observed capacity is about one
-third of the shuffle mean, close to the exact expectation of
-1,244.2. Sparse cells and resource--language imbalance alone do
-not explain the gap: within strata, native units and bundles
-occupy different length bins.
+the main rule comes from CX. The observed count is about one
+third of the shuffle mean. Small groups and resource--language
+imbalance alone do not explain the gap: within those groups,
+native units and bundles occupy different length bins.
 
 No resource supplies both full documents and bundles at long
 lengths. A difference in their average scores could therefore
@@ -302,9 +277,8 @@ native--bundle comparison is almost entirely a test on CX.
 WMT24++ provides post-edited segments with document identifiers
 \citep{deutsch2025}. We exclude flagged sources and canaries, join
 the remaining segments by locale, domain and document ID, and
-retokenize both sides. No group crosses the long threshold
-(Table~\ref{tab:external}). The contrast reflects length selection,
-not better translations or more complete documents.
+retokenize both sides. No group crosses the GLASS long threshold
+(Table~\ref{tab:external}).
 
 \begin{table}[t]
 \centering\small
@@ -315,12 +289,9 @@ Coverage measure & Value\\
 WMT24++ English-source locales & 10\\
 WMT24++ segments / joined groups & 9,600 / 1,700\\
 WMT24++ maximum tokens on either side & 1,869\\
-GLASS native, long on both sides & 27.3\%\\
-GLASS bundles, long on both sides & 96.2\%\\
 \bottomrule
 \end{tabular}
-\caption{External length coverage. GLASS percentages are
-median shares across the seven corresponding language pairs.}
+\caption{Length coverage in the joined WMT24++ subset.}
 \label{tab:external}
 \end{table}
 
@@ -537,10 +508,18 @@ a729dd65524f54e73ac86d9f4bb71038\\
 
 \section{Worked Matching Example}
 
+For each group $c$ under a matching rule, let $N_c$ and $B_c$
+be its native and bundle counts. The maximum number of matches is
+\begin{equation}
+ M = \sum_c \min(N_c,B_c).
+ \label{eq:capacity}
+\end{equation}
+For a side of length $z$, the bin at width $w$ is
+$\lfloor(z-1)/w\rfloor$.
+
 Consider a hypothetical stratum containing two native units and two
 bundles. Both native units have lengths $(3{,}100,2{,}100)$ and both
-bundles have lengths $(2{,}100,3{,}100)$. All four records meet the
-two-sided length criterion. Matching the longer side or sorting both
+bundles have lengths $(2{,}100,3{,}100)$. Matching the longer side or sorting both
 lengths admits two comparisons. Matching the two ordered lengths at
 width 512 admits none: the occupied cells are $(6,4)$ for native
 units and $(4,6)$ for bundles.
@@ -555,6 +534,7 @@ where infeasible binomial coefficients are zero. In the example,
 each cell contributes $2/3$ of a match in expectation. Linearity
 of expectation suffices even though the two cell counts are
 dependent. This calculation separates the effect of small cells
-from that of which records occupy them.
+from that of which records occupy them. The exact shuffle
+expectation for the main GLASS rule is 1,244.2 matches.
 \fi
 \end{document}
