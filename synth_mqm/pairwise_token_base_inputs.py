@@ -52,6 +52,8 @@ def config_settings(path):
     selection_keys = "targets max_bundles_per_source surplus_shorts_per_source"
     if isinstance(config["selection"], dict) and "packing_targets" in config["selection"]:
         selection_keys += " packing_targets"
+        if "min_long_bundles_per_source" in config["selection"]:
+            selection_keys += " min_long_bundles_per_source"
         packing = config["selection"]["packing_targets"]
         _keys(packing, "medium long", "packing targets")
         for name, values in packing.items():
@@ -78,6 +80,9 @@ def config_settings(path):
             or any(type(n) is not int or not 0 <= n <= cap_limit for n in caps.values())
             or type(select["surplus_shorts_per_source"]) is not int or not 0 <= select["surplus_shorts_per_source"] <= 200000):
         raise StageError("invalid token Base targets or bundle limits")
+    floor = select.get("min_long_bundles_per_source", 0)
+    if type(floor) is not int or not 0 <= floor <= caps["long"]:
+        raise StageError("invalid long bundle floor: must be between zero and the long bundle cap")
     return config, sha256(payload).hexdigest()
 
 

@@ -1,6 +1,7 @@
 import gzip
 import json
 import tarfile
+from collections import Counter
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -255,7 +256,8 @@ def test_glass_consumes_only_verified_base_and_reports_unfilled_quotas(supplied,
 
         options = json.loads(Path("research/paper/analysis.json").read_bytes())
         options["mqm_benchmark"].update(mode="prepare", approved_plan_sha256=None)
-        options.update(run_dir=str(out), base=".", base_config=str(path), verification=receipt.name,
+        options.update(sections=["corpus", "perturbations", "shortcuts", "wmt24pp", "mqm"],
+                       run_dir=str(out), base=".", base_config=str(path), verification=receipt.name,
                        generation="groups", base_sha256=digest, shortcut_split=triplets[0]["split"])
         with pytest.raises(FileNotFoundError):
             analyze.run(options)
@@ -439,6 +441,37 @@ def test_config_requires_both_bounded_bundle_caps(supplied, caps):
     _json(path, config)
     with pytest.raises(StageError, match="bundle limits"):
         config_settings(path)
+
+
+@pytest.mark.parametrize(("expanded", "floor", "error"), [
+    (False, 1, "selection"),
+    (True, True, "bundle floor"),
+    (True, 3, "bundle floor"),
+])
+def test_config_validates_optional_long_bundle_floor(supplied, expanded, floor, error):
+    config, path, *_ = supplied
+    if expanded:
+        config["selection"]["packing_targets"] = {"medium": [768], "long": [2560]}
+    config["selection"]["min_long_bundles_per_source"] = floor
+    _json(path, config)
+    with pytest.raises(StageError, match=error):
+        config_settings(path)
+
+
+@pytest.mark.parametrize("supplied", [12], indirect=True)
+def test_bundle_floor_shortfall_is_reported_after_replay(supplied):
+    config, path, *_ = supplied
+    config["selection"]["packing_targets"] = {"medium": [768], "long": [2560]}
+    config["selection"]["targets"]["long"] = 0
+    config["selection"]["min_long_bundles_per_source"] = 2
+    digest, manifest, rows = _build(supplied)
+    retained = Counter(r["source"] for r in rows if r["tier"] == "long" and r["origin"] == base.BUNDLE)
+    assert retained["scielo"] == 1
+    for source, receipt in manifest["source_eligibility"].items():
+        assert receipt["shortage_long"] == 0
+        assert receipt["retained_bundled_long"] == retained[source]
+        assert receipt["shortage_long_bundle_floor"] == 2 - retained[source]
+    assert base._run(path, "verify", digest)[1] == manifest["output"]
 
 
 @pytest.mark.parametrize("bad", ["missing_wikimedia_pin", "missing_holdout_pin", "candidate_capture", "missing_shard_pin",

@@ -76,7 +76,16 @@ def _pack(db, pair, name, counter, *, target, separator, load, texts_of, on_over
 def _bundles(db, pairs, counter, selection, limits, bucket, load):
     from .pairwise_token_base import SEPARATOR, _directed, _make_bundle, _texts
 
-    for name, limit in limits.items():
+    floor = selection.get("min_long_bundles_per_source", 0)
+    long_packed = 0
+
+    # Use leftover passages only after the ordinary long and medium packing passes.
+    def passes():
+        yield from limits.items()
+        if limits["long"] < floor:
+            yield "long", floor - long_packed
+
+    for name, limit in passes():
         if not limit:
             continue
         targets = deque(selection["packing_targets"][name])
@@ -97,6 +106,8 @@ def _bundles(db, pairs, counter, selection, limits, bucket, load):
             for node, _ in members:
                 db.execute("INSERT INTO spent VALUES (?)", (node,))
             targets.rotate(-1)
+            if name == "long":
+                long_packed += 1
             yield members, bundle
             limit -= 1
             if not limit:
@@ -142,7 +153,7 @@ def select_v2(graph, counter, selection, receipt, pair_counts):
     for source, stream in surplus.items():
         limits = {name: min(selection["targets"][name] - kept[source][name], selection["max_bundles_per_source"][name])
                   for name in ("long", "medium")}
-        if not any(limits.values()):
+        if not any(limits.values()) and not selection.get("min_long_bundles_per_source", 0):
             stream.close()
             continue
         pairs = set()

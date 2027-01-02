@@ -100,13 +100,20 @@ dumps do not establish article title/revision or row-level license evidence; thi
 does not invent them or clear the material for publication. Dump location and opaque section IDs
 are not page order, so the build does not concatenate them as supposedly contiguous excerpts.
 
-Per source, GLASS v2 targets 2,000 short, 6,000 medium and 6,000 long with an 80,000-short
+Per source, GLASS v2 has base targets of 2,000 short, 6,000 medium and 6,000 long with an 80,000-short
 surplus pool; the original profile targets half those amounts. Selection retains
 genuine long and medium before packing surplus short rows. `selection.max_bundles_per_source`
 sets independent `medium` and `long` caps (4,000 each in GLASS v2, 2,000 in v1); an unused budget in one tier
 does not carry into the other. Long bundles are packed first from the same bounded surplus pool
 used for medium bundles, so unused medium capacity does not guarantee enough leftover passages
-to meet its target. Reserved shorts are not reused in bundles. Bundles use disjoint short leaves
+to meet its target. The optional `selection.min_long_bundles_per_source` (1,000 in the
+shipped v2 profile) raises the long bundle budget when the ordinary budget is smaller.
+Additional long bundles use only passages left after ordinary packing in both tiers.
+For example, 5,900 native long records allow up to 1,000 bundles, for up to 6,900 long
+records. The floor does not reduce native quotas, cap larger ordinary yields, or guarantee
+eligible bundles. The default output path for this profile is separate from the frozen
+snapshot; use the original config and code revision to replay that snapshot.
+Reserved shorts are not reused in bundles. Bundles use disjoint short leaves
 with the same source, ordered language/role layout and split. V2 uses blank lines instead of
 legacy markers and recounts both joined sides; character spans identify each leaf. For Wikimedia, longer fitting
 shorts are considered first so the bounded pool is not dominated by very short headings. Exact
@@ -125,8 +132,9 @@ the bounded packer before the final holdout check, not all theoretical combinati
 `retained_genuine` and `retained_bundled` count final rows. `available_genuine_not_retained` and
 `eligible_bundled_not_retained` show yield not retained in that lane (including genuine passages
 used inside bundles, selection constraints, or final holdout quarantine as applicable). They
-are not deficits against lane quotas. `source_eligibility.shortage_<tier>` measures only the
-unfilled source-wide target; it is not allocated across lanes.
+are not deficits against lane quotas. `source_eligibility.shortage_<tier>` measures the
+unfilled base target, and `shortage_long_bundle_floor` measures the unfilled bundle
+floor after final checks. Neither is allocated across lanes.
 
 `token-base-rows.jsonl` and `token-base-manifest.json` are a new contract, not an old approval
 artifact. Keep the printed manifest SHA-256 out-of-band. `verify` pins the manifest first,

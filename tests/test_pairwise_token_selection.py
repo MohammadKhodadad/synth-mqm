@@ -40,13 +40,15 @@ def pool():
     receipts = {source: Counter() for source in base.SOURCES}
     lanes = base._ordered_pair_counts([], SimpleNamespace(lane_files=[]))
 
-    def select(short, medium, long=0, surplus=100, cap=20, counter=_count):
+    def select(short, medium, long=0, surplus=100, cap=20, counter=_count, floor=None):
         selection = {
             "targets": {"short": short, "medium": medium, "long": long},
             "max_bundles_per_source": {"medium": cap, "long": cap},
             "surplus_shorts_per_source": surplus,
             "packing_targets": {"medium": [768, 1536], "long": [2560, 3584, 5120, 7168]},
         }
+        if floor is not None:
+            selection["min_long_bundles_per_source"] = floor
         return select_v2(_Graph(db), counter, selection, receipts, lanes)
 
     yield SimpleNamespace(db=db, add=add, select=select, receipts=receipts, lanes=lanes)
@@ -116,3 +118,22 @@ def test_long_cycle_and_nonadditive_token_counts(pool):
     for _, row in bundles:
         base._validate_row(row, joined_count, seen)
     assert len(seen) == 46
+
+
+@pytest.mark.parametrize(("target", "floor", "surplus", "expected"), [
+    (1, 2, 14, ["medium", "long", "long"]),
+    (2, 2, 14, ["long", "medium", "long"]),
+    (2, 2, 8, ["long", "medium"]),
+    (3, 1, 18, ["long", "long", "medium"]),
+])
+def test_long_bundle_floor_uses_only_leftovers_without_reducing_ordinary_yield(pool, target, floor, surplus, expected):
+    pool.add("native", 2600)
+    for i in range(20):
+        pool.add(f"short{i}", 500)
+    selected, bundles = pool.select(1, 1, long=target, surplus=surplus, floor=floor)
+    assert len(selected) == 2 and selected[0][0] == "native"
+    assert [row["tier"] for _, row in bundles] == expected
+    seen = set()
+    for _, row in bundles:
+        base._validate_row(row, _count, seen)
+    assert seen.isdisjoint(row["id"] for _, row in selected)

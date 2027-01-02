@@ -31,8 +31,9 @@
   "selection": {
     "packing_targets": {"medium": [768, 1536], "long": [2560, 3584, 5120, 7168]},
     "targets": {"short": 2000, "medium": 6000, "long": 6000},
+    "min_long_bundles_per_source": 1000,
     "max_bundles_per_source": {"medium": 4000, "long": 4000},
     "surplus_shorts_per_source": 80000
   },
-  "out": "data/token-base-private/glass-v2-base"
+  "out": "data/token-base-private/glass-v2-base-bundle-floor"
 }

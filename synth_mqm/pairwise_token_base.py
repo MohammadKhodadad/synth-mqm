@@ -434,7 +434,12 @@ def _plan(config, config_sha, out, counter, tokenizer, *, checkpoint=None, resum
         raise StageError(f"no eligible retained rows from required sources: {sorted(set(SOURCES) - present)}")
     for receipt in receipts.values():
         for name, target in config["selection"]["targets"].items():
-            receipt[f"shortage_{name}"] = target - receipt[f"retained_genuine_{name}"] - receipt[f"retained_bundled_{name}"]
+            retained_count = receipt[f"retained_genuine_{name}"] + receipt[f"retained_bundled_{name}"]
+            receipt[f"shortage_{name}"] = max(0, target - retained_count)
+        floor = config["selection"].get("min_long_bundles_per_source")
+        if floor is not None:
+            retained_bundles = receipt.setdefault("retained_bundled_long", 0)
+            receipt["shortage_long_bundle_floor"] = max(0, floor - retained_bundles)
     if v2:
         for row in rows:
             receipt = receipts[row["source"]]
