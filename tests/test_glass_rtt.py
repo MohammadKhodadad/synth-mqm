@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import pytest
@@ -49,7 +49,8 @@ def backend(monkeypatch):
             return self.response
 
     fake = Fixture()
-    monkeypatch.setattr(stage, "_start", lambda *args: (fake, fake.identity))
+    monkeypatch.setattr(stage, "_start", lambda *args: (Fixture(), fake.identity))
+    monkeypatch.setattr(stage, "wait", lambda pipes, timeout: list(pipes))
     return fake
 
 
@@ -102,20 +103,68 @@ def test_balanced_cap_and_checkpoint(tmp_path, config, backend):
         _run(tmp_path, config, rows)
 
 
-def test_interruption_durably_consumes_lease(tmp_path, config, backend):
-    config["rtt_perturbation"].update(budget_seconds=3, lease_seconds=3)
+@pytest.mark.parametrize("workers", [1, 2])
+def test_interruption_durably_consumes_lease(tmp_path, config, backend, workers):
+    config["rtt_perturbation"].update(budget_seconds=3, lease_seconds=3, workers=workers, threads_per_worker=1)
+    rows = [_row(str(i)) for i in range(workers)]
 
     def interrupt(text):
         raise KeyboardInterrupt
 
     with pytest.raises(KeyboardInterrupt):
-        _run(tmp_path, config, [_row()], interrupt)
+        _run(tmp_path, config, rows, interrupt)
     backend.calls.clear()
-    result, = _run(tmp_path, config, [_row()])
-    assert result["reason"] == "budget_exhausted" and not backend.calls
+    results = _run(tmp_path, config, rows)
+    assert all(result["reason"] == "budget_exhausted" for result in results) and not backend.calls
     db = sqlite3.connect(tmp_path / "out" / "rtt.sqlite3")
     assert db.execute("SELECT charged_ns, interrupted FROM rtt_budget").fetchone() == (3 * stage.NSEC, 1)
     db.close()
+
+
+def test_parallel_dispatch_preserves_order_and_charges_batch_once(tmp_path, config, backend, monkeypatch):
+    rows = [_row(str(i)) for i in range(5)]
+    options = config["rtt_perturbation"]
+    options["target_candidates"] = 3
+    serial_dir = tmp_path / "serial"
+    serial_dir.mkdir()
+    serial = _run(serial_dir, config, rows)
+    options.update(workers=2, threads_per_worker=2, budget_seconds=5, lease_seconds=4)
+    now = 0
+    batches = []
+
+    def ready(pipes, timeout):
+        nonlocal now
+        batch = list(pipes)
+        batches.append(batch)
+        now += 2 * stage.NSEC
+        return batch[::-1]
+
+    monkeypatch.setattr(stage, "monotonic_ns", lambda: now)
+    monkeypatch.setattr(stage, "wait", ready)
+    assert _run(tmp_path, config, rows) == serial
+    assert [len(batch) for batch in batches] == [2, 1]
+    assert batches[1][0] is batches[0][0]
+    with closing(sqlite3.connect(tmp_path / "out" / "rtt.sqlite3")) as db:
+        assert db.execute("SELECT charged_ns FROM rtt_budget").fetchone() == (4 * stage.NSEC,)
+
+
+def test_parallel_timeout_keeps_completed_sibling(tmp_path, config, backend, monkeypatch):
+    config["rtt_perturbation"].update(workers=2, threads_per_worker=1, budget_seconds=3, lease_seconds=3)
+    now = 0
+
+    def ready(pipes, timeout):
+        nonlocal now
+        if len(pipes) == 2:
+            return [list(pipes)[1]]
+        now += 3 * stage.NSEC
+        return []
+
+    monkeypatch.setattr(stage, "monotonic_ns", lambda: now)
+    monkeypatch.setattr(stage, "wait", ready)
+    first, second, third = _run(tmp_path, config, [_row(str(i)) for i in range(3)])
+    assert first["reason"] == "lease_timeout"
+    assert second["status"] == "ok"
+    assert third["reason"] == "budget_exhausted"
 
 
 def test_no_candidate_and_invalid_type(tmp_path, config, backend):
@@ -133,5 +182,7 @@ def test_offline_worker_with_no_assets(tmp_path, config):
         pipe, identity = stage._start(stack, tmp_path / "absent", {"hi"}, deadline)
         assert identity["lanes"]["hi"]["status"] == "missing_packages_directory"
         plan = stage._plans(config["rtt_perturbation"], config["seed"])["low_resource", "heavy"]
-        result = stage._generate(_row(), plan, config, len, pipe, deadline)
+        row = _row()
+        selection = stage._send(row, plan, config["seed"], pipe, deadline)
+        result = stage._candidate(row, len, 8192, selection, stage._receive(pipe, deadline))
         assert result["reason"] == "no_available_pivot"

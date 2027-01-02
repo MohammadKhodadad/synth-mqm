@@ -50,6 +50,8 @@
     "max_candidates_per_pair": 1,
     "budget_seconds": 144000,
     "lease_seconds": 90,
+    "workers": 2,
+    "threads_per_worker": 2,
     "types": {
       "multi_hop": {
         "enabled": true, "type": "multi_hop", "hops": [3, 4], "weight": 0.5,

@@ -2,9 +2,12 @@
 
 import json
 import multiprocessing as mp
+import os
 import sqlite3
 from collections import defaultdict, deque
 from contextlib import ExitStack, closing
+from itertools import islice
+from multiprocessing.connection import wait
 from pathlib import Path
 from random import Random
 from time import monotonic_ns
@@ -26,16 +29,24 @@ class BudgetLimits(NamedTuple):
 def budget_limits(config):
     options = config["rtt_perturbation"]
     seconds, lease = options["budget_seconds"], options["lease_seconds"]
+    workers, threads = options.get("workers", 1), options.get("threads_per_worker")
     maximum = {"glass-v1": MAX_RTT_SECONDS, "glass-v2": 40 * 3600}.get(config["name"], 0)
     if type(seconds) is not int or not 0 < seconds <= maximum or type(lease) is not int or not 1 <= lease <= 600:
         raise ValueError("invalid GLASS RTT budget or lease")
+    if type(workers) is not int or not 1 <= workers <= 8 or (
+        threads is not None and (type(threads) is not int or not 1 <= threads <= 16)
+    ):
+        raise ValueError("invalid GLASS RTT worker or thread count")
+    if workers > 1 and threads is None:
+        raise ValueError("parallel GLASS RTT requires explicit threads_per_worker")
     return BudgetLimits(seconds, lease)
 
 
 def _plans(options, seed):
     """Adapt GLASS weights to a single typed slot and a single density plan per pair."""
     plans = {}
-    controls = {"target_candidates", "max_candidates_per_pair", "budget_seconds", "lease_seconds"}
+    controls = {"target_candidates", "max_candidates_per_pair", "budget_seconds", "lease_seconds",
+                "workers", "threads_per_worker"}
     common = {k: v for k, v in options.items() if k not in controls}
     for name, entry in options["types"].items():
         if name not in {"multi_hop", "low_resource"} or entry["type"] != name:
@@ -143,7 +154,9 @@ class _Relay:
         return self.backend.translate(source, target, text)
 
 
-def _worker(pipe, packages, languages):
+def _worker(pipe, packages, languages, threads):
+    if threads is not None:
+        os.environ.update(ARGOS_INTER_THREADS="1", ARGOS_INTRA_THREADS=str(threads))
     with pipe:
         backend = LocalRtt(packages, languages)
         relay = _Relay(backend)
@@ -174,27 +187,32 @@ def _stop(process):
     process.close()
 
 
-def _start(stack, packages, languages, deadline):
+def _start(stack, packages, languages, deadline, threads=None):
     # The older pool worker depends on Linux prctl/SIGALRM. Keep the native
     # backend in a killable spawned process on Windows as well.
     ctx = mp.get_context("spawn")
     pipe, child = ctx.Pipe()
     stack.enter_context(pipe)
     with child:
-        process = ctx.Process(target=_worker, args=(child, packages, sorted(languages)), daemon=True)
+        process = ctx.Process(target=_worker, args=(child, packages, sorted(languages), threads), daemon=True)
         process.start()
         stack.callback(_stop, process)
     return pipe, _receive(pipe, deadline)
 
 
-def _generate(row, plan, config, counter, pipe, deadline):
+def _send(row, plan, seed, pipe, deadline):
     view, locations, mode = _selection_text(row)
     base = dict.fromkeys(("doc_id", "anchor_id", "record_id"), row["id"])
     base.update(lang=_language(row), candidate_text=view, base_tier="human")
     if monotonic_ns() >= deadline:
         raise TimeoutError
-    pipe.send((base, plan, config["seed"]))
-    block, skips = _receive(pipe, deadline)
+    pipe.send((base, plan, seed))
+    return locations, mode
+
+
+def _candidate(row, counter, max_tokens, selection, response):
+    locations, mode = selection
+    block, skips = response
     meta = {"selection_mode": mode, "reasons": skips}
     if not block:
         return meta | {"reason": next(iter(skips), "no_candidate")}
@@ -210,7 +228,7 @@ def _generate(row, plan, config, counter, pipe, deadline):
         replacements.append((start, end, replacement))
     candidate, edits = typed._splice_segments(text, replacements)
     tokens = counter(candidate)
-    if tokens > config["validation"]["max_tokens_per_side"]:
+    if tokens > max_tokens:
         return meta | {"reason": "token_limit"}
     if candidate in {side["text"] for side in row["sides"]}:
         return meta | {"reason": "unchanged_or_source_copy"}
@@ -223,6 +241,58 @@ def _bind(db, name, value):
     db.execute("INSERT OR IGNORE INTO pins VALUES (?,?)", (name, encode(value)))
     if db.execute("SELECT value FROM pins WHERE name=?", (name,)).fetchone()[0] != encode(value):
         raise ValueError(f"GLASS RTT checkpoint mismatch: {name}")
+
+
+def _translate_batch(db, jobs, config, counter, packages, languages, stacks, workers, budget):
+    reserved = budget.reserve()
+    db.commit()
+    started = monotonic_ns()
+    deadline = started + reserved
+    options = config["rtt_perturbation"]
+    pending = {}
+
+    def expired(slot, result):
+        stacks[slot].close()
+        workers[slot] = None
+        result["reason"] = "lease_timeout"
+
+    for slot, (row, plan, result) in enumerate(jobs):
+        try:
+            if workers[slot] is None:
+                if monotonic_ns() >= deadline:
+                    raise TimeoutError
+                workers[slot] = _start(stacks[slot], packages, languages, deadline,
+                                       options.get("threads_per_worker"))
+                _, identity = workers[slot]
+                _bind(db, "backend", identity)
+                if slot == 0:
+                    _progress("argos", lanes={k: v["status"] for k, v in identity["lanes"].items()})
+            pipe, identity = workers[slot]
+            lang = _language(row)
+            if lang != "en" and identity["lanes"][lang]["status"] != "ready":
+                result["reason"] = identity["lanes"][lang]["status"]
+            else:
+                selection = _send(row, plan, config["seed"], pipe, deadline)
+                pending[pipe] = (slot, row, result, selection)
+        except TimeoutError:
+            expired(slot, result)
+    while pending:
+        remaining = deadline - monotonic_ns()
+        if remaining <= 0:
+            break
+        for pipe in wait(pending, remaining / NSEC):
+            slot, row, result, selection = pending.pop(pipe)
+            if monotonic_ns() >= deadline:
+                expired(slot, result)
+                continue
+            updates = _candidate(row, counter, config["validation"]["max_tokens_per_side"], selection, pipe.recv())
+            if monotonic_ns() >= deadline:
+                expired(slot, result)
+            else:
+                result.update(updates)
+    for slot, _, result, _ in pending.values():
+        expired(slot, result)
+    budget.settle(reserved, monotonic_ns() - started)
 
 
 def run_rtt(rows, config, counter, out, packages) -> Path:
@@ -247,51 +317,41 @@ def run_rtt(rows, config, counter, out, packages) -> Path:
         weights = [options["types"][kind]["weight"] * options["selection"]["density_tiers"][tier]["weight"]
                    for kind, tier in keys]
         slots = Random(f"glass-rtt:{seed}").choices(keys, weights=weights, k=len(order))
-        pipe = None
+        worker_count = options.get("workers", 1)
+        stacks = [stack.enter_context(ExitStack()) for _ in range(worker_count)]
+        workers = [None] * worker_count
         generated = 0
-        for i, (key, (kind, tier)) in enumerate(zip(order, slots, strict=True)):
-            if i % 100 == 0:
-                _progress("rtt", completed=i, generated=generated, charged_seconds=budget.charged // NSEC)
-            previous = db.execute("SELECT payload FROM outcomes WHERE id=?", (key,)).fetchone()
-            if previous:
-                generated += int(json.loads(previous[0])["status"] == "ok")
-                continue
-            result = {"pair_id": key, "method": f"rtt_{kind}", "density_tier": tier,
-                      "status": "no_candidate", "actual_density": 0.0}
-            if generated >= limit:
-                result["reason"] = "target_reached" if options["enabled"] else "disabled"
-            elif budget.charged >= budget.cap:
-                result["reason"] = "budget_exhausted"
-            elif not packages or not packages.is_dir():
-                result["reason"] = "missing_packages_directory"
-            else:
-                row = json.loads(db.execute("SELECT payload FROM inputs WHERE id=?", (key,)).fetchone()[0])
-                reserved = budget.reserve()
-                db.commit()
-                started = monotonic_ns()
-                deadline = started + reserved
-                try:
-                    if pipe is None:
-                        pipe, identity = _start(stack, packages, languages, deadline)
-                        _bind(db, "backend", identity)
-                        _progress("argos", lanes={k: v["status"] for k, v in identity["lanes"].items()})
-                    lang = _language(row)
-                    if lang != "en" and identity["lanes"][lang]["status"] != "ready":
-                        result["reason"] = identity["lanes"][lang]["status"]
-                    else:
-                        candidate = _generate(row, plans[kind, tier], config, counter, pipe, deadline)
-                        if monotonic_ns() >= deadline:
-                            raise TimeoutError
-                        result.update(candidate)
-                except TimeoutError:
-                    stack.close()
-                    pipe = None
-                    result["reason"] = "lease_timeout"
-                budget.settle(reserved, monotonic_ns() - started)
-            if "reason" in result:
-                result.setdefault("reasons", {}).setdefault(result["reason"], 1)
-            generated += int(result["status"] == "ok")
-            db.execute("INSERT INTO outcomes VALUES (?,?)", (key, encode(result)))
+        schedule = iter(zip(order, slots, strict=True))
+        completed = 0
+        while batch := list(islice(schedule, max(1, min(worker_count, limit - generated)))):
+            if completed % 100 < len(batch):
+                _progress("rtt", completed=completed, generated=generated, charged_seconds=budget.charged // NSEC)
+            completed += len(batch)
+            results, jobs = [], []
+            for key, (kind, tier) in batch:
+                previous = db.execute("SELECT payload FROM outcomes WHERE id=?", (key,)).fetchone()
+                if previous:
+                    generated += int(json.loads(previous[0])["status"] == "ok")
+                    continue
+                result = {"pair_id": key, "method": f"rtt_{kind}", "density_tier": tier,
+                          "status": "no_candidate", "actual_density": 0.0}
+                results.append(result)
+                if generated >= limit:
+                    result["reason"] = "target_reached" if options["enabled"] else "disabled"
+                elif budget.charged >= budget.cap:
+                    result["reason"] = "budget_exhausted"
+                elif not packages or not packages.is_dir():
+                    result["reason"] = "missing_packages_directory"
+                else:
+                    row = json.loads(db.execute("SELECT payload FROM inputs WHERE id=?", (key,)).fetchone()[0])
+                    jobs.append((row, plans[kind, tier], result))
+            if jobs:
+                _translate_batch(db, jobs, config, counter, packages, languages, stacks, workers, budget)
+            for result in results:
+                if "reason" in result:
+                    result.setdefault("reasons", {}).setdefault(result["reason"], 1)
+                generated += int(result["status"] == "ok")
+                db.execute("INSERT INTO outcomes VALUES (?,?)", (result["pair_id"], encode(result)))
             db.commit()
         stage = path.with_suffix(".partial")
         with stage.open("w", encoding="utf-8", newline="\n") as handle:

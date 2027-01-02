@@ -86,6 +86,16 @@ directions, split by work before perturbation. Three strengths give up to 108,00
 plus up to 12,000 local RTT candidates in 40 hours. V1 targets half these quantities and time.
 Neither profile fills missing tiers from other tiers. No LLM generates candidates.
 
+V2 runs two persistent Argos workers with two translation threads each. To tune CPU
+and memory use, set `rtt_perturbation.workers` and `threads_per_worker` in a private
+config and use a fresh output directory; checkpoints pin these settings. V1 and
+older configs without a worker setting stay serial. Each batch of concurrent
+records shares one 90-second lease by default, and the 40-hour cap charges elapsed
+batch time once, not once per worker. Completed batches are saved in the seeded
+schedule order; an interrupted batch is retried if budget remains, but its reserved
+time is not refunded. Compare accepted candidates per hour and peak RAM on the same
+pinned inputs before increasing the worker count.
+
 V2 also exports `triplets.jsonl`: one source, assumed original and successful candidate per
 row. Join `pair_id` and `method` back to `groups.jsonl` for provenance, spans and audit details.
 These are not approved preferences. Missing Argos assets restrict usable lanes and pivots;
