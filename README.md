@@ -127,6 +127,14 @@ Choose `sections` independently:
   Keep the private MQM output and reservation directories unchanged across modes.
   Set `sections` to `["mqm"]` to resume only that stage without a fresh analysis directory.
 - `corpus`: source, ordered pair, tier, origin, and longer-side nearest-rank quantiles.
+- `native_bundle`: offline sampling plan for the paired GLASS experiment. It matches
+  long native units and bundles within resource, ordered pair, and bins for
+  both side lengths, without reusing records. The default budget of 600
+  original--variant comparisons targets 150 matched pairs, with two planned
+  perturbations per side. `native-bundle-plan.json` keeps selected and reserve
+  record IDs, lane coverage, and shortfalls. It contains no text and does not
+  generate edits, check edit eligibility, or submit scoring requests. This
+  sample is separate from the frozen `mqm` and `metrics` calibration.
   `native-share.tex` is a proportional bar chart. The separate [audit.py](research/paper/audit.py)
   reproduces the manuscript's matching and shuffle analysis.
 - `perturbations`: slots, successes, unfilled reasons (including budget stops), operations,

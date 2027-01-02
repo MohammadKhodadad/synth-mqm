@@ -6,8 +6,14 @@
   "generation": "output/glass-v2-triplets",
   "receipt": "glass-v2-triplet-receipt.json",
   "base_config": "glass-v2-base.json",
-  "out": "analysis-v1",
-  "sections": ["corpus", "perturbations", "shortcuts", "wmt24pp", "mqm"],
+  "out": "analysis-native-bundle-v1",
+  "sections": ["corpus", "native_bundle"],
+  "native_bundle": {
+    "seed": 20270102,
+    "bin_width": 512,
+    "comparison_budget": 600,
+    "perturbations": ["local_number", "cross_sentence_consistency"]
+  },
   "shortcut_split": "test",
   "mqm_validation": {
     "generation_sha256": "6c04be3863eeade6fa647fd0371f66f24c8566bbfd9feb0ce87e92569564a571",

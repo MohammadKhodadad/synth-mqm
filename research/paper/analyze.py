@@ -1,4 +1,4 @@
-"""Run configured GLASS v2 paper analyses. Only explicitly approved live MQM can submit requests."""
+"""Run configured GLASS paper analyses. Only explicitly approved live MQM can submit requests."""
 
 import argparse
 import csv
@@ -14,6 +14,8 @@ from synth_mqm.pairwise_negatives import fingerprint
 from synth_mqm.pairwise_token_lengths import tier
 from synth_mqm.pairwise_wikimedia import _load
 from synth_mqm.rtt_perturb import _splice_segments
+
+from . import native_bundle
 
 RULES = ("rule_sparse", "rule_medium", "rule_heavy")
 RTT = ("rtt_multi_hop", "rtt_low_resource")
@@ -243,7 +245,7 @@ def run(config, *, approval=None):
     if not isinstance(config["sections"], list) or not isinstance(config["formats"], list):
         raise ValueError("sections and formats must be lists")
     sections, formats = set(config["sections"]), set(config["formats"])
-    if not sections or sections - {"corpus", "perturbations", "shortcuts", "wmt24pp", "mqm", "metrics"}:
+    if not sections or sections - {"corpus", "perturbations", "shortcuts", "wmt24pp", "mqm", "metrics", "native_bundle"}:
         raise ValueError("unknown or empty analysis sections")
     mode = config["mqm_benchmark"]["mode"] if "mqm" in sections else None
     if "mqm" in sections and mode not in ("prepare", "report", "live"):
@@ -297,6 +299,7 @@ def run(config, *, approval=None):
                 raise ValueError("triplet artifact mismatch")
     originals, lengths = {}, defaultdict(list)
     counts = Counter()
+    long_records = []
     for row in checked_rows(root / config["base"] / base.ROWS, pin):
         x, y = row["length"]["sides"]
         bundle = row["origin"] == base.BUNDLE
@@ -305,6 +308,13 @@ def run(config, *, approval=None):
         originals[row["id"]] = fingerprint(row) if needs_generation else None
         counts[row["source"], row["pair"], row["tier"], row["origin"], bundle] += 1
         lengths[row["pair"], "bundle" if bundle else "native"].append((x, y))
+        if "native_bundle" in sections and row["tier"] == "long":
+            long_records.append((row["source"], row["pair"], bundle, row["id"], (x, y)))
+    paired_plan = None
+    if "native_bundle" in sections:
+        paired_plan = native_bundle.plan(long_records, config["native_bundle"]) | {"base_sha256": digest}
+        binding["native_bundle_plan_sha256"] = fingerprint(paired_plan)
+        result["native_bundle_coverage"] = paired_plan["coverage"]
     if "corpus" in sections:
         result["corpus"] = [{"source": s, "pair": p, "tier": t, "origin": o, "bundle": b, "n": n}
                             for (s, p, t, o, b), n in sorted(counts.items())]
@@ -339,6 +349,8 @@ def run(config, *, approval=None):
             metric_out = metrics.run(config, output=stage / "metrics")
             metric_result = _load((metric_out / "results.json").read_bytes())
             binding["metrics_plan_sha256"] = metric_result["plan_sha256"]
+        if paired_plan is not None:
+            (stage / "native-bundle-plan.json").write_text(json.dumps(paired_plan, indent=2) + "\n", encoding="utf-8")
         (stage / "inputs.json").write_text(json.dumps(binding, indent=2), encoding="utf-8")
         if "json" in formats:
             (stage / "results.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

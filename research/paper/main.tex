@@ -13,31 +13,26 @@
 \usepackage{amsmath,amssymb}
 \usepackage{url}
 
-\title{When Is Long Bitext a Document?\\
-Auditing Length and Provenance in GLASS}
+\title{Native Units and Passage Bundles in Long-Document\\
+Translation Evaluation with GLASS}
 \author{}
 
 \begin{document}
 \maketitle
 \begin{abstract}
-Two bilingual inputs can occupy the same context window while offering
-very different evidence for translation decisions. We study this
-distinction in GLASS, a collection of 42,634 bilingual records drawn from
-seven resources across 56 ordered language pairs. Of 15,982 records
-exceeding 2,048 tokens on at least one side, 5,172 are full documents,
-all from one legal corpus. Another 7,117 are explicitly noncontiguous
-bundles. Native units and bundles have almost identical rates of
-exceeding 4,096 tokens (45.9\% and 46.0\%). Yet matching without
-replacement on resource, ordered language pair, and the length of
-each side in 512-token bins yields at most 418 comparisons, 415 of
-them from Wikimedia. A stratified randomization yields 1,245 on
-average. We show how to measure this loss of comparable examples
-before using a corpus to evaluate long-context translation. The audit
-separates evidence about input size from evidence about document
-structure. In 2,693 held-out synthetic comparisons, a length
-heuristic alone identifies the original in 60.9\% of cases.
-Recognizing a generated variant need not imply understanding
-the translation.
+Long translation inputs can be native units or bundles of
+noncontiguous passages. We introduce GLASS (Granularity and
+Length in Aligned Source--target Samples), a collection of
+42,634 bilingual records that preserves this distinction.
+Native units and bundles have similar longer-side length
+distributions, but matching by resource, ordered language pair,
+and both side lengths leaves at most 418 pairs. Of these,
+415 compare Wikimedia sections with bundles rather than full
+documents with bundles. We describe a matched experiment that
+applies comparable local and cross-sentence perturbations to
+each record type and measures the change from its own original.
+The matched perturbation results are pending; an earlier
+calibration is reported separately.
 \end{abstract}
 
 \section{Introduction}
@@ -50,10 +45,13 @@ or maintaining lexical cohesion \citep{muller2018,voita2019}.
 
 Document reconstruction \citep{wicks2024} and layout-aware
 extraction \citep{obrien2025} recover passage relationships
-that concatenation alone cannot. GLASS v2 records whether a long
-input is a full document, excerpt, segment, or bundle. We report
-how these categories are distributed and how much they overlap
-in resource, language pair, and bilingual length.
+that concatenation alone cannot. GLASS distinguishes full
+documents, excerpts, segments, and bundles. We use that
+provenance to define a matched comparison: apply comparable
+edits to a native unit and a bundle, then measure how much each
+metric changes. Local edits provide a control; consistency edits
+test whether the response differs when detecting the change
+requires another sentence.
 
 \section{Constructing GLASS}
 \label{sec:construction}
@@ -118,10 +116,10 @@ the check with bundles linked to their members. The manifest reports
 zero selected overlaps under these rules, which cannot rule out
 paraphrases or missing work links.
 
-\section{Dataset Statistics}
+\subsection{Dataset statistics}
 \label{sec:statistics}
 
-\subsection{Inventory and provenance}
+\paragraph{Inventory and provenance.}
 
 Following the distinction between documents and alignments in
 DocHPLT \citep[Sec.~3.2]{obrien2025}, we count bilingual records
@@ -183,7 +181,7 @@ Zeros describe this selection, not the upstream resources.}
 \label{tab:inventory}
 \end{table*}
 
-\subsection{Length distributions}
+\paragraph{Length distributions.}
 
 \begin{table}[t]
 \centering\small
@@ -208,7 +206,7 @@ distributions (Table~\ref{tab:length}). Nearly the same share of
 each group exceeds 4,096 tokens. These totals pool all resources
 and language pairs, and describe only the longer side of each record.
 
-\subsection{Overlap between native units and bundles}
+\paragraph{Overlap between native units and bundles.}
 
 The overlap is much smaller within the same resource and language
 pair. Table~\ref{tab:matches} counts how many long native units can
@@ -253,8 +251,6 @@ occupy different length bins within those groups, not merely
 that the groups are small.
 \ifdefined\GLASSappendix Appendix~\ref{sec:matching-example} gives the calculation.\fi
 
-\section{Coverage and Contrastive Evaluation}
-
 \paragraph{External coverage.}
 WMT24++ provides post-edited segments with document identifiers
 \citep{deutsch2025}. We exclude flagged sources and canaries, join
@@ -276,6 +272,42 @@ WMT24++ maximum tokens on either side & 1,869\\
 \caption{Length coverage in the joined WMT24++ subset.}
 \label{tab:external}
 \end{table}
+
+\section{Native--Bundle Perturbation Experiment}
+
+\paragraph{Matched sample.}
+The sampling plan selects 150 candidate pairs across 33 ordered
+language pairs, rotating through resource and language-pair groups.
+It selects 147 pairs from Wikimedia CX and three from Par3, with
+268 reserve pairs. Applying both perturbation types to both records
+in each pair yields a budget of 600 original--variant comparisons. Edit
+eligibility has not yet been verified.
+
+\paragraph{Perturbations.}
+The local control changes a number whose correct value can be
+checked within one aligned sentence. The consistency perturbation
+changes one mention of a recurring entity or term while leaving
+another mention intact. Both records must offer a comparable edit
+opportunity. Repetition across unrelated passages is not sufficient
+evidence of shared context. We will report exclusions and analyze
+how far apart the relevant sentences are.
+
+\paragraph{Measurement.}
+For each metric, we will measure the change from the original to
+the perturbed translation on each record, then compare those
+changes within matched pairs. We will report coverage and signed
+changes separately by perturbation type. BLEU and chrF++ measure
+surface change; windowed COMETKiwi measures a model's quality
+response. Neither establishes human preference.
+
+\paragraph{Matched results.}
+Results are pending.
+
+\section{Preliminary Calibration}
+
+This earlier sample checks perturbation generation and metric
+behavior across length tiers. It is not a matched comparison
+between native units and bundles.
 
 \paragraph{Perturbation yield.}
 Following ACES \citep{moghe2025}, we report rule edits and
@@ -304,7 +336,7 @@ thousands of original target tokens for retained variants.}
 \label{tab:yield}
 \end{table}
 
-\paragraph{Matched calibration.}
+\paragraph{Calibration sample.}
 We sampled 360 training work groups, prioritizing underrepresented
 resources and directions. The 600 comparisons span seven resources
 and 53 ordered pairs; they are not a population sample. Each method
@@ -392,9 +424,12 @@ unjudgeable cases allowed.
 
 \section{Conclusion}
 
-Similar length distributions do not guarantee comparable inputs.
-Report both how many records meet the length threshold and how
-many support the comparison after matching.
+GLASS makes it possible to separate passage provenance from
+input length when designing a translation evaluation. The
+available matched pairs primarily support a comparison of
+Wikimedia sections with bundles. Whether translation metrics
+respond differently to comparable perturbations in those two
+record types remains to be measured.
 
 \section*{Limitations}
 
